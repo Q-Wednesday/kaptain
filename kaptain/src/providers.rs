@@ -15,3 +15,24 @@
 //! Cloud provider implementations.
 
 pub(crate) mod aws;
+
+use std::error::Error;
+
+use kube::Client;
+
+use crate::{CloudProvider, Config};
+
+trait Provider {
+    async fn run(self, client: Client);
+}
+
+/// Initialize the configured cloud provider and run its resource controllers.
+///
+/// # Errors
+/// Returns an error if the selected provider cannot be initialized.
+pub async fn run(config: Config, client: Client) -> Result<(), Box<dyn Error>> {
+    match config.cloud_provider {
+        CloudProvider::Aws => aws::AwsProvider::load().await?.run(client).await,
+    }
+    Ok(())
+}

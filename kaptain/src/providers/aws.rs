@@ -67,5 +67,15 @@ impl AwsProvider {
     }
 }
 
+impl super::Provider for AwsProvider {
+    async fn run(self, client: kube::Client) {
+        tracing::info!(
+            cloud_provider = "aws",
+            "AWS and Kubernetes clients initialized"
+        );
+        crate::controllers::aws_node_template::run(client, self).await;
+    }
+}
+
 #[cfg(test)]
 mod tests;

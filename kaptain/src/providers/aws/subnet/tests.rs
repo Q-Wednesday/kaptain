@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use aws_sdk_ec2::config::http::HttpResponse;
+use aws_sdk_ec2::error::ErrorMetadata;
+use http::StatusCode;
+
 use super::*;
 
 fn selector(id: Option<&str>, tags: &[(&str, &str)]) -> SubnetSelectorTerm {
@@ -59,4 +63,24 @@ fn filters_combine_id_tags_and_existence_without_losing_constraints() {
             ("tag:purpose", vec!["batch"]),
         ]
     );
+}
+
+#[test]
+fn subnet_errors_include_aws_details_and_transport_causes() {
+    let service = DescribeSubnetsError::generic(
+        ErrorMetadata::builder()
+            .code("UnauthorizedOperation")
+            .message("Example permission denied")
+            .build(),
+    );
+    let response = HttpResponse::new(
+        StatusCode::FORBIDDEN.as_u16().try_into().unwrap(),
+        "".into(),
+    );
+    let message = describe_subnets_error(&SdkError::service_error(service, response));
+    assert!(message.contains("UnauthorizedOperation"));
+    assert!(message.contains("Example permission denied"));
+
+    let timeout = SdkError::timeout_error(std::io::Error::other("Example endpoint timeout"));
+    assert!(describe_subnets_error(&timeout).contains("Example endpoint timeout"));
 }
