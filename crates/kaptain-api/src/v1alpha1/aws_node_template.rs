@@ -27,7 +27,17 @@ use serde::{Deserialize, Serialize};
     version = "v1alpha1",
     kind = "AWSNodeTemplate",
     plural = "awsnodetemplates",
-    status = "AWSNodeTemplateStatus"
+    status = "AWSNodeTemplateStatus",
+    printcolumn(
+        name = "Ready",
+        type_ = "string",
+        json_path = r#".status.conditions[?(@.type=="Ready")].status"#
+    ),
+    printcolumn(
+        name = "Age",
+        type_ = "date",
+        json_path = ".metadata.creationTimestamp"
+    )
 )]
 #[serde(rename_all = "camelCase")]
 #[x_kube(validation = (
