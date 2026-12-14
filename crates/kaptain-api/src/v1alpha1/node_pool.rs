@@ -22,6 +22,10 @@ use serde::{Deserialize, Serialize};
 use super::common::ResourceStatus;
 
 /// Supply constraints, shared commitment references, and lifecycle policy.
+#[expect(
+    clippy::duplicated_attributes,
+    reason = "kube requires an explicit type for each string printer column"
+)]
 #[derive(Clone, CustomResource, Debug, Deserialize, KubeSchema, Serialize)]
 #[kube(
     group = "kaptain.sh",
@@ -34,6 +38,12 @@ use super::common::ResourceStatus;
         name = "Template",
         type_ = "string",
         json_path = ".spec.templateRef.name"
+    ),
+    printcolumn(
+        name = "Commitment",
+        type_ = "string",
+        json_path = ".spec.commitmentRefs[0].name",
+        description = "Name of the referenced commitment, if any"
     ),
     printcolumn(
         name = "Age",
