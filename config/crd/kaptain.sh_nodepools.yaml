@@ -17,6 +17,10 @@ spec:
     - jsonPath: .spec.templateRef.name
       name: Template
       type: string
+    - description: Name of the referenced commitment, if any
+      jsonPath: .spec.commitmentRefs[0].name
+      name: Commitment
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
