@@ -232,6 +232,7 @@ fn aws_template_status_records_resolved_dependencies_and_condition_generations()
     value["status"] = json!({
         "subnets": [{"id": "subnet-aaaa", "zone": "us-east-1a"}],
         "securityGroups": [{"id": "sg-aaaa", "name": "workers"}],
+        "instanceProfile": "example-node-profile",
         "conditions": [{
             "type": "SubnetsReady",
             "status": "True",
@@ -246,6 +247,10 @@ fn aws_template_status_records_resolved_dependencies_and_condition_generations()
     let status = template.status.unwrap();
     assert_eq!(status.subnets[0].zone, "us-east-1a");
     assert_eq!(status.security_groups[0].name, "workers");
+    assert_eq!(
+        status.instance_profile.as_deref(),
+        Some("example-node-profile")
+    );
     assert_eq!(status.conditions[0].observed_generation, Some(4));
     let definition = schema(&crd);
     let properties = &definition["properties"]["status"]["properties"];
