@@ -1,14 +1,14 @@
 <!-- Keep the title concise and describe the change from the user's perspective. -->
 
-Why is this needed?
+### Why is this needed?
 
 <!-- Explain the problem and resulting behavior. Link an issue with Fixes #... or Part of #... when applicable. -->
 
-How was this tested?
+### How was this tested?
 
 <!-- List the relevant checks you ran, or explain why testing was not needed. -->
 
-AI use:
+### AI use:
 
 <!-- State whether AI tools were used and how the changes were reviewed and validated. -->
 
