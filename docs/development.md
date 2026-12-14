@@ -30,8 +30,32 @@ cargo build --locked --jobs 1 -p kaptain
 cargo run --locked --jobs 1 -p kaptain
 ```
 
-The main binary currently prints its version. Controllers and cloud provider
-integrations are not implemented yet.
+## Local development with Cloudemu
+
+Use an existing Kind cluster with Docker, kubectl and RKO installed. In the
+same shell, select the `kind-<name>` cluster in your kubeconfig and export
+`KIND_CLUSTER_NAME=<name>` (default `kind`).
+
+Run `./kaptain-dev/dev.sh up` once from the
+[Cloudemu repository](https://github.com/kaptain-sh/cloudemu/tree/development/kaptain-dev#start-cloudemu-once).
+If the prebuilt image is inaccessible or Kind cannot load the multi-platform
+image, follow Cloudemu's local build instructions.
+
+From Kaptain, run the commands below. For a custom cluster, first change the
+sample's discovery tags to your cluster name and its role to `<name>-node`.
+
+```sh
+./hack/local-kind-dev.sh up
+kubectl apply -f config/samples/awsnodetemplate.yaml
+kubectl get awsnodetemplate aws-default -o yaml
+```
+
+Check the `SubnetsReady` and `SecurityGroupsReady` conditions. Repeat
+`./hack/local-kind-dev.sh up` after Kaptain code changes.
+
+`./hack/local-kind-dev.sh down` removes Kaptain and keeps the shared namespace,
+CRDs and Cloudemu resources. Run `./kaptain-dev/dev.sh down` in Cloudemu
+when you have finished with the lab.
 
 ## Formatting and linting
 
