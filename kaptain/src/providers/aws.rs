@@ -14,12 +14,54 @@
 
 //! Shared AWS clients using the SDK's refreshable default credentials chain.
 
+mod node_template;
+mod security_group;
 mod subnet;
 
+use std::collections::BTreeMap;
+
 use aws_config::{BehaviorVersion, SdkConfig};
+use aws_sdk_ec2::error::ProvideErrorMetadata;
+use aws_sdk_ec2::types::Filter;
 use thiserror::Error;
 
-pub use subnet::SubnetResolutionError;
+fn add_tag_filters(
+    filters: &mut Vec<Filter>,
+    tags: &BTreeMap<String, String>,
+) -> Result<(), &'static str> {
+    for (key, value) in tags {
+        if key.is_empty() {
+            return Err("tag keys must not be empty");
+        }
+        // Keep a distinct filter per key, even for "*". Repeated tag-key
+        // filters can collapse into one and lose the selector's AND semantics.
+        filters.push(
+            Filter::builder()
+                .name(format!("tag:{key}"))
+                .values(value)
+                .build(),
+        );
+    }
+    Ok(())
+}
+
+fn sdk_error_message(error: &(impl std::error::Error + ProvideErrorMetadata)) -> String {
+    if let Some(code) = error.code() {
+        return match error.message() {
+            Some(message) => format!("{code}: {message}"),
+            None => code.to_owned(),
+        };
+    }
+    // Traverse Display messages without dumping raw HTTP responses or headers.
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
 
 /// AWS service clients shared by controllers and resource resolvers.
 pub struct AwsProvider {
@@ -73,7 +115,7 @@ impl super::Provider for AwsProvider {
             cloud_provider = "aws",
             "AWS and Kubernetes clients initialized"
         );
-        crate::controllers::aws_node_template::run(client, self).await;
+        node_template::run(client, self).await;
     }
 }
 

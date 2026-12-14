@@ -270,6 +270,22 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              securityGroups:
+                items:
+                  description: A security group candidate returned by EC2.
+                  properties:
+                    id:
+                      type: string
+                    name:
+                      type: string
+                  required:
+                  - id
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
               subnets:
                 items:
                   description: A subnet candidate returned by EC2, including its Availability Zone.

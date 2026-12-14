@@ -16,43 +16,25 @@
 
 use std::collections::BTreeMap;
 
-use aws_sdk_ec2::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_ec2::error::SdkError;
 use aws_sdk_ec2::operation::describe_subnets::DescribeSubnetsError;
 use aws_sdk_ec2::types::Filter;
-use kaptain_api::v1alpha1::aws_node_template::{ResolvedSubnet, SubnetSelectorTerm};
+use kaptain_api::v1alpha1::aws_node_template::{Subnet, SubnetSelectorTerm};
 use thiserror::Error;
 
-use super::AwsProvider;
+use super::{AwsProvider, add_tag_filters, sdk_error_message};
 
 const SUBNET_PAGE_SIZE: i32 = 500;
 
 /// Invalid selectors, EC2 request failures, or incomplete subnet metadata.
 #[derive(Debug, Error)]
-pub enum SubnetResolutionError {
+pub(super) enum SubnetResolutionError {
     #[error("invalid subnet selector: {0}")]
     InvalidSelector(&'static str),
-    #[error("failed to describe EC2 subnets: {}", describe_subnets_error(.0.as_ref()))]
+    #[error("failed to describe EC2 subnets: {}", sdk_error_message(.0.as_ref()))]
     DescribeSubnets(#[source] Box<SdkError<DescribeSubnetsError>>),
     #[error("EC2 returned a subnet without {0}")]
     InvalidResponse(&'static str),
-}
-
-fn describe_subnets_error(error: &SdkError<DescribeSubnetsError>) -> String {
-    if let Some(code) = error.code() {
-        return match error.message() {
-            Some(message) => format!("{code}: {message}"),
-            None => code.to_owned(),
-        };
-    }
-    // Traverse Display messages without dumping raw HTTP responses or headers.
-    let mut message = error.to_string();
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
 }
 
 impl AwsProvider {
@@ -66,10 +48,10 @@ impl AwsProvider {
     /// # Errors
     /// Returns an error for empty selectors, failed EC2 requests, or results
     /// missing a subnet ID or Availability Zone.
-    pub async fn resolve_subnets(
+    pub(super) async fn resolve_subnets(
         &self,
         terms: &[SubnetSelectorTerm],
-    ) -> Result<Vec<ResolvedSubnet>, SubnetResolutionError> {
+    ) -> Result<Vec<Subnet>, SubnetResolutionError> {
         if terms.is_empty() {
             return Err(SubnetResolutionError::InvalidSelector(
                 "at least one term is required",
@@ -99,7 +81,7 @@ impl AwsProvider {
                     .ok_or(SubnetResolutionError::InvalidResponse(
                         "an Availability Zone",
                     ))?;
-                subnets.insert(id.clone(), ResolvedSubnet { id, zone });
+                subnets.insert(id.clone(), Subnet { id, zone });
             }
         }
         Ok(subnets.into_values().collect())
@@ -121,19 +103,7 @@ fn filters(term: &SubnetSelectorTerm) -> Result<Vec<Filter>, SubnetResolutionErr
         }
         filters.push(Filter::builder().name("subnet-id").values(id).build());
     }
-    for (key, value) in &term.tags {
-        if key.is_empty() {
-            return Err(SubnetResolutionError::InvalidSelector(
-                "tag keys must not be empty",
-            ));
-        }
-        let (name, value) = if value == "*" {
-            ("tag-key".to_owned(), key)
-        } else {
-            (format!("tag:{key}"), value)
-        };
-        filters.push(Filter::builder().name(name).values(value).build());
-    }
+    add_tag_filters(&mut filters, &term.tags).map_err(SubnetResolutionError::InvalidSelector)?;
     Ok(filters)
 }
 

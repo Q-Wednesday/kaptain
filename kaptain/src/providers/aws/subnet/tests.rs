@@ -12,75 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use aws_sdk_ec2::config::http::HttpResponse;
-use aws_sdk_ec2::error::ErrorMetadata;
-use http::StatusCode;
-
 use super::*;
-
-fn selector(id: Option<&str>, tags: &[(&str, &str)]) -> SubnetSelectorTerm {
-    SubnetSelectorTerm {
-        id: id.map(str::to_owned),
-        tags: tags
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect(),
-    }
-}
+use crate::providers::aws::tests::assert_filters;
 
 #[test]
-fn filters_combine_id_tags_and_existence_without_losing_constraints() {
-    let term = selector(
-        Some("subnet-aaaa"),
-        &[
-            ("Name", "private-*"),
-            ("empty", ""),
-            ("owner", "*"),
-            ("purpose", "batch"),
-        ],
-    );
-    let filters = filters(&term).unwrap();
-    let actual: Vec<_> = filters
-        .iter()
-        .map(|filter| {
-            (
-                filter.name().unwrap(),
-                filter
-                    .values()
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        actual,
-        vec![
-            ("subnet-id", vec!["subnet-aaaa"]),
-            ("tag:Name", vec!["private-*"]),
-            ("tag:empty", vec![""]),
-            ("tag-key", vec!["owner"]),
-            ("tag:purpose", vec!["batch"]),
-        ]
-    );
-}
+fn filters_combine_subnet_id_and_tags() {
+    let term = SubnetSelectorTerm {
+        id: Some("subnet-aaaa".into()),
+        tags: BTreeMap::from([("purpose".into(), "batch".into())]),
+    };
 
-#[test]
-fn subnet_errors_include_aws_details_and_transport_causes() {
-    let service = DescribeSubnetsError::generic(
-        ErrorMetadata::builder()
-            .code("UnauthorizedOperation")
-            .message("Example permission denied")
-            .build(),
+    assert_filters(
+        &filters(&term).unwrap(),
+        &[("subnet-id", "subnet-aaaa"), ("tag:purpose", "batch")],
     );
-    let response = HttpResponse::new(
-        StatusCode::FORBIDDEN.as_u16().try_into().unwrap(),
-        "".into(),
-    );
-    let message = describe_subnets_error(&SdkError::service_error(service, response));
-    assert!(message.contains("UnauthorizedOperation"));
-    assert!(message.contains("Example permission denied"));
-
-    let timeout = SdkError::timeout_error(std::io::Error::other("Example endpoint timeout"));
-    assert!(describe_subnets_error(&timeout).contains("Example endpoint timeout"));
 }

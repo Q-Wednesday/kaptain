@@ -73,7 +73,10 @@ pub struct AWSNodeTemplateSpec {
 pub struct AWSNodeTemplateStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[x_kube(merge_strategy = ListMerge::Map(vec!["id".into()]))]
-    pub subnets: Vec<ResolvedSubnet>,
+    pub subnets: Vec<Subnet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["id".into()]))]
+    pub security_groups: Vec<SecurityGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[x_kube(merge_strategy = ListMerge::Map(vec!["type".into()]))]
     pub conditions: Vec<Condition>,
@@ -82,9 +85,17 @@ pub struct AWSNodeTemplateStatus {
 /// A subnet candidate returned by EC2, including its Availability Zone.
 #[derive(Clone, Debug, Deserialize, KubeSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ResolvedSubnet {
+pub struct Subnet {
     pub id: String,
     pub zone: String,
+}
+
+/// A security group candidate returned by EC2.
+#[derive(Clone, Debug, Deserialize, KubeSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityGroup {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
