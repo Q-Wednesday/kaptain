@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Controller configuration and cloud clients for KAPTAIN.
+//! Controller runtime, configuration, and cloud providers for KAPTAIN.
 
 mod config;
+mod controllers;
 mod providers;
 
 pub use config::{CloudProvider, Config, ConfigError};
 pub use providers::aws::{AwsConfigError, AwsProvider, SubnetResolutionError};
+pub use providers::run;

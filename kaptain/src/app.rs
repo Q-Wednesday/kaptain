@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 use tracing_subscriber::EnvFilter;
 
-use kaptain::{AwsProvider, CloudProvider, Config};
+use kaptain::Config;
 
 use crate::defaults::DEFAULT_LOG_LEVEL;
 use crate::version::COMMIT;
@@ -33,19 +33,9 @@ pub(crate) async fn run(config_path: PathBuf) -> Result<(), Box<dyn Error>> {
         "Starting Kaptain"
     );
     let config = Config::load(config_path)?;
-    let _kubernetes = kube::Client::try_default().await?;
+    let kube_client = kube::Client::try_default().await?;
 
-    match config.cloud_provider {
-        CloudProvider::Aws => {
-            let _aws = AwsProvider::load().await?;
-            tracing::info!(
-                cloud_provider = "aws",
-                "AWS and Kubernetes clients initialized"
-            );
-            shutdown_signal().await?;
-        }
-    }
-    Ok(())
+    kaptain::run(config, kube_client).await
 }
 
 fn init_logging() {
@@ -58,18 +48,4 @@ fn init_logging() {
         .with_ansi(std::io::stdout().is_terminal())
         .with_writer(std::io::stdout)
         .init();
-}
-
-async fn shutdown_signal() -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await
 }
