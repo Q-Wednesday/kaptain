@@ -26,6 +26,7 @@ use super::common::ResourceStatus;
     version = "v1alpha1",
     kind = "AWSCommitment",
     plural = "awscommitments",
+    shortname = "awscom",
     status = "ResourceStatus"
 )]
 #[serde(rename_all = "camelCase")]

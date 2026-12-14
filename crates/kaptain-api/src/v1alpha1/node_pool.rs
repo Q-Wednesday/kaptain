@@ -28,6 +28,7 @@ use super::common::ResourceStatus;
     version = "v1alpha1",
     kind = "NodePool",
     plural = "nodepools",
+    shortname = "np",
     status = "ResourceStatus"
 )]
 #[serde(rename_all = "camelCase")]

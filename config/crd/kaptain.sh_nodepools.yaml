@@ -8,6 +8,8 @@ spec:
   names:
     kind: NodePool
     plural: nodepools
+    shortNames:
+    - np
     singular: nodepool
   scope: Cluster
   versions:

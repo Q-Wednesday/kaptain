@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
     version = "v1alpha1",
     kind = "AWSNodeTemplate",
     plural = "awsnodetemplates",
+    shortname = "awsnt",
     status = "AWSNodeTemplateStatus",
     printcolumn(
         name = "Ready",

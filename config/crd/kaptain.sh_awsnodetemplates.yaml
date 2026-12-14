@@ -8,6 +8,8 @@ spec:
   names:
     kind: AWSNodeTemplate
     plural: awsnodetemplates
+    shortNames:
+    - awsnt
     singular: awsnodetemplate
   scope: Cluster
   versions:
