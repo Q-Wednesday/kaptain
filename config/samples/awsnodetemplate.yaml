@@ -9,7 +9,7 @@ spec:
         na-mock-lab: kind
   securityGroupSelectorTerms:
     - tags:
-        kaptain.sh/discovery: example-cluster
+        na-mock-lab: kind
   instanceProfile: example-node-profile
   amiFamily: AL2023
   amiSelectorTerms:

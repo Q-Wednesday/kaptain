@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-pub(super) const DEFAULT_MAX_CONCURRENT_RECONCILES: u16 = 100;
-pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
-pub(super) const RETRY_INTERVAL: Duration = Duration::from_secs(30);
-pub(super) const CONFLICT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const DEFAULT_MAX_CONCURRENT_RECONCILES: u16 = 100;
+pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const CONFLICT_RETRY_INTERVAL: Duration = Duration::from_secs(1);

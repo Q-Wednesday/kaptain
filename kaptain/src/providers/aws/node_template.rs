@@ -12,28 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Resolve AWSNodeTemplate subnets and publish generation-aware status.
+//! Resolve AWSNodeTemplate dependencies and publish generation-aware status.
 
+use std::fmt::Display;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
 use http::StatusCode;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::aws_node_template::{AWSNodeTemplateStatus, ResolvedSubnet};
+use kaptain_api::v1alpha1::aws_node_template::{AWSNodeTemplateStatus, SecurityGroup, Subnet};
 use kube::api::PostParams;
 use kube::runtime::controller::{Action, Config as ControllerConfig};
 use kube::runtime::{Controller, watcher};
 use kube::{Api, Client, ResourceExt};
 
-use super::conditions::{
+use super::AwsProvider;
+use super::security_group::SecurityGroupResolutionError;
+use super::subnet::SubnetResolutionError;
+use crate::controllers::conditions::{
     DEPENDENCIES_NOT_READY, DEPENDENCIES_UNKNOWN, INVALID_SELECTOR, READY, RESOLUTION_FAILED,
-    RESOLVED, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY,
+    RESOLVED, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY, STATUS_FALSE, STATUS_TRUE,
+    STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, set_condition,
 };
-use super::defaults::{
+use crate::controllers::defaults::{
     CONFLICT_RETRY_INTERVAL, DEFAULT_MAX_CONCURRENT_RECONCILES, REFRESH_INTERVAL, RETRY_INTERVAL,
 };
-use crate::{AwsProvider, SubnetResolutionError};
 
 struct Context {
     templates: Api<AWSNodeTemplate>,
@@ -41,7 +45,7 @@ struct Context {
 }
 
 /// Watch cluster-scoped templates until SIGINT or SIGTERM requests shutdown.
-pub(crate) async fn run(client: Client, provider: AwsProvider) {
+pub(super) async fn run(client: Client, provider: AwsProvider) {
     let templates = Api::all(client);
     let context = Arc::new(Context {
         templates: templates.clone(),
@@ -67,26 +71,39 @@ async fn reconcile(
         return Ok(Action::await_change());
     }
     let name = template.name_any();
-    let resolved = context
-        .provider
-        .resolve_subnets(&template.spec.subnet_selector_terms)
-        .await;
-    let interval = if resolved.as_ref().is_ok_and(|subnets| !subnets.is_empty()) {
+    let (subnets, security_groups) = tokio::join!(
+        context
+            .provider
+            .resolve_subnets(&template.spec.subnet_selector_terms),
+        context
+            .provider
+            .resolve_security_groups(&template.spec.security_group_selector_terms),
+    );
+    let interval = if subnets.as_ref().is_ok_and(|subnets| !subnets.is_empty())
+        && security_groups
+            .as_ref()
+            .is_ok_and(|groups| !groups.is_empty())
+    {
         REFRESH_INTERVAL
     } else {
         RETRY_INTERVAL
     };
-    if let Err(error) = &resolved {
+    if let Err(error) = &subnets {
         tracing::warn!(template = %name, %error, "Subnet resolution failed");
     }
-    let status = subnet_status(
+    if let Err(error) = &security_groups {
+        tracing::warn!(template = %name, %error, "Security group resolution failed");
+    }
+    let status = template_status(
         &template,
-        resolved,
+        subnets,
+        security_groups,
         Time(k8s_openapi::jiff::Timestamp::now()),
     );
     if template.status.as_ref() != Some(&status) {
         let mut updated = (*template).clone();
-        let count = status.subnets.len();
+        let subnets = status.subnets.len();
+        let security_groups = status.security_groups.len();
         updated.status = Some(status);
         // Keep resourceVersion from this read: a concurrent spec change must
         // conflict instead of accepting results for a different generation.
@@ -94,7 +111,7 @@ async fn reconcile(
             .templates
             .replace_status(&name, &PostParams::default(), &updated)
             .await?;
-        tracing::info!(template = %name, subnets = count, "Subnet status updated");
+        tracing::info!(template = %name, subnets, security_groups, "Template status updated");
     }
     Ok(Action::requeue(interval))
 }
@@ -111,22 +128,83 @@ fn error_policy(_: Arc<AWSNodeTemplate>, error: &kube::Error, _: Arc<Context>) -
     }
 }
 
-fn subnet_status(
+fn template_status(
     template: &AWSNodeTemplate,
-    result: Result<Vec<ResolvedSubnet>, SubnetResolutionError>,
+    subnets: Result<Vec<Subnet>, SubnetResolutionError>,
+    security_groups: Result<Vec<SecurityGroup>, SecurityGroupResolutionError>,
     now: Time,
 ) -> AWSNodeTemplateStatus {
     let generation = template.metadata.generation.unwrap_or_default();
-    let mut status = template.status.clone().unwrap_or_default();
-    let (subnets, state, reason, message) = match result {
-        Ok(subnets) if !subnets.is_empty() => (subnets, STATUS_TRUE, RESOLVED, String::new()),
-        Ok(_) => (
-            Vec::new(),
-            STATUS_FALSE,
+    let mut conditions = template
+        .status
+        .as_ref()
+        .map(|status| status.conditions.clone())
+        .unwrap_or_default();
+    let subnets = update_candidates(
+        &mut conditions,
+        SUBNETS_READY,
+        subnets,
+        |error| matches!(error, SubnetResolutionError::InvalidSelector(_)),
+        (
             SUBNETS_NOT_FOUND,
-            "No subnets match the configured selectors".to_owned(),
+            "No subnets match the configured selectors",
         ),
-        Err(error @ SubnetResolutionError::InvalidSelector(_)) => (
+        generation,
+        &now,
+    );
+    let security_groups = update_candidates(
+        &mut conditions,
+        SECURITY_GROUPS_READY,
+        security_groups,
+        |error| matches!(error, SecurityGroupResolutionError::InvalidSelector(_)),
+        (
+            SECURITY_GROUPS_NOT_FOUND,
+            "No security groups match the configured selectors",
+        ),
+        generation,
+        &now,
+    );
+    let failed = conditions.iter().any(|condition| {
+        matches!(
+            condition.type_.as_str(),
+            SUBNETS_READY | SECURITY_GROUPS_READY
+        ) && condition.observed_generation == Some(generation)
+            && condition.status == STATUS_FALSE
+    });
+    let (ready, reason) = if failed {
+        (STATUS_FALSE, DEPENDENCIES_NOT_READY)
+    } else {
+        (STATUS_UNKNOWN, DEPENDENCIES_UNKNOWN)
+    };
+    set_condition(
+        &mut conditions,
+        READY,
+        ready,
+        reason,
+        "Template dependency resolution is incomplete".to_owned(),
+        generation,
+        &now,
+    );
+    AWSNodeTemplateStatus {
+        subnets,
+        security_groups,
+        conditions,
+    }
+}
+
+fn update_candidates<T, E: Display>(
+    conditions: &mut Vec<Condition>,
+    kind: &str,
+    result: Result<Vec<T>, E>,
+    invalid_selector: impl FnOnce(&E) -> bool,
+    (not_found, message): (&str, &str),
+    generation: i64,
+    now: &Time,
+) -> Vec<T> {
+    let (candidates, state, reason, message) = match result {
+        Ok(items) if !items.is_empty() => (items, STATUS_TRUE, RESOLVED, String::new()),
+        Ok(items) => (items, STATUS_FALSE, not_found, message.to_owned()),
+        Err(error) if invalid_selector(&error) => (
             Vec::new(),
             STATUS_FALSE,
             INVALID_SELECTOR,
@@ -139,58 +217,8 @@ fn subnet_status(
             error.to_string(),
         ),
     };
-    status.subnets = subnets;
-    set_condition(
-        &mut status.conditions,
-        SUBNETS_READY,
-        state,
-        reason,
-        message,
-        generation,
-        &now,
-    );
-    let (ready, ready_reason) = if state == STATUS_FALSE {
-        (STATUS_FALSE, DEPENDENCIES_NOT_READY)
-    } else {
-        (STATUS_UNKNOWN, DEPENDENCIES_UNKNOWN)
-    };
-    set_condition(
-        &mut status.conditions,
-        READY,
-        ready,
-        ready_reason,
-        "Template dependency resolution is incomplete".to_owned(),
-        generation,
-        &now,
-    );
-    status
-}
-
-fn set_condition(
-    conditions: &mut Vec<Condition>,
-    kind: &str,
-    status: &str,
-    reason: &str,
-    message: String,
-    generation: i64,
-    now: &Time,
-) {
-    let mut condition = Condition {
-        type_: kind.to_owned(),
-        status: status.to_owned(),
-        observed_generation: Some(generation),
-        reason: reason.to_owned(),
-        message,
-        last_transition_time: now.clone(),
-    };
-    if let Some(current) = conditions.iter_mut().find(|current| current.type_ == kind) {
-        if current.status == status {
-            condition.last_transition_time = current.last_transition_time.clone();
-        }
-        *current = condition;
-    } else {
-        conditions.push(condition);
-    }
+    set_condition(conditions, kind, state, reason, message, generation, now);
+    candidates
 }
 
 #[cfg(test)]

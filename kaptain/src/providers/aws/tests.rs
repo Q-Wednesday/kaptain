@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use aws_sdk_ec2::config::http::HttpResponse;
+use aws_sdk_ec2::error::{ErrorMetadata, SdkError};
+use aws_sdk_ec2::operation::describe_subnets::DescribeSubnetsError;
+use http::StatusCode;
+
 use super::*;
 
 #[test]
@@ -21,4 +26,58 @@ fn missing_region_is_a_configuration_error() {
         AwsProvider::from_config(&config),
         Err(AwsConfigError::MissingRegion)
     ));
+}
+
+pub(super) fn assert_filters(filters: &[Filter], expected: &[(&str, &str)]) {
+    assert_eq!(filters.len(), expected.len());
+    for &(name, value) in expected {
+        let filter = filters
+            .iter()
+            .find(|filter| filter.name() == Some(name))
+            .unwrap_or_else(|| panic!("missing filter {name}"));
+        assert_eq!(filter.values(), [value], "{name}");
+    }
+}
+
+#[test]
+fn each_tag_is_a_separate_filter_even_with_wildcards() {
+    let tags = BTreeMap::from([
+        ("Name".into(), "node-*".into()),
+        ("empty".into(), String::new()),
+        ("environment".into(), "*".into()),
+        ("owner".into(), "*".into()),
+    ]);
+    let mut filters = Vec::new();
+    add_tag_filters(&mut filters, &tags).unwrap();
+
+    assert_filters(
+        &filters,
+        &[
+            ("tag:Name", "node-*"),
+            ("tag:empty", ""),
+            ("tag:environment", "*"),
+            ("tag:owner", "*"),
+        ],
+    );
+}
+
+#[test]
+fn sdk_errors_preserve_service_details_and_transport_causes() {
+    let service = DescribeSubnetsError::generic(
+        ErrorMetadata::builder()
+            .code("UnauthorizedOperation")
+            .message("Example permission denied")
+            .build(),
+    );
+    let response = HttpResponse::new(
+        StatusCode::FORBIDDEN.as_u16().try_into().unwrap(),
+        "".into(),
+    );
+    let message = sdk_error_message(&SdkError::service_error(service, response));
+    assert!(message.contains("UnauthorizedOperation"));
+    assert!(message.contains("Example permission denied"));
+
+    let timeout: SdkError<DescribeSubnetsError> =
+        SdkError::timeout_error(std::io::Error::other("Example endpoint timeout"));
+    assert!(sdk_error_message(&timeout).contains("Example endpoint timeout"));
 }

@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Controllers that reconcile cloud dependencies into Kubernetes status.
+//! Shared Kubernetes controller logic and defaults.
 
-pub(crate) mod aws_node_template;
-mod conditions;
-mod defaults;
+pub(crate) mod conditions;
+pub(crate) mod defaults;

@@ -12,18 +12,50 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Condition statuses, types, and reasons shared by resource controllers.
+//! Condition updates, types, and reasons shared by resource controllers.
 
-pub(super) const STATUS_TRUE: &str = "True";
-pub(super) const STATUS_FALSE: &str = "False";
-pub(super) const STATUS_UNKNOWN: &str = "Unknown";
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 
-pub(super) const READY: &str = "Ready";
-pub(super) const SUBNETS_READY: &str = "SubnetsReady";
+pub(crate) const STATUS_TRUE: &str = "True";
+pub(crate) const STATUS_FALSE: &str = "False";
+pub(crate) const STATUS_UNKNOWN: &str = "Unknown";
 
-pub(super) const RESOLVED: &str = "Resolved";
-pub(super) const SUBNETS_NOT_FOUND: &str = "SubnetsNotFound";
-pub(super) const INVALID_SELECTOR: &str = "InvalidSelector";
-pub(super) const RESOLUTION_FAILED: &str = "ResolutionFailed";
-pub(super) const DEPENDENCIES_NOT_READY: &str = "DependenciesNotReady";
-pub(super) const DEPENDENCIES_UNKNOWN: &str = "DependenciesUnknown";
+pub(crate) const READY: &str = "Ready";
+pub(crate) const SUBNETS_READY: &str = "SubnetsReady";
+pub(crate) const SECURITY_GROUPS_READY: &str = "SecurityGroupsReady";
+
+pub(crate) const RESOLVED: &str = "Resolved";
+pub(crate) const SUBNETS_NOT_FOUND: &str = "SubnetsNotFound";
+pub(crate) const SECURITY_GROUPS_NOT_FOUND: &str = "SecurityGroupsNotFound";
+pub(crate) const INVALID_SELECTOR: &str = "InvalidSelector";
+pub(crate) const RESOLUTION_FAILED: &str = "ResolutionFailed";
+pub(crate) const DEPENDENCIES_NOT_READY: &str = "DependenciesNotReady";
+pub(crate) const DEPENDENCIES_UNKNOWN: &str = "DependenciesUnknown";
+
+/// Preserve the transition time when only the reason, message, or generation changes.
+pub(crate) fn set_condition(
+    conditions: &mut Vec<Condition>,
+    kind: &str,
+    status: &str,
+    reason: &str,
+    message: String,
+    generation: i64,
+    now: &Time,
+) {
+    let mut condition = Condition {
+        type_: kind.to_owned(),
+        status: status.to_owned(),
+        observed_generation: Some(generation),
+        reason: reason.to_owned(),
+        message,
+        last_transition_time: now.clone(),
+    };
+    if let Some(current) = conditions.iter_mut().find(|current| current.type_ == kind) {
+        if current.status == status {
+            condition.last_transition_time = current.last_transition_time.clone();
+        }
+        *current = condition;
+    } else {
+        conditions.push(condition);
+    }
+}
