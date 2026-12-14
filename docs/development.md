@@ -32,9 +32,9 @@ cargo run --locked --jobs 1 -p kaptain
 
 ## Local development with Cloudemu
 
-Use an existing Kind cluster with Docker, kubectl and RKO installed. In the
-same shell, select the `kind-<name>` cluster in your kubeconfig and export
-`KIND_CLUSTER_NAME=<name>` (default `kind`).
+Use an existing Kind cluster with Docker, kubectl and RKO installed. Both
+scripts use the current kubectl context. Set `KIND_CLUSTER_NAME` (default
+`kind`) to the same cluster's Kind name for image loading.
 
 Run `./kaptain-dev/dev.sh up` once from the
 [Cloudemu repository](https://github.com/kaptain-sh/cloudemu/tree/development/kaptain-dev#start-cloudemu-once).
