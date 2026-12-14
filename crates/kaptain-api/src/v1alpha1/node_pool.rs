@@ -29,7 +29,17 @@ use super::common::ResourceStatus;
     kind = "NodePool",
     plural = "nodepools",
     shortname = "np",
-    status = "ResourceStatus"
+    status = "ResourceStatus",
+    printcolumn(
+        name = "Template",
+        type_ = "string",
+        json_path = ".spec.templateRef.name"
+    ),
+    printcolumn(
+        name = "Age",
+        type_ = "date",
+        json_path = ".metadata.creationTimestamp"
+    )
 )]
 #[serde(rename_all = "camelCase")]
 pub struct NodePoolSpec {
