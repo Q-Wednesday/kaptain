@@ -8,6 +8,8 @@ spec:
   names:
     kind: AWSCommitment
     plural: awscommitments
+    shortNames:
+    - awscom
     singular: awscommitment
   scope: Cluster
   versions:
