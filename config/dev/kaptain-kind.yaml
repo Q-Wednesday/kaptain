@@ -1,11 +1,4 @@
-# Local development only: Moto endpoint and dummy AWS profile.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: kaptain-system
-  labels:
-    kaptain.sh/managed-by: kaptain-local-kind-dev
----
+# Local development only. Cloudemu owns the namespace and AWS profile.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -42,22 +35,6 @@ metadata:
 data:
   config.yaml: |
     cloudProvider: aws
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: kaptain-aws-profile
-  namespace: kaptain-system
-data:
-  config: |
-    [default]
-    region = us-east-1
-    endpoint_url = http://moto.moto-dev.svc:5000
-  # Dummy credentials for the local Moto server only.
-  credentials: |
-    [default]
-    aws_access_key_id = testing
-    aws_secret_access_key = testing
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -107,4 +84,4 @@ spec:
             name: kaptain-config
         - name: aws-profile
           configMap:
-            name: kaptain-aws-profile
+            name: kaptain-dev-aws-profile

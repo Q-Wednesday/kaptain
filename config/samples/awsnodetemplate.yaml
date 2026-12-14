@@ -6,10 +6,10 @@ metadata:
 spec:
   subnetSelectorTerms:
     - tags:
-        na-mock-lab: kind
+        kaptain.sh/discovery: kind
   securityGroupSelectorTerms:
     - tags:
-        na-mock-lab: kind
+        kaptain.sh/discovery: kind
   role: kind-node
   amiFamily: AL2023
   amiSelectorTerms:
