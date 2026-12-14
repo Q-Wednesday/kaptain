@@ -141,11 +141,6 @@ spec:
                   type: object
                 maxItems: 50
                 type: array
-              instanceProfile:
-                maxLength: 2048
-                minLength: 1
-                nullable: true
-                type: string
               kubelet:
                 description: Initial typed kubelet settings; additional fields can be added compatibly.
                 nullable: true
@@ -158,9 +153,10 @@ spec:
                     type: integer
                 type: object
               role:
-                maxLength: 2048
+                description: Name of the existing IAM role for EC2 nodes.
+                maxLength: 64
                 minLength: 1
-                nullable: true
+                pattern: ^[a-zA-Z0-9_+=,.@-]+$
                 type: string
               securityGroupSelectorTerms:
                 items:
@@ -215,12 +211,11 @@ spec:
             required:
             - amiFamily
             - amiSelectorTerms
+            - role
             - securityGroupSelectorTerms
             - subnetSelectorTerms
             type: object
             x-kubernetes-validations:
-            - message: exactly one of role or instanceProfile must be configured
-              rule: (has(self.role)) != (has(self.instanceProfile))
             - message: an AMI alias must be the only AMI selector term
               rule: "!self.amiSelectorTerms.exists(t, has(t.alias)) || size(self.amiSelectorTerms) == 1"
             - message: at most one block device may be marked as the kubelet root volume

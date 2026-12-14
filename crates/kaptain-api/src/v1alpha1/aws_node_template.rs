@@ -42,10 +42,6 @@ use serde::{Deserialize, Serialize};
 )]
 #[serde(rename_all = "camelCase")]
 #[x_kube(validation = (
-    "(has(self.role)) != (has(self.instanceProfile))",
-    "exactly one of role or instanceProfile must be configured"
-))]
-#[x_kube(validation = (
     "!self.amiSelectorTerms.exists(t, has(t.alias)) || size(self.amiSelectorTerms) == 1",
     "an AMI alias must be the only AMI selector term"
 ))]
@@ -58,12 +54,9 @@ pub struct AWSNodeTemplateSpec {
     pub subnet_selector_terms: Vec<SubnetSelectorTerm>,
     #[schemars(length(min = 1, max = 30))]
     pub security_group_selector_terms: Vec<SecurityGroupSelectorTerm>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 2048))]
-    pub role: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 2048))]
-    pub instance_profile: Option<String>,
+    /// Name of the existing IAM role for EC2 nodes.
+    #[schemars(length(min = 1, max = 64), regex(pattern = "^[a-zA-Z0-9_+=,.@-]+$"))]
+    pub role: String,
     pub ami_family: AMIFamily,
     #[schemars(length(min = 1, max = 30))]
     pub ami_selector_terms: Vec<AMISelectorTerm>,

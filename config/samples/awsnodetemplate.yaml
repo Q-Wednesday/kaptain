@@ -10,7 +10,7 @@ spec:
   securityGroupSelectorTerms:
     - tags:
         na-mock-lab: kind
-  instanceProfile: example-node-profile
+  role: kind-node
   amiFamily: AL2023
   amiSelectorTerms:
     - id: ami-0123456789abcdef0

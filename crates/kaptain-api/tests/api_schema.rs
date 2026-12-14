@@ -175,14 +175,15 @@ fn pool_rejects_inconsistent_requirements_and_windows() {
 fn aws_template_validates_identity_selectors_and_disk_sizes() {
     let crd = AWSNodeTemplate::crd();
     let original = sample::<AWSNodeTemplate>(TEMPLATE);
+    let spec = &schema(&crd)["properties"]["spec"];
+    assert!(spec["properties"].get("instanceProfile").is_none());
     let mut identity = original.clone();
-    identity["spec"]["role"] = json!("example-node-role");
+    identity["spec"].as_object_mut().unwrap().remove("role");
     assert!(!accepts::<AWSNodeTemplateSpec>(&crd, &identity));
-    identity["spec"]
-        .as_object_mut()
-        .unwrap()
-        .remove("instanceProfile");
-    assert!(accepts::<AWSNodeTemplateSpec>(&crd, &identity));
+    for role in [json!(""), json!("path/to/role"), json!("a".repeat(65))] {
+        identity["spec"]["role"] = role;
+        assert!(!accepts::<AWSNodeTemplateSpec>(&crd, &identity));
+    }
     for terms in [
         json!([{}]),
         json!([{"alias": "al2023@latest", "id": "ami-0123456789abcdef0"}]),
