@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use aws_sdk_ec2::types::{IamInstanceProfileAssociation, IamInstanceProfileAssociationState};
 
 use super::{
-    AwsProvider, InstanceProfileError, PROFILE_PATH_PREFIX, owned_by, profile_path, request_error,
+    AWSProvider, InstanceProfileError, PROFILE_PATH_PREFIX, owned_by, profile_path, request_error,
 };
 
 /// A single IAM listing, keyed by the exact /kaptain/{uid}/ path.
@@ -40,7 +40,7 @@ impl ProfileIndex {
     }
 }
 
-impl AwsProvider {
+impl AWSProvider {
     /// Sweep the managed prefix once, or narrow the listing to one template on deletion.
     pub(in crate::providers::aws) async fn list_profiles(
         &self,

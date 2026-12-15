@@ -32,7 +32,7 @@ trait Provider {
 /// Returns an error if the selected provider cannot be initialized.
 pub async fn run(config: Config, client: Client) -> Result<(), Box<dyn Error>> {
     match config.cloud_provider {
-        CloudProvider::Aws => aws::AwsProvider::load().await?.run(client).await,
+        CloudProvider::AWS => aws::AWSProvider::load().await?.run(client).await,
     }
     Ok(())
 }

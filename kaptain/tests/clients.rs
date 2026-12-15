@@ -17,14 +17,14 @@
 use std::error::Error;
 use std::time::Duration;
 
-use kaptain::AwsProvider;
+use kaptain::AWSProvider;
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 
 #[tokio::test]
 #[ignore = "requires AWS credentials with EC2, public SSM parameter, and IAM read permissions"]
 async fn aws_clients_make_authenticated_read_only_requests() -> Result<(), Box<dyn Error>> {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let provider = AwsProvider::load().await?;
+        let provider = AWSProvider::load().await?;
         let zones = provider.ec2().describe_availability_zones().send().await?;
         assert!(!zones.availability_zones().is_empty());
         let parameter = provider

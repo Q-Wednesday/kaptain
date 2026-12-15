@@ -22,7 +22,7 @@ use aws_sdk_ec2::types::Filter;
 use kaptain_api::v1alpha1::aws_node_template::{Subnet, SubnetSelectorTerm};
 use thiserror::Error;
 
-use super::{AwsProvider, add_tag_filters, sdk_error_message};
+use super::{AWSProvider, add_tag_filters, sdk_error_message};
 
 const SUBNET_PAGE_SIZE: i32 = 500;
 
@@ -37,7 +37,7 @@ pub(super) enum SubnetResolutionError {
     InvalidResponse(&'static str),
 }
 
-impl AwsProvider {
+impl AWSProvider {
     /// Resolve the union of subnet selector terms, sorted and deduplicated by ID.
     ///
     /// Conditions within a term are ANDed. A tag value of `*` matches any value
