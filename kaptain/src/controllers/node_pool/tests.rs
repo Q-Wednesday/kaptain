@@ -19,8 +19,7 @@ use super::*;
 const KIND: &str = "AWSNodeTemplate";
 
 fn pool() -> NodePool {
-    let mut pool: NodePool =
-        serde_saphyr::from_str(include_str!("../../../../config/samples/nodepool.yaml")).unwrap();
+    let mut pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
     pool.metadata.generation = Some(3);
     pool
 }
