@@ -28,7 +28,7 @@ const SECURITY_GROUP_PAGE_SIZE: i32 = 500;
 
 /// Invalid selectors, EC2 request failures, or incomplete security group metadata.
 #[derive(Debug, Error)]
-pub(super) enum SecurityGroupResolutionError {
+pub(crate) enum SecurityGroupResolutionError {
     #[error("invalid security group selector: {0}")]
     InvalidSelector(&'static str),
     #[error("failed to describe EC2 security groups: {}", sdk_error_message(.0.as_ref()))]
@@ -47,7 +47,7 @@ impl AWSProvider {
     /// # Errors
     /// Returns an error for invalid selectors, failed EC2 requests, or results
     /// missing an ID or name. No matches returns an empty list.
-    pub(super) async fn resolve_security_groups(
+    pub(crate) async fn resolve_security_groups(
         &self,
         terms: &[SecurityGroupSelectorTerm],
     ) -> Result<Vec<SecurityGroup>, SecurityGroupResolutionError> {

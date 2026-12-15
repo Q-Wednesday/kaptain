@@ -28,7 +28,7 @@ const SUBNET_PAGE_SIZE: i32 = 500;
 
 /// Invalid selectors, EC2 request failures, or incomplete subnet metadata.
 #[derive(Debug, Error)]
-pub(super) enum SubnetResolutionError {
+pub(crate) enum SubnetResolutionError {
     #[error("invalid subnet selector: {0}")]
     InvalidSelector(&'static str),
     #[error("failed to describe EC2 subnets: {}", sdk_error_message(.0.as_ref()))]
@@ -48,7 +48,7 @@ impl AWSProvider {
     /// # Errors
     /// Returns an error for empty selectors, failed EC2 requests, or results
     /// missing a subnet ID or Availability Zone.
-    pub(super) async fn resolve_subnets(
+    pub(crate) async fn resolve_subnets(
         &self,
         terms: &[SubnetSelectorTerm],
     ) -> Result<Vec<Subnet>, SubnetResolutionError> {

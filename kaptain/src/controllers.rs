@@ -12,10 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared Kubernetes controller logic and defaults.
+//! Start the resource controllers for the configured cloud.
 
-pub(crate) mod cluster_version;
-pub(crate) mod conditions;
-pub(crate) mod defaults;
-pub(crate) mod labels;
-pub(crate) mod node_pool;
+mod cluster_version;
+mod conditions;
+mod defaults;
+mod node_pool;
+mod node_template;
+
+use std::error::Error;
+
+use kube::Client;
+
+use crate::Config;
+
+/// Run the NodePool and NodeTemplate controllers until shutdown.
+///
+/// # Errors
+/// Returns an error if the configured cloud provider cannot be initialized.
+pub async fn run(config: Config, client: Client) -> Result<(), Box<dyn Error>> {
+    let template = node_template::new(client.clone(), config.cloud_provider).await?;
+    tokio::join!(node_pool::run(client, template.resource()), template.run());
+    Ok(())
+}

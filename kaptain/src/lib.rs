@@ -27,8 +27,9 @@ macro_rules! sample {
 
 mod config;
 mod controllers;
+mod labels;
 mod providers;
 
 pub use config::{CloudProvider, Config, ConfigError};
+pub use controllers::run;
 pub use providers::aws::{AWSConfigError, AWSProvider};
-pub use providers::run;

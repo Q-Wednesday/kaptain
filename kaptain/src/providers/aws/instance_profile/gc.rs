@@ -24,16 +24,12 @@ use super::{
 
 /// A single IAM listing, keyed by the exact /kaptain/{uid}/ path.
 #[derive(Default)]
-pub(in crate::providers::aws) struct ProfileIndex {
+pub(crate) struct ProfileIndex {
     by_path: HashMap<String, Vec<String>>,
 }
 
 impl ProfileIndex {
-    pub(in crate::providers::aws) fn take_retired(
-        &mut self,
-        uid: &str,
-        keep: &[&str],
-    ) -> Vec<String> {
+    pub(crate) fn take_retired(&mut self, uid: &str, keep: &[&str]) -> Vec<String> {
         let mut names = self.by_path.remove(&profile_path(uid)).unwrap_or_default();
         names.retain(|name| !keep.iter().any(|k| k.eq_ignore_ascii_case(name)));
         names
@@ -42,7 +38,7 @@ impl ProfileIndex {
 
 impl AWSProvider {
     /// Sweep the managed prefix once, or narrow the listing to one template on deletion.
-    pub(in crate::providers::aws) async fn list_profiles(
+    pub(crate) async fn list_profiles(
         &self,
         uid: Option<&str>,
     ) -> Result<ProfileIndex, InstanceProfileError> {
@@ -67,7 +63,7 @@ impl AWSProvider {
     }
 
     /// Return false while an instance still depends on this profile.
-    pub(in crate::providers::aws) async fn release_profile(
+    pub(crate) async fn release_profile(
         &self,
         uid: &str,
         name: &str,
@@ -115,7 +111,7 @@ impl AWSProvider {
 
     /// EC2 association filters do not support tags. Match by ARN or ID after
     /// checking the template's ownership tag on the IAM profile.
-    pub(in crate::providers::aws) async fn associated_profiles(
+    pub(crate) async fn associated_profiles(
         &self,
     ) -> Result<HashSet<String>, InstanceProfileError> {
         let mut in_use = HashSet::new();

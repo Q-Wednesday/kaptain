@@ -26,7 +26,7 @@ const PROFILE_PATH_PREFIX: &str = "/kaptain/";
 const OWNER_TAG: &str = "kaptain.sh/awsnodetemplate-uid";
 
 #[derive(Debug, Error)]
-pub(super) enum InstanceProfileError {
+pub(crate) enum InstanceProfileError {
     #[error("IAM role {0} does not exist")]
     RoleNotFound(String),
     #[error("IAM instance profile {0} has a different owner or role")]
@@ -55,7 +55,7 @@ where
 
 /// Retries of one revision share a name. Switching A -> B -> A must not revive
 /// the first A profile while a previous sweep may still be deleting it.
-pub(super) fn profile_name(uid: &str, generation: i64) -> String {
+pub(crate) fn profile_name(uid: &str, generation: i64) -> String {
     format!("kaptain-g{generation}-{uid}")
 }
 
@@ -108,7 +108,7 @@ impl AWSProvider {
     }
 
     /// Use the last published profile when it still belongs to this template and role.
-    pub(super) async fn ensure_instance_profile(
+    pub(crate) async fn ensure_instance_profile(
         &self,
         uid: &str,
         generation: i64,
