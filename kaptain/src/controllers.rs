@@ -30,12 +30,12 @@ use crate::runtime::Manager;
 /// Run the NodePool and NodeTemplate controllers until shutdown.
 ///
 /// # Errors
-/// Returns an error if the configured cloud provider cannot be initialized.
+/// Returns an error if cloud initialization or shutdown signal handling fails.
 pub async fn run(config: Config, client: Client) -> Result<(), Box<dyn Error>> {
     let mut manager = Manager::default();
     let template =
         node_template::register(&mut manager, client.clone(), config.cloud_provider).await?;
     manager.register(node_pool::Controller::new(client, template));
-    manager.run().await;
+    manager.run().await?;
     Ok(())
 }
