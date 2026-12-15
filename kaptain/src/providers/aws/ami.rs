@@ -15,7 +15,7 @@
 //! Resolve image selectors through EC2 and EKS-optimized AMI aliases through SSM.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::error::Error as StdError;
 
 use aws_sdk_ec2::error::SdkError;
 use aws_sdk_ec2::operation::describe_images::DescribeImagesError;
@@ -27,15 +27,14 @@ use kaptain_api::v1alpha1::aws_node_template::{AMI, AMIFamily};
 use thiserror::Error;
 
 use super::{AWSProvider, sdk_error_message};
-use crate::controllers::cluster_version::ClusterVersion;
-use crate::controllers::labels::{ARCH_AMD64, ARCH_ARM64, LABEL_ARCH};
+use crate::labels::{ARCH_AMD64, ARCH_ARM64, LABEL_ARCH};
 
 #[derive(Debug, Error)]
-pub(super) enum AMIResolutionError {
+pub(crate) enum AMIResolutionError {
     #[error("invalid AMI selector: {0}")]
     InvalidSelector(&'static str),
     #[error("failed to get Kubernetes version: {0}")]
-    ClusterVersion(#[from] Arc<kube::Error>),
+    ClusterVersion(#[source] Box<dyn StdError + Send + Sync>),
     #[error("failed to get SSM parameter {path}: {}", sdk_error_message(.source.as_ref()))]
     GetParameter {
         path: String,
@@ -49,17 +48,23 @@ pub(super) enum AMIResolutionError {
 
 impl AWSProvider {
     /// Resolve one alias or a list of explicit IDs, then verify availability in EC2.
-    pub(super) async fn resolve_amis(
+    pub(crate) async fn resolve_amis<E>(
         &self,
         spec: &AWSNodeTemplateSpec,
-        version: &ClusterVersion,
-    ) -> Result<Vec<AMI>, AMIResolutionError> {
+        version: impl Future<Output = Result<String, E>>,
+    ) -> Result<Vec<AMI>, AMIResolutionError>
+    where
+        E: StdError + Send + Sync + 'static,
+    {
         let terms = spec.ami_selector_terms.as_slice();
         let filters = if let [term] = terms
             && let (None, Some(alias)) = (&term.id, &term.alias)
         {
             let alias = Alias::parse(&spec.ami_family, alias)?;
-            let [x86, arm] = alias.paths(&version.get().await?);
+            let version = version
+                .await
+                .map_err(|error| AMIResolutionError::ClusterVersion(Box::new(error)))?;
+            let [x86, arm] = alias.paths(&version);
             let (x86, arm) = tokio::try_join!(self.image_id(x86), self.image_id(arm))?;
             image_filters([x86, arm])
         } else if !terms.is_empty() && terms.iter().all(|t| t.id.is_some() && t.alias.is_none()) {

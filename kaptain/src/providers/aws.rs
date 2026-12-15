@@ -16,7 +16,6 @@
 
 mod ami;
 mod instance_profile;
-mod node_template;
 mod security_group;
 mod subnet;
 
@@ -25,11 +24,12 @@ use std::collections::BTreeMap;
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::Filter;
-use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kube::core::ApiResource;
 use thiserror::Error;
 
-use crate::controllers::node_pool;
+pub(crate) use ami::AMIResolutionError;
+pub(crate) use instance_profile::{InstanceProfileError, profile_name};
+pub(crate) use security_group::SecurityGroupResolutionError;
+pub(crate) use subnet::SubnetResolutionError;
 
 fn add_tag_filters(
     filters: &mut Vec<Filter>,
@@ -112,20 +112,6 @@ impl AWSProvider {
 
     pub fn iam(&self) -> &aws_sdk_iam::Client {
         &self.iam
-    }
-}
-
-impl super::Provider for AWSProvider {
-    async fn run(self, client: kube::Client) {
-        tracing::info!(
-            cloud_provider = "aws",
-            "AWS and Kubernetes clients initialized"
-        );
-        let template = ApiResource::erase::<AWSNodeTemplate>(&());
-        tokio::join!(
-            node_template::run(client.clone(), self),
-            node_pool::run(client, template),
-        );
     }
 }
 

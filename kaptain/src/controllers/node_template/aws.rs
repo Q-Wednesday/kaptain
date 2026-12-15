@@ -20,23 +20,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use http::StatusCode;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::aws_node_template::{AMI, AWSNodeTemplateStatus, SecurityGroup, Subnet};
 use kube::api::PostParams;
+use kube::core::ApiResource;
 use kube::runtime::controller::{Action, Config as ControllerConfig};
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
 use kube::runtime::reflector::Store;
-use kube::runtime::{Controller, watcher};
+use kube::runtime::{Controller as KubeController, watcher};
 use kube::{Api, Client, ResourceExt};
 use thiserror::Error;
 
-use super::AWSProvider;
-use super::ami::AMIResolutionError;
-use super::instance_profile::{InstanceProfileError, profile_name};
-use super::security_group::SecurityGroupResolutionError;
-use super::subnet::SubnetResolutionError;
+use super::NodeTemplateController;
 use crate::controllers::cluster_version::ClusterVersion;
 use crate::controllers::conditions::{
     AMI_NOT_FOUND, AMIS_READY, DEPENDENCIES_NOT_READY, DEPENDENCIES_UNKNOWN,
@@ -47,11 +45,15 @@ use crate::controllers::conditions::{
 use crate::controllers::defaults::{
     CONFLICT_RETRY_INTERVAL, DEFAULT_MAX_CONCURRENT_RECONCILES, REFRESH_INTERVAL, RETRY_INTERVAL,
 };
+use crate::providers::aws::{
+    AMIResolutionError, AWSConfigError, AWSProvider, InstanceProfileError,
+    SecurityGroupResolutionError, SubnetResolutionError, profile_name,
+};
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
 
-struct Context {
+pub(super) struct Controller {
     templates: Api<AWSNodeTemplate>,
     cluster_version: ClusterVersion,
     provider: AWSProvider,
@@ -73,36 +75,52 @@ enum ReconcileError {
     Stale,
 }
 
-/// Watch cluster-scoped templates until SIGINT or SIGTERM requests shutdown.
-pub(super) async fn run(client: Client, provider: AWSProvider) {
-    let templates = Api::all(client.clone());
-    let context = Arc::new(Context {
-        templates: templates.clone(),
-        cluster_version: ClusterVersion::new(client),
-        provider,
-    });
-    let controller = Controller::new(templates, watcher::Config::default())
-        .with_config(ControllerConfig::default().concurrency(DEFAULT_MAX_CONCURRENT_RECONCILES))
-        .shutdown_on_signal();
-    let store = controller.store();
-    let reconciles = controller
-        .run(reconcile, error_policy, context.clone())
-        .for_each(|result| async move {
-            if let Err(error) = result {
-                tracing::warn!(%error, "AWSNodeTemplate reconciliation failed");
+impl Controller {
+    pub(super) async fn new(client: Client) -> Result<Self, AWSConfigError> {
+        let provider = AWSProvider::load().await?;
+        tracing::info!(cloud_provider = "aws", "AWS clients initialized");
+        Ok(Self {
+            templates: Api::all(client.clone()),
+            cluster_version: ClusterVersion::new(client),
+            provider,
+        })
+    }
+}
+
+impl NodeTemplateController for Controller {
+    fn resource(&self) -> ApiResource {
+        ApiResource::erase::<AWSNodeTemplate>(&())
+    }
+
+    fn run(self: Arc<Self>) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let controller =
+                KubeController::new(self.templates.clone(), watcher::Config::default())
+                    .with_config(
+                        ControllerConfig::default().concurrency(DEFAULT_MAX_CONCURRENT_RECONCILES),
+                    )
+                    .shutdown_on_signal();
+            let store = controller.store();
+            let reconciles = controller
+                .run(reconcile, error_policy, self.clone())
+                .for_each(|result| async move {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "AWSNodeTemplate reconciliation failed");
+                    }
+                });
+            // Stop both periodic tasks when the controller shuts down.
+            tokio::select! {
+                () = reconciles => {}
+                () = self.cluster_version.run_refresh() => {}
+                () = run_profile_gc(store, &self) => {}
             }
-        });
-    // Stop both periodic tasks when the controller shuts down.
-    tokio::select! {
-        () = reconciles => {}
-        () = context.cluster_version.run_refresh() => {}
-        () = run_profile_gc(store, &context) => {}
+        })
     }
 }
 
 async fn reconcile(
     template: Arc<AWSNodeTemplate>,
-    context: Arc<Context>,
+    context: Arc<Controller>,
 ) -> Result<Action, FinalizerError<ReconcileError>> {
     let result = finalizer(&context.templates, FINALIZER, template, |event| async {
         match event {
@@ -132,7 +150,10 @@ fn template_uid(template: &AWSNodeTemplate) -> Result<&str, ReconcileError> {
         .ok_or(ReconcileError::MissingUid)
 }
 
-async fn resolve(template: &AWSNodeTemplate, context: &Context) -> Result<Action, ReconcileError> {
+async fn resolve(
+    template: &AWSNodeTemplate,
+    context: &Controller,
+) -> Result<Action, ReconcileError> {
     let uid = template_uid(template)?;
     let generation = template
         .metadata
@@ -153,7 +174,7 @@ async fn resolve(template: &AWSNodeTemplate, context: &Context) -> Result<Action
             .resolve_security_groups(&spec.security_group_selector_terms),
         context
             .provider
-            .resolve_amis(spec, &context.cluster_version),
+            .resolve_amis(spec, context.cluster_version.get()),
         context
             .provider
             .ensure_instance_profile(uid, generation, &spec.role, current),
@@ -210,7 +231,10 @@ async fn resolve(template: &AWSNodeTemplate, context: &Context) -> Result<Action
     Ok(Action::requeue(interval))
 }
 
-async fn finalize(template: &AWSNodeTemplate, context: &Context) -> Result<Action, ReconcileError> {
+async fn finalize(
+    template: &AWSNodeTemplate,
+    context: &Controller,
+) -> Result<Action, ReconcileError> {
     let uid = template_uid(template)?;
     let mut profiles = context.provider.list_profiles(Some(uid)).await?;
     let names = profiles.take_retired(uid, &[]);
@@ -221,7 +245,7 @@ async fn finalize(template: &AWSNodeTemplate, context: &Context) -> Result<Actio
     Ok(Action::await_change())
 }
 
-async fn run_profile_gc(store: Store<AWSNodeTemplate>, context: &Context) {
+async fn run_profile_gc(store: Store<AWSNodeTemplate>, context: &Controller) {
     loop {
         tokio::time::sleep(PROFILE_GC_INTERVAL).await;
         if let Err(error) = sweep_profiles(&store, context).await {
@@ -232,7 +256,7 @@ async fn run_profile_gc(store: Store<AWSNodeTemplate>, context: &Context) {
 
 async fn sweep_profiles(
     store: &Store<AWSNodeTemplate>,
-    context: &Context,
+    context: &Controller,
 ) -> Result<(), InstanceProfileError> {
     let templates = store.state();
     let eligible: Vec<_> = templates
@@ -292,7 +316,7 @@ fn protected_profiles(template: &AWSNodeTemplate) -> Option<(&str, &str, String)
 
 async fn cleanup_profiles(
     template: &AWSNodeTemplate,
-    context: &Context,
+    context: &Controller,
     names: Vec<String>,
     in_use: &HashSet<String>,
 ) -> Result<(), ReconcileError> {
@@ -316,7 +340,7 @@ async fn cleanup_profiles(
 fn error_policy(
     _: Arc<AWSNodeTemplate>,
     error: &FinalizerError<ReconcileError>,
-    _: Arc<Context>,
+    _: Arc<Controller>,
 ) -> Action {
     use FinalizerError::{AddFinalizer, ApplyFailed, CleanupFailed, RemoveFinalizer};
 
