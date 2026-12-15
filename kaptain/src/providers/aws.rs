@@ -14,6 +14,7 @@
 
 //! Shared AWS clients using the SDK's refreshable default credentials chain.
 
+mod instance_profile;
 mod node_template;
 mod security_group;
 mod subnet;

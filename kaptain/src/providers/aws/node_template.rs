@@ -14,8 +14,10 @@
 
 //! Resolve AWSNodeTemplate dependencies and publish generation-aware status.
 
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use http::StatusCode;
@@ -24,24 +26,48 @@ use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::aws_node_template::{AWSNodeTemplateStatus, SecurityGroup, Subnet};
 use kube::api::PostParams;
 use kube::runtime::controller::{Action, Config as ControllerConfig};
+use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
+use kube::runtime::reflector::Store;
 use kube::runtime::{Controller, watcher};
 use kube::{Api, Client, ResourceExt};
+use thiserror::Error;
 
 use super::AwsProvider;
+use super::instance_profile::{InstanceProfileError, profile_name};
 use super::security_group::SecurityGroupResolutionError;
 use super::subnet::SubnetResolutionError;
 use crate::controllers::conditions::{
-    DEPENDENCIES_NOT_READY, DEPENDENCIES_UNKNOWN, INVALID_SELECTOR, READY, RESOLUTION_FAILED,
-    RESOLVED, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY, STATUS_FALSE, STATUS_TRUE,
-    STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, set_condition,
+    DEPENDENCIES_NOT_READY, DEPENDENCIES_UNKNOWN, INSTANCE_PROFILE_CONFLICT,
+    INSTANCE_PROFILE_READY, INVALID_SELECTOR, READY, RESOLUTION_FAILED, RESOLVED, ROLE_NOT_FOUND,
+    SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN,
+    SUBNETS_NOT_FOUND, SUBNETS_READY, set_condition,
 };
 use crate::controllers::defaults::{
     CONFLICT_RETRY_INTERVAL, DEFAULT_MAX_CONCURRENT_RECONCILES, REFRESH_INTERVAL, RETRY_INTERVAL,
 };
 
+const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
+const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
+
 struct Context {
     templates: Api<AWSNodeTemplate>,
     provider: AwsProvider,
+}
+
+#[derive(Debug, Error)]
+enum ReconcileError {
+    #[error(transparent)]
+    Kubernetes(#[from] kube::Error),
+    #[error(transparent)]
+    Profile(#[from] InstanceProfileError),
+    #[error("AWSNodeTemplate is missing metadata.uid")]
+    MissingUid,
+    #[error("AWSNodeTemplate is missing metadata.generation")]
+    MissingGeneration,
+    #[error("an instance profile is still in use")]
+    ProfileInUse,
+    #[error("template changed during profile cleanup")]
+    Stale,
 }
 
 /// Watch cluster-scoped templates until SIGINT or SIGTERM requests shutdown.
@@ -51,72 +77,242 @@ pub(super) async fn run(client: Client, provider: AwsProvider) {
         templates: templates.clone(),
         provider,
     });
-    Controller::new(templates, watcher::Config::default())
+    let controller = Controller::new(templates, watcher::Config::default())
         .with_config(ControllerConfig::default().concurrency(DEFAULT_MAX_CONCURRENT_RECONCILES))
-        .shutdown_on_signal()
-        .run(reconcile, error_policy, context)
+        .shutdown_on_signal();
+    let store = controller.store();
+    let reconciles = controller
+        .run(reconcile, error_policy, context.clone())
         .for_each(|result| async move {
             if let Err(error) = result {
                 tracing::warn!(%error, "AWSNodeTemplate reconciliation failed");
             }
-        })
-        .await;
+        });
+    // Stop the periodic sweep with the controller, without another watch or detached task.
+    tokio::select! {
+        () = reconciles => {}
+        () = run_profile_gc(store, &context) => {}
+    }
 }
 
 async fn reconcile(
     template: Arc<AWSNodeTemplate>,
     context: Arc<Context>,
-) -> Result<Action, kube::Error> {
-    if template.metadata.deletion_timestamp.is_some() {
-        return Ok(Action::await_change());
+) -> Result<Action, FinalizerError<ReconcileError>> {
+    let result = finalizer(&context.templates, FINALIZER, template, |event| async {
+        match event {
+            Event::Apply(template) => resolve(&template, &context).await,
+            Event::Cleanup(template) => finalize(&template, &context).await,
+        }
+    })
+    .await;
+
+    // Any Ok from Cleanup removes the finalizer. Requeue only outside the helper.
+    match result {
+        Err(FinalizerError::CleanupFailed(ReconcileError::ProfileInUse)) => {
+            Ok(Action::requeue(RETRY_INTERVAL))
+        }
+        Err(FinalizerError::CleanupFailed(ReconcileError::Stale)) => {
+            Ok(Action::requeue(CONFLICT_RETRY_INTERVAL))
+        }
+        other => other,
     }
+}
+
+fn template_uid(template: &AWSNodeTemplate) -> Result<&str, ReconcileError> {
+    template
+        .metadata
+        .uid
+        .as_deref()
+        .ok_or(ReconcileError::MissingUid)
+}
+
+async fn resolve(template: &AWSNodeTemplate, context: &Context) -> Result<Action, ReconcileError> {
+    let uid = template_uid(template)?;
+    let generation = template
+        .metadata
+        .generation
+        .ok_or(ReconcileError::MissingGeneration)?;
     let name = template.name_any();
-    let (subnets, security_groups) = tokio::join!(
+    let spec = &template.spec;
+    let current = template
+        .status
+        .as_ref()
+        .and_then(|s| s.instance_profile.as_deref());
+    let (subnets, security_groups, profile) = tokio::join!(
         context
             .provider
-            .resolve_subnets(&template.spec.subnet_selector_terms),
+            .resolve_subnets(&spec.subnet_selector_terms),
         context
             .provider
-            .resolve_security_groups(&template.spec.security_group_selector_terms),
+            .resolve_security_groups(&spec.security_group_selector_terms),
+        context
+            .provider
+            .ensure_instance_profile(uid, generation, &spec.role, current),
     );
-    let interval = if subnets.as_ref().is_ok_and(|subnets| !subnets.is_empty())
-        && security_groups
-            .as_ref()
-            .is_ok_and(|groups| !groups.is_empty())
-    {
-        REFRESH_INTERVAL
-    } else {
-        RETRY_INTERVAL
-    };
     if let Err(error) = &subnets {
         tracing::warn!(template = %name, %error, "Subnet resolution failed");
     }
     if let Err(error) = &security_groups {
         tracing::warn!(template = %name, %error, "Security group resolution failed");
     }
+    if let Err(error) = &profile {
+        tracing::warn!(template = %name, %error, "Instance profile resolution failed");
+    }
     let status = template_status(
-        &template,
+        template,
         subnets,
         security_groups,
+        profile,
         Time(k8s_openapi::jiff::Timestamp::now()),
     );
+    let interval = if status.subnets.is_empty()
+        || status.security_groups.is_empty()
+        || status.instance_profile.is_none()
+    {
+        RETRY_INTERVAL
+    } else {
+        REFRESH_INTERVAL
+    };
     if template.status.as_ref() != Some(&status) {
-        let mut updated = (*template).clone();
-        let subnets = status.subnets.len();
-        let security_groups = status.security_groups.len();
+        let mut updated = template.clone();
         updated.status = Some(status);
         // Keep resourceVersion from this read: a concurrent spec change must
         // conflict instead of accepting results for a different generation.
-        context
+        let saved = context
             .templates
             .replace_status(&name, &PostParams::default(), &updated)
             .await?;
-        tracing::info!(template = %name, subnets, security_groups, "Template status updated");
+        if let Some(status) = &saved.status {
+            tracing::info!(
+                template = %name,
+                subnets = status.subnets.len(),
+                security_groups = status.security_groups.len(),
+                instance_profile = ?status.instance_profile,
+                "Template status updated"
+            );
+        }
     }
     Ok(Action::requeue(interval))
 }
 
-fn error_policy(_: Arc<AWSNodeTemplate>, error: &kube::Error, _: Arc<Context>) -> Action {
+async fn finalize(template: &AWSNodeTemplate, context: &Context) -> Result<Action, ReconcileError> {
+    let uid = template_uid(template)?;
+    let mut profiles = context.provider.list_profiles(Some(uid)).await?;
+    let names = profiles.take_retired(uid, &[]);
+    if !names.is_empty() {
+        let in_use = context.provider.associated_profiles().await?;
+        cleanup_profiles(template, context, names, &in_use).await?;
+    }
+    Ok(Action::await_change())
+}
+
+async fn run_profile_gc(store: Store<AWSNodeTemplate>, context: &Context) {
+    loop {
+        tokio::time::sleep(PROFILE_GC_INTERVAL).await;
+        if let Err(error) = sweep_profiles(&store, context).await {
+            tracing::warn!(%error, "Profile sweep skipped");
+        }
+    }
+}
+
+async fn sweep_profiles(
+    store: &Store<AWSNodeTemplate>,
+    context: &Context,
+) -> Result<(), InstanceProfileError> {
+    let templates = store.state();
+    let eligible: Vec<_> = templates
+        .iter()
+        .filter_map(|template| Some((template, protected_profiles(template)?)))
+        .collect();
+    if eligible.is_empty() {
+        return Ok(());
+    }
+
+    let mut profiles = context.provider.list_profiles(None).await?;
+    let mut pending = Vec::new();
+    for (template, (uid, current, reserved)) in eligible {
+        let names = profiles.take_retired(uid, &[current, &reserved]);
+        if !names.is_empty() {
+            pending.push((template, names));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    // Finish both paginated reads before deleting anything.
+    let in_use = context.provider.associated_profiles().await?;
+    for (template, names) in pending {
+        match cleanup_profiles(template, context, names, &in_use).await {
+            Ok(()) | Err(ReconcileError::ProfileInUse | ReconcileError::Stale) => {}
+            Err(error) => {
+                tracing::warn!(template = %template.name_any(), %error, "Profile cleanup failed")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Do not retire the previous profile until its replacement has been published.
+fn protected_profiles(template: &AWSNodeTemplate) -> Option<(&str, &str, String)> {
+    let uid = template.metadata.uid.as_deref()?;
+    let status = template.status.as_ref()?;
+    let generation = template.metadata.generation?;
+    if template.metadata.deletion_timestamp.is_some()
+        || !status.conditions.iter().any(|c| {
+            c.type_ == INSTANCE_PROFILE_READY
+                && c.observed_generation == Some(generation)
+                && c.status == STATUS_TRUE
+        })
+    {
+        return None;
+    }
+    // A recovery can create the generation's profile before its status update lands.
+    Some((
+        uid,
+        status.instance_profile.as_deref()?,
+        profile_name(uid, generation),
+    ))
+}
+
+async fn cleanup_profiles(
+    template: &AWSNodeTemplate,
+    context: &Context,
+    names: Vec<String>,
+    in_use: &HashSet<String>,
+) -> Result<(), ReconcileError> {
+    let uid = template_uid(template)?;
+    // Discard a list that could include profiles created by a newer revision.
+    let current = context.templates.get_metadata(&template.name_any()).await?;
+    if current.metadata.uid.as_deref() != Some(uid)
+        || current.metadata.resource_version != template.metadata.resource_version
+    {
+        return Err(ReconcileError::Stale);
+    }
+    let mut result = Ok(());
+    for name in names {
+        if !context.provider.release_profile(uid, &name, in_use).await? {
+            result = Err(ReconcileError::ProfileInUse);
+        }
+    }
+    result
+}
+
+fn error_policy(
+    _: Arc<AWSNodeTemplate>,
+    error: &FinalizerError<ReconcileError>,
+    _: Arc<Context>,
+) -> Action {
+    use FinalizerError::{AddFinalizer, ApplyFailed, CleanupFailed, RemoveFinalizer};
+
+    let error = match error {
+        AddFinalizer(e)
+        | RemoveFinalizer(e)
+        | ApplyFailed(ReconcileError::Kubernetes(e))
+        | CleanupFailed(ReconcileError::Kubernetes(e)) => e,
+        _ => return Action::requeue(RETRY_INTERVAL),
+    };
     match error {
         kube::Error::Api(response) if response.code == StatusCode::NOT_FOUND.as_u16() => {
             Action::await_change()
@@ -132,6 +328,7 @@ fn template_status(
     template: &AWSNodeTemplate,
     subnets: Result<Vec<Subnet>, SubnetResolutionError>,
     security_groups: Result<Vec<SecurityGroup>, SecurityGroupResolutionError>,
+    profile: Result<String, InstanceProfileError>,
     now: Time,
 ) -> AWSNodeTemplateStatus {
     let generation = template.metadata.generation.unwrap_or_default();
@@ -164,10 +361,11 @@ fn template_status(
         generation,
         &now,
     );
+    let instance_profile = update_profile(&mut conditions, profile, generation, &now);
     let failed = conditions.iter().any(|condition| {
         matches!(
             condition.type_.as_str(),
-            SUBNETS_READY | SECURITY_GROUPS_READY
+            SUBNETS_READY | SECURITY_GROUPS_READY | INSTANCE_PROFILE_READY
         ) && condition.observed_generation == Some(generation)
             && condition.status == STATUS_FALSE
     });
@@ -188,8 +386,42 @@ fn template_status(
     AWSNodeTemplateStatus {
         subnets,
         security_groups,
+        instance_profile,
         conditions,
     }
+}
+
+fn update_profile(
+    conditions: &mut Vec<Condition>,
+    result: Result<String, InstanceProfileError>,
+    generation: i64,
+    now: &Time,
+) -> Option<String> {
+    use InstanceProfileError as Error;
+
+    let (status, reason, message) = match &result {
+        Ok(_) => (STATUS_TRUE, RESOLVED, String::new()),
+        Err(error) => {
+            let (status, reason) = match error {
+                Error::RoleNotFound(_) => (STATUS_FALSE, ROLE_NOT_FOUND),
+                Error::Conflict(_) => (STATUS_FALSE, INSTANCE_PROFILE_CONFLICT),
+                Error::Request { .. } | Error::Unconfirmed(_) => {
+                    (STATUS_UNKNOWN, RESOLUTION_FAILED)
+                }
+            };
+            (status, reason, error.to_string())
+        }
+    };
+    set_condition(
+        conditions,
+        INSTANCE_PROFILE_READY,
+        status,
+        reason,
+        message,
+        generation,
+        now,
+    );
+    result.ok()
 }
 
 fn update_candidates<T, E: Display>(

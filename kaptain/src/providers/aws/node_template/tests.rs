@@ -42,7 +42,13 @@ fn security_groups() -> Vec<SecurityGroup> {
 }
 
 fn resolved_status(template: &AWSNodeTemplate, now: Time) -> AWSNodeTemplateStatus {
-    template_status(template, Ok(subnets()), Ok(security_groups()), now)
+    template_status(
+        template,
+        Ok(subnets()),
+        Ok(security_groups()),
+        Ok("workers".into()),
+        now,
+    )
 }
 
 fn condition<'a>(status: &'a AWSNodeTemplateStatus, kind: &str) -> &'a Condition {
@@ -60,6 +66,7 @@ fn resolution_is_stable_and_new_generations_do_not_reuse_ready() {
     let mut status = resolved_status(&template, now(1));
     assert_eq!(status.subnets, subnets());
     assert_eq!(status.security_groups, security_groups());
+    assert_eq!(status.instance_profile.as_deref(), Some("workers"));
     assert_eq!(condition(&status, "SubnetsReady").status, "True");
     assert_eq!(condition(&status, "SecurityGroupsReady").status, "True");
     assert_eq!(condition(&status, "Ready").status, "Unknown");
@@ -78,7 +85,12 @@ fn resolution_is_stable_and_new_generations_do_not_reuse_ready() {
     template.status = Some(status);
     template.metadata.generation = Some(5);
     let newer = resolved_status(&template, now(3));
-    for kind in ["Ready", "SubnetsReady", "SecurityGroupsReady"] {
+    for kind in [
+        "Ready",
+        "SubnetsReady",
+        "SecurityGroupsReady",
+        "InstanceProfileReady",
+    ] {
         assert_eq!(condition(&newer, kind).observed_generation, Some(5));
     }
     assert_eq!(condition(&newer, "Ready").status, "Unknown");
@@ -90,10 +102,41 @@ fn resolution_is_stable_and_new_generations_do_not_reuse_ready() {
 }
 
 #[test]
+fn gc_waits_for_current_status_and_preserves_the_published_profile() {
+    let mut template = template();
+    template.metadata.uid = Some("uid".into());
+    template.status = Some(resolved_status(&template, now(1)));
+    let (_, published, reserved) = protected_profiles(&template).unwrap();
+    assert_eq!(published, "workers");
+    assert_eq!(reserved, profile_name("uid", 4));
+
+    template.metadata.generation = Some(5);
+    assert_eq!(protected_profiles(&template), None);
+    template.status = Some(resolved_status(&template, now(2)));
+    template.metadata.deletion_timestamp = Some(now(3));
+    assert_eq!(protected_profiles(&template), None);
+}
+
+#[test]
+fn a_role_rollback_reserves_a_new_profile_name_across_retries() {
+    // A (g4) is eligible for GC once B (g5) is published. A (g6) needs a fresh name.
+    let retired = profile_name("uid", 4);
+    let rollback = profile_name("uid", 6);
+    assert_ne!(rollback, retired);
+    assert_eq!(profile_name("uid", 6), rollback);
+}
+
+#[test]
 fn unmatched_subnets_do_not_clear_security_groups() {
     let mut template = template();
     template.status = Some(resolved_status(&template, now(1)));
-    let status = template_status(&template, Ok(Vec::new()), Ok(security_groups()), now(2));
+    let status = template_status(
+        &template,
+        Ok(Vec::new()),
+        Ok(security_groups()),
+        Ok("workers".into()),
+        now(2),
+    );
 
     assert!(status.subnets.is_empty());
     assert_eq!(status.security_groups, security_groups());
@@ -111,6 +154,7 @@ fn failed_lookup_invalidates_candidates_until_a_later_success() {
             "an Availability Zone",
         )),
         Ok(security_groups()),
+        Ok("workers".into()),
         now(2),
     );
     assert!(status.subnets.is_empty());
@@ -131,7 +175,13 @@ fn unmatched_security_groups_clear_candidates_and_recover_without_blocking_subne
     let mut template = template();
     template.status = Some(resolved_status(&template, now(1)));
     template.metadata.generation = Some(5);
-    let status = template_status(&template, Ok(subnets()), Ok(Vec::new()), now(2));
+    let status = template_status(
+        &template,
+        Ok(subnets()),
+        Ok(Vec::new()),
+        Ok("workers".into()),
+        now(2),
+    );
     assert!(status.security_groups.is_empty());
     assert_eq!(status.subnets, subnets());
     let groups = condition(&status, "SecurityGroupsReady");
@@ -144,11 +194,52 @@ fn unmatched_security_groups_clear_candidates_and_recover_without_blocking_subne
     assert_eq!(ready.observed_generation, Some(5));
     template.status = Some(status.clone());
     assert_eq!(
-        template_status(&template, Ok(subnets()), Ok(Vec::new()), now(3)),
+        template_status(
+            &template,
+            Ok(subnets()),
+            Ok(Vec::new()),
+            Ok("workers".into()),
+            now(3)
+        ),
         status
     );
     let recovered = resolved_status(&template, now(4));
     assert_eq!(recovered.security_groups, security_groups());
     assert_eq!(condition(&recovered, "SecurityGroupsReady").status, "True");
     assert_eq!(condition(&recovered, "Ready").status, "Unknown");
+}
+
+#[test]
+fn profile_failure_clears_the_old_identity_but_preserves_network_results() {
+    let mut template = template();
+    template.status = Some(resolved_status(&template, now(1)));
+    template.metadata.generation = Some(5);
+    for (error, state, reason) in [
+        (
+            InstanceProfileError::RoleNotFound(template.spec.role.clone()),
+            "False",
+            "RoleNotFound",
+        ),
+        (
+            InstanceProfileError::Unconfirmed("waiting for IAM"),
+            "Unknown",
+            "ResolutionFailed",
+        ),
+    ] {
+        let status = template_status(
+            &template,
+            Ok(subnets()),
+            Ok(security_groups()),
+            Err(error),
+            now(2),
+        );
+        assert!(status.instance_profile.is_none());
+        assert_eq!(status.subnets, subnets());
+        assert_eq!(status.security_groups, security_groups());
+        let profile = condition(&status, "InstanceProfileReady");
+        assert_eq!(profile.status, state);
+        assert_eq!(profile.reason, reason);
+        assert_eq!(profile.observed_generation, Some(5));
+        assert_eq!(condition(&status, "Ready").status, state);
+    }
 }
