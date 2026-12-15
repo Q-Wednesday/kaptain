@@ -34,6 +34,9 @@ your change.
 
 ## Pull requests
 
+- Aim for at most 500 new lines of implementation code per PR to keep reviews
+  focused. Exclude tests and documentation from this target. For larger changes,
+  consider splitting the work or explain why the changes belong together.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md). Use `git commit -s` and keep one
   signed-off commit per PR unless maintainers request otherwise. Amend that
   commit for review fixes.
