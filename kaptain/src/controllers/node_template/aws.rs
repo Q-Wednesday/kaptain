@@ -24,7 +24,6 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::aws_node_template::{AMI, AWSNodeTemplateStatus, SecurityGroup, Subnet};
 use kube::api::PostParams;
-use kube::core::ApiResource;
 use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
 use kube::runtime::reflector::Store;
@@ -38,12 +37,14 @@ use crate::controllers::conditions::{
     RESOLVED, ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY, STATUS_FALSE,
     STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, set_condition,
 };
-use crate::controllers::defaults::REFRESH_INTERVAL;
+use crate::controllers::defaults::{REFRESH_INTERVAL, TEMPLATE_EVENT_BUFFER};
 use crate::providers::aws::{
     AMIResolutionError, AWSConfigError, AWSProvider, InstanceProfileError,
     SecurityGroupResolutionError, SubnetResolutionError, profile_name,
 };
-use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler};
+use crate::runtime::{
+    CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler, SharedWatch,
+};
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
@@ -70,18 +71,22 @@ enum ReconcileError {
     Stale,
 }
 
-pub(super) async fn register(
+pub(in crate::controllers) async fn register(
     manager: &mut Manager,
     client: Client,
-) -> Result<ApiResource, AWSConfigError> {
+) -> Result<SharedWatch<AWSNodeTemplate>, AWSConfigError> {
     let provider = AWSProvider::load().await?;
     tracing::info!(cloud_provider = "aws", "AWS clients initialized");
-    let (controller, store) = manager.register(Controller {
-        templates: Api::all(client.clone()),
-        cluster_version: ClusterVersion::new(client),
-        provider,
-    });
+    let (controller, templates) = manager.register_shared(
+        Controller {
+            templates: Api::all(client.clone()),
+            cluster_version: ClusterVersion::new(client),
+            provider,
+        },
+        TEMPLATE_EVENT_BUFFER,
+    );
 
+    let store = templates.store();
     let refresh = controller.clone();
     manager.add(async move { refresh.cluster_version.run_refresh().await });
     manager.add_periodic(PROFILE_GC_INTERVAL, move || {
@@ -93,7 +98,7 @@ pub(super) async fn register(
             }
         }
     });
-    Ok(ApiResource::erase::<AWSNodeTemplate>(&()))
+    Ok(templates)
 }
 
 impl Reconciler for Controller {

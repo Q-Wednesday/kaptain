@@ -12,24 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Select a template controller and the resource watched by NodePool.
+//! Cloud-specific node template controllers.
 
-mod aws;
-
-use std::error::Error;
-
-use kube::Client;
-use kube::core::ApiResource;
-
-use crate::CloudProvider;
-use crate::runtime::Manager;
-
-pub(super) async fn register(
-    manager: &mut Manager,
-    client: Client,
-    cloud: CloudProvider,
-) -> Result<ApiResource, Box<dyn Error>> {
-    match cloud {
-        CloudProvider::AWS => Ok(aws::register(manager, client).await?),
-    }
-}
+pub(super) mod aws;

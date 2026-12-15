@@ -11,7 +11,11 @@ subnets and security groups. The NodePool controller reports whether
 deleted. Check `TemplateRefResolved` in `kubectl get np -o yaml`. A resolved
 template can still have `Ready=False` or `Ready=Unknown`. Kaptain rechecks
 resolved references every five minutes and retries missing or deleting
-templates and lookup failures every 30 seconds.
+templates and lookup failures every 30 seconds. Both controllers share one
+template watch and cache. Changes enqueue the pools that reference that template.
+If the watch fails, NodePools report `TemplateRefResolved=Unknown` until the
+watch recovers or a new list completes. After a relist, Kaptain rechecks
+references even when the new list is empty.
 
 ## Getting started
 
@@ -39,7 +43,7 @@ cargo run --locked --jobs 1 -p kaptain -- --config config/samples/kaptain-config
 The configuration selects `cloudProvider: aws`. AWS credentials and region use
 the SDK's standard configuration chain, including shared profiles, IRSA, and
 EKS Pod Identity. The NodePool controller needs permission to list and watch
-`nodepools`, get `awsnodetemplates`, and update `nodepools/status`.
+`nodepools` and `awsnodetemplates`, and to update `nodepools/status`.
 
 ## Development
 

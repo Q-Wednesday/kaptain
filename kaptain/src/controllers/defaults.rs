@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Refresh interval for resolved controller dependencies.
+//! Cache and refresh settings for controller dependencies.
 
 use std::time::Duration;
 
+pub(super) const TEMPLATE_EVENT_BUFFER: usize = 128;
 pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
