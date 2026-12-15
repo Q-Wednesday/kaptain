@@ -23,11 +23,13 @@ pub(crate) const STATUS_UNKNOWN: &str = "Unknown";
 pub(crate) const READY: &str = "Ready";
 pub(crate) const SUBNETS_READY: &str = "SubnetsReady";
 pub(crate) const SECURITY_GROUPS_READY: &str = "SecurityGroupsReady";
+pub(crate) const AMIS_READY: &str = "AMIsReady";
 pub(crate) const INSTANCE_PROFILE_READY: &str = "InstanceProfileReady";
 
 pub(crate) const RESOLVED: &str = "Resolved";
 pub(crate) const SUBNETS_NOT_FOUND: &str = "SubnetsNotFound";
 pub(crate) const SECURITY_GROUPS_NOT_FOUND: &str = "SecurityGroupsNotFound";
+pub(crate) const AMI_NOT_FOUND: &str = "AMINotFound";
 pub(crate) const ROLE_NOT_FOUND: &str = "RoleNotFound";
 pub(crate) const INSTANCE_PROFILE_CONFLICT: &str = "InstanceProfileConflict";
 pub(crate) const INVALID_SELECTOR: &str = "InvalidSelector";

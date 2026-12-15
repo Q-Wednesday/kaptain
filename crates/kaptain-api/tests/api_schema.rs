@@ -184,15 +184,29 @@ fn aws_template_validates_identity_selectors_and_disk_sizes() {
         identity["spec"]["role"] = role;
         assert!(!accepts::<AWSNodeTemplateSpec>(&crd, &identity));
     }
-    for terms in [
-        json!([{}]),
-        json!([{"alias": "al2023@latest", "id": "ami-0123456789abcdef0"}]),
-        json!([{"alias": "al2023@latest"}, {"id": "ami-0123456789abcdef0"}]),
+    for (terms, valid) in [
+        (json!([{"alias": "al2023@latest"}]), true),
+        (json!([{"alias": "al2023@v20261201"}]), true),
+        (json!([{"alias": "al2023@v1.42.0"}]), false),
+        (json!([{"alias": "bottlerocket@latest"}]), false),
+        (json!([{"id": "ami-aaaa"}, {"id": "ami-bbbb"}]), true),
+        (json!([{}]), false),
+        (json!([{"name": "*"}]), false),
+        (json!([{"tags": {"Name": "workers"}}]), false),
+        (json!([{"alias": "al2023@latest", "id": "ami-aaaa"}]), false),
+        (
+            json!([{"alias": "al2023@latest"}, {"id": "ami-aaaa"}]),
+            false,
+        ),
     ] {
         let mut value = original.clone();
         value["spec"]["amiSelectorTerms"] = terms;
-        assert!(!accepts::<AWSNodeTemplateSpec>(&crd, &value));
+        assert_eq!(accepts::<AWSNodeTemplateSpec>(&crd, &value), valid);
     }
+    let mut bottlerocket = original.clone();
+    bottlerocket["spec"]["amiFamily"] = json!("Bottlerocket");
+    bottlerocket["spec"]["amiSelectorTerms"] = json!([{"alias": "bottlerocket@v1.42.0"}]);
+    assert!(accepts::<AWSNodeTemplateSpec>(&crd, &bottlerocket));
     for size in [json!(0), json!(-1), json!(""), json!("1".repeat(1025))] {
         let mut value = original.clone();
         value["spec"]["blockDeviceMappings"][0]["ebs"]["volumeSizeGiB"] = size;
@@ -232,6 +246,11 @@ fn aws_template_status_records_resolved_dependencies_and_condition_generations()
     value["status"] = json!({
         "subnets": [{"id": "subnet-aaaa", "zone": "us-east-1a"}],
         "securityGroups": [{"id": "sg-aaaa", "name": "workers"}],
+        "amis": [{
+            "id": "ami-aaaa",
+            "name": "example-eks-node",
+            "requirements": [{"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]}]
+        }],
         "instanceProfile": "example-node-profile",
         "conditions": [{
             "type": "SubnetsReady",
@@ -247,6 +266,8 @@ fn aws_template_status_records_resolved_dependencies_and_condition_generations()
     let status = template.status.unwrap();
     assert_eq!(status.subnets[0].zone, "us-east-1a");
     assert_eq!(status.security_groups[0].name, "workers");
+    assert_eq!(status.amis[0].name.as_deref(), Some("example-eks-node"));
+    assert_eq!(status.amis[0].requirements[0].key, "kubernetes.io/arch");
     assert_eq!(
         status.instance_profile.as_deref(),
         Some("example-node-profile")
@@ -255,14 +276,9 @@ fn aws_template_status_records_resolved_dependencies_and_condition_generations()
     let definition = schema(&crd);
     let properties = &definition["properties"]["status"]["properties"];
     assert!(properties.get("observedGeneration").is_none());
-    assert_eq!(
-        properties["subnets"]["x-kubernetes-list-map-keys"],
-        json!(["id"])
-    );
-    assert_eq!(
-        properties["securityGroups"]["x-kubernetes-list-map-keys"],
-        json!(["id"])
-    );
+    for key in ["subnets", "securityGroups", "amis"] {
+        assert_eq!(properties[key]["x-kubernetes-list-map-keys"], json!(["id"]));
+    }
 }
 
 fn assert_unsigned_bounds<R: DeserializeOwned, S: JsonSchema>(
