@@ -24,7 +24,11 @@ use std::collections::BTreeMap;
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::Filter;
+use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kube::core::ApiResource;
 use thiserror::Error;
+
+use crate::controllers::node_pool;
 
 fn add_tag_filters(
     filters: &mut Vec<Filter>,
@@ -116,7 +120,11 @@ impl super::Provider for AwsProvider {
             cloud_provider = "aws",
             "AWS and Kubernetes clients initialized"
         );
-        node_template::run(client, self).await;
+        let template = ApiResource::erase::<AWSNodeTemplate>(&());
+        tokio::join!(
+            node_template::run(client.clone(), self),
+            node_pool::run(client, template),
+        );
     }
 }
 

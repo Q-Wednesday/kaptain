@@ -16,3 +16,4 @@
 
 pub(crate) mod conditions;
 pub(crate) mod defaults;
+pub(crate) mod node_pool;

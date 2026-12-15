@@ -35,6 +35,11 @@ pub(crate) const RESOLUTION_FAILED: &str = "ResolutionFailed";
 pub(crate) const DEPENDENCIES_NOT_READY: &str = "DependenciesNotReady";
 pub(crate) const DEPENDENCIES_UNKNOWN: &str = "DependenciesUnknown";
 
+pub(crate) const TEMPLATE_REF_RESOLVED: &str = "TemplateRefResolved";
+pub(crate) const UNSUPPORTED_KIND: &str = "UnsupportedKind";
+pub(crate) const TEMPLATE_NOT_FOUND: &str = "TemplateNotFound";
+pub(crate) const TEMPLATE_DELETING: &str = "TemplateDeleting";
+
 /// Preserve the transition time when only the reason, message, or generation changes.
 pub(crate) fn set_condition(
     conditions: &mut Vec<Condition>,
