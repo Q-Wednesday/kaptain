@@ -24,8 +24,8 @@ use std::error::Error;
 
 use kube::Client;
 
-use crate::Config;
 use crate::runtime::Manager;
+use crate::{CloudProvider, Config};
 
 /// Run the NodePool and NodeTemplate controllers until shutdown.
 ///
@@ -33,9 +33,10 @@ use crate::runtime::Manager;
 /// Returns an error if cloud initialization or shutdown signal handling fails.
 pub async fn run(config: Config, client: Client) -> Result<(), Box<dyn Error>> {
     let mut manager = Manager::default();
-    let template =
-        node_template::register(&mut manager, client.clone(), config.cloud_provider).await?;
-    manager.register(node_pool::Controller::new(client, template));
+    let templates = match config.cloud_provider {
+        CloudProvider::AWS => node_template::aws::register(&mut manager, client.clone()).await?,
+    };
+    node_pool::register(&mut manager, client, templates);
     manager.run().await?;
     Ok(())
 }

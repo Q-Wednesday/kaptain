@@ -19,34 +19,61 @@ use std::sync::Arc;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kaptain_api::v1alpha1::{NodePool, common::ResourceStatus};
 use kube::api::PostParams;
-use kube::core::{ApiResource, DynamicObject, PartialObjectMeta};
+use kube::core::ClusterResourceScope;
 use kube::runtime::controller::Action;
-use kube::{Api, Client, ResourceExt};
+use kube::runtime::reflector::{ObjectRef, Store};
+use kube::{Api, Client, Resource, ResourceExt};
 
+use self::TemplateResolution::{Deleting, Failed, NotFound, Resolved, UnsupportedKind};
 use super::conditions::{
     RESOLUTION_FAILED, RESOLVED, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_DELETING,
     TEMPLATE_NOT_FOUND, TEMPLATE_REF_RESOLVED, UNSUPPORTED_KIND, set_condition,
 };
 use super::defaults::REFRESH_INTERVAL;
-use crate::runtime::{RETRY_INTERVAL, Reconciler};
+use crate::runtime::{
+    Manager, RETRY_INTERVAL, Reconciler, SharedStore, SharedWatch, WatchedResource,
+};
 
-pub(super) struct Controller {
+struct Controller<T: Resource<DynamicType = ()> + 'static> {
     pools: Api<NodePool>,
-    templates: Api<DynamicObject>,
-    template_kind: String,
+    templates: SharedStore<T>,
 }
 
-impl Controller {
-    pub(super) fn new(client: Client, template: ApiResource) -> Self {
-        Self {
-            pools: Api::all(client.clone()),
-            templates: Api::all_with(client, &template),
-            template_kind: template.kind,
-        }
-    }
+pub(super) fn register<T: WatchedResource<Scope = ClusterResourceScope>>(
+    manager: &mut Manager,
+    client: Client,
+    templates: SharedWatch<T>,
+) {
+    let pools = Controller {
+        pools: Api::all(client),
+        templates: templates.cache(),
+    };
+    manager
+        .controller(pools)
+        .watch(templates, referencing_pools)
+        .register();
 }
 
-impl Reconciler for Controller {
+fn referencing_pools<T: Resource<DynamicType = ()>>(
+    store: &Store<NodePool>,
+    template: &T,
+) -> Vec<ObjectRef<NodePool>> {
+    let kind = T::kind(&());
+    let name = template.name_any();
+    store
+        .state_filter(|pool| {
+            let reference = &pool.spec.template_ref;
+            reference.kind == kind && reference.name == name
+        })
+        .into_iter()
+        .map(|pool| ObjectRef::from_obj(pool.as_ref()))
+        .collect()
+}
+
+impl<T> Reconciler for Controller<T>
+where
+    T: Resource<DynamicType = ()> + Clone + Send + Sync + 'static,
+{
     type Resource = NodePool;
     type Error = kube::Error;
 
@@ -58,10 +85,7 @@ impl Reconciler for Controller {
         if pool.metadata.deletion_timestamp.is_some() {
             return Ok(Action::await_change());
         }
-        let lookup = self
-            .templates
-            .get_metadata_opt(&pool.spec.template_ref.name);
-        let (status, action) = resolve_template(&pool, &self.template_kind, lookup).await;
+        let (status, action) = resolve_template(&pool, &self.templates).await;
         if pool.status.as_ref() != Some(&status) {
             let mut updated = (*pool).clone();
             updated.status = Some(status);
@@ -73,41 +97,43 @@ impl Reconciler for Controller {
     }
 }
 
-async fn resolve_template(
+enum TemplateResolution {
+    Resolved,
+    UnsupportedKind,
+    NotFound,
+    Deleting,
+    Failed,
+}
+
+async fn resolve_template<T: Resource<DynamicType = ()> + Clone + 'static>(
     pool: &NodePool,
-    template_kind: &str,
-    lookup: impl Future<Output = kube::Result<Option<PartialObjectMeta>>>,
+    templates: &SharedStore<T>,
 ) -> (ResourceStatus, Action) {
+    let template_kind = T::kind(&());
     let reference = &pool.spec.template_ref;
     let name = &reference.name;
-    let (state, reason, message) = if reference.kind != template_kind {
+    let (resolution, message) = if reference.kind != template_kind {
         (
-            STATUS_FALSE,
-            UNSUPPORTED_KIND,
+            UnsupportedKind,
             format!("Expected {template_kind}, got {}", reference.kind),
         )
     } else {
-        match lookup.await {
-            Ok(Some(template)) if template.metadata.deletion_timestamp.is_some() => (
-                STATUS_FALSE,
-                TEMPLATE_DELETING,
-                format!("{template_kind} {name} is being deleted"),
-            ),
-            Ok(Some(_)) => (STATUS_TRUE, RESOLVED, String::new()),
-            Ok(None) => (
-                STATUS_FALSE,
-                TEMPLATE_NOT_FOUND,
-                format!("{template_kind} {name} not found"),
-            ),
-            Err(error) => {
-                tracing::warn!(pool = %pool.name_any(), template = %name, %error, "Template lookup failed");
-                (
-                    STATUS_UNKNOWN,
-                    RESOLUTION_FAILED,
-                    format!("Failed to read {template_kind} {name}"),
-                )
+        match templates.get(&ObjectRef::new(name)).await {
+            Ok(Some(template)) if template.meta().deletion_timestamp.is_some() => {
+                (Deleting, format!("{template_kind} {name} is being deleted"))
             }
+            Ok(Some(_)) => (Resolved, String::new()),
+            Ok(None) => (NotFound, format!("{template_kind} {name} not found")),
+            Err(_) => (Failed, format!("{template_kind} cache is unavailable")),
         }
+    };
+    let retry = Action::requeue(RETRY_INTERVAL);
+    let (state, reason, action) = match resolution {
+        Resolved => (STATUS_TRUE, RESOLVED, Action::requeue(REFRESH_INTERVAL)),
+        UnsupportedKind => (STATUS_FALSE, UNSUPPORTED_KIND, Action::await_change()),
+        NotFound => (STATUS_FALSE, TEMPLATE_NOT_FOUND, retry),
+        Deleting => (STATUS_FALSE, TEMPLATE_DELETING, retry),
+        Failed => (STATUS_UNKNOWN, RESOLUTION_FAILED, retry),
     };
     let generation = pool.metadata.generation.unwrap_or_default();
     let mut status = pool.status.clone().unwrap_or_default();
@@ -121,11 +147,6 @@ async fn resolve_template(
         generation,
         &Time(k8s_openapi::jiff::Timestamp::now()),
     );
-    let action = match reason {
-        RESOLVED => Action::requeue(REFRESH_INTERVAL),
-        UNSUPPORTED_KIND => Action::await_change(),
-        _ => Action::requeue(RETRY_INTERVAL),
-    };
     (status, action)
 }
 

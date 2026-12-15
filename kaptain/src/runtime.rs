@@ -14,6 +14,9 @@
 
 //! Run typed controllers and their supporting tasks until shutdown.
 
+mod shared;
+mod watch;
+
 use std::error::Error;
 use std::fmt::Debug;
 use std::io;
@@ -24,25 +27,32 @@ use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, join_all};
 use futures_util::stream::FuturesUnordered;
 use kube::runtime::controller::{Action, Config};
-use kube::runtime::reflector::Store;
-use kube::runtime::{Controller, watcher};
+use kube::runtime::reflector::{ReflectHandle, Store};
+use kube::runtime::{Controller, WatchStreamExt, reflector, watcher};
 use kube::{Api, Resource};
 use serde::de::DeserializeOwned;
 use tokio::sync::Notify;
 use tokio::time::interval;
 
+use self::watch::ControllerBuilder;
+pub(crate) use shared::SharedStore;
+
 const DEFAULT_MAX_CONCURRENT_RECONCILES: u16 = 100;
 pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const CONFLICT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+pub(crate) trait WatchedResource:
+    Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Send + Sync + 'static
+{
+}
+
+impl<K> WatchedResource for K where
+    K: Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Send + Sync + 'static
+{
+}
+
 pub(crate) trait Reconciler: Send + Sync + 'static {
-    type Resource: Resource<DynamicType = ()>
-        + Clone
-        + Debug
-        + DeserializeOwned
-        + Send
-        + Sync
-        + 'static;
+    type Resource: WatchedResource;
     type Error: ErrorPolicy;
 
     fn api(&self) -> &Api<Self::Resource>;
@@ -67,6 +77,22 @@ impl ErrorPolicy for kube::Error {
     }
 }
 
+/// The cache and event stream are backed by a single reflector.
+pub(crate) struct SharedWatch<K: WatchedResource> {
+    cache: SharedStore<K>,
+    events: ReflectHandle<K>,
+}
+
+impl<K: WatchedResource> SharedWatch<K> {
+    pub(crate) fn cache(&self) -> SharedStore<K> {
+        self.cache.clone()
+    }
+
+    pub(crate) fn store(&self) -> Store<K> {
+        self.events.reader()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Manager {
     controllers: Vec<BoxFuture<'static, ()>>,
@@ -75,18 +101,42 @@ pub(crate) struct Manager {
 }
 
 impl Manager {
-    /// Return the same reconciler and cache used by the controller.
-    pub(crate) fn register<R: Reconciler>(
+    fn register<R: Reconciler>(
         &mut self,
         reconciler: R,
-    ) -> (Arc<R>, Store<R::Resource>) {
-        let controller = Controller::new(reconciler.api().clone(), watcher::Config::default())
-            .graceful_shutdown_on(self.shutdown.clone().notified_owned());
-        let store = controller.store();
+        controller: Controller<R::Resource>,
+    ) -> Arc<R> {
+        let controller = controller.graceful_shutdown_on(self.shutdown.clone().notified_owned());
         let reconciler = Arc::new(reconciler);
         self.controllers
             .push(Box::pin(run_controller(controller, reconciler.clone())));
-        (reconciler, store)
+        reconciler
+    }
+
+    /// Drive the watch once and expose its cache and events to dependent controllers.
+    pub(crate) fn register_shared<R: Reconciler>(
+        &mut self,
+        reconciler: R,
+        buffer: usize,
+    ) -> (Arc<R>, SharedWatch<R::Resource>) {
+        let (store, writer) = reflector::store_shared(buffer);
+        let events = writer
+            .subscribe()
+            .expect("store_shared enables subscriptions");
+        let (cache, observe) = SharedStore::track(store);
+        let api = reconciler.api().clone();
+        let watch =
+            shared::recovering_watch(move || watcher(api.clone(), watcher::Config::default()));
+        let stream = reflector(writer, watch).inspect(observe).applied_objects();
+        let controller = Controller::for_stream(stream, events.reader());
+        (
+            self.register(reconciler, controller),
+            SharedWatch { cache, events },
+        )
+    }
+
+    pub(crate) fn controller<R: Reconciler>(&mut self, reconciler: R) -> ControllerBuilder<'_, R> {
+        ControllerBuilder::new(self, reconciler)
     }
 
     pub(crate) fn add(&mut self, task: impl Future<Output = ()> + Send + 'static) {
