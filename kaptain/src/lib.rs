@@ -19,5 +19,5 @@ mod controllers;
 mod providers;
 
 pub use config::{CloudProvider, Config, ConfigError};
-pub use providers::aws::{AwsConfigError, AwsProvider};
+pub use providers::aws::{AWSConfigError, AWSProvider};
 pub use providers::run;

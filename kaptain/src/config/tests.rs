@@ -18,7 +18,7 @@ use super::*;
 fn sample_selects_aws_and_existing_global_settings_remain_compatible() {
     let sample = include_str!("../../../config/samples/kaptain-config.yaml");
     let config: Config = serde_saphyr::from_str(sample).unwrap();
-    assert_eq!(config.cloud_provider, CloudProvider::Aws);
+    assert_eq!(config.cloud_provider, CloudProvider::AWS);
     let with_webhook =
         format!("{sample}\nprovisionFilterWebhook:\n  service:\n    name: example-policy\n");
     assert!(serde_saphyr::from_str::<Config>(&with_webhook).is_ok());

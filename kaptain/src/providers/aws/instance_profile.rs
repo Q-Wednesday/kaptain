@@ -20,7 +20,7 @@ use aws_sdk_iam::error::ProvideErrorMetadata;
 use aws_sdk_iam::types::{InstanceProfile, Tag};
 use thiserror::Error;
 
-use super::{AwsProvider, sdk_error_message};
+use super::{AWSProvider, sdk_error_message};
 
 const PROFILE_PATH_PREFIX: &str = "/kaptain/";
 const OWNER_TAG: &str = "kaptain.sh/awsnodetemplate-uid";
@@ -76,7 +76,7 @@ fn matches_role(profile: &InstanceProfile, uid: &str, role: &str) -> bool {
         && matches!(profile.roles(), [bound] if bound.role_name().eq_ignore_ascii_case(role))
 }
 
-impl AwsProvider {
+impl AWSProvider {
     async fn get_profile(
         &self,
         name: &str,

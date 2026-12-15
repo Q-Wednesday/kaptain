@@ -30,7 +30,7 @@ pub struct Config {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CloudProvider {
-    Aws,
+    AWS,
 }
 
 #[derive(Debug, Error)]

@@ -32,7 +32,7 @@ use kube::runtime::{Controller, watcher};
 use kube::{Api, Client, ResourceExt};
 use thiserror::Error;
 
-use super::AwsProvider;
+use super::AWSProvider;
 use super::instance_profile::{InstanceProfileError, profile_name};
 use super::security_group::SecurityGroupResolutionError;
 use super::subnet::SubnetResolutionError;
@@ -51,7 +51,7 @@ const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
 
 struct Context {
     templates: Api<AWSNodeTemplate>,
-    provider: AwsProvider,
+    provider: AWSProvider,
 }
 
 #[derive(Debug, Error)]
@@ -71,7 +71,7 @@ enum ReconcileError {
 }
 
 /// Watch cluster-scoped templates until SIGINT or SIGTERM requests shutdown.
-pub(super) async fn run(client: Client, provider: AwsProvider) {
+pub(super) async fn run(client: Client, provider: AWSProvider) {
     let templates = Api::all(client);
     let context = Arc::new(Context {
         templates: templates.clone(),

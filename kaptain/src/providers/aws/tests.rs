@@ -23,8 +23,8 @@ use super::*;
 fn missing_region_is_a_configuration_error() {
     let config = SdkConfig::builder().build();
     assert!(matches!(
-        AwsProvider::from_config(&config),
-        Err(AwsConfigError::MissingRegion)
+        AWSProvider::from_config(&config),
+        Err(AWSConfigError::MissingRegion)
     ));
 }
 
