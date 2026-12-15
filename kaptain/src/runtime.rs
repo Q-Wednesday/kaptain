@@ -26,7 +26,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, join_all};
 use futures_util::stream::FuturesUnordered;
-use kube::runtime::controller::{Action, Config};
+use kube::runtime::controller::{Action, Config, Error as ControllerError};
 use kube::runtime::reflector::{ReflectHandle, Store};
 use kube::runtime::{Controller, WatchStreamExt, reflector, watcher};
 use kube::{Api, Resource};
@@ -224,9 +224,12 @@ async fn run_controller<R: Reconciler>(controller: Controller<R::Resource>, reco
             reconciler,
         )
         .for_each(|result| async move {
-            if let Err(error) = result {
-                tracing::warn!(kind = %R::Resource::kind(&()), %error, "Reconciliation failed");
+            let Err(error) = result else { return };
+            // A delayed requeue can outlive the object it references.
+            if matches!(error, ControllerError::ObjectNotFound(_)) {
+                return;
             }
+            tracing::warn!(kind = %R::Resource::kind(&()), %error, "Reconciliation failed");
         })
         .await;
 }
