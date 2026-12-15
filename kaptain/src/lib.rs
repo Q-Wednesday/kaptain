@@ -14,6 +14,17 @@
 
 //! Controller runtime, configuration, and cloud providers for KAPTAIN.
 
+#[cfg(test)]
+macro_rules! sample {
+    ($file:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../config/samples/",
+            $file
+        ))
+    };
+}
+
 mod config;
 mod controllers;
 mod providers;

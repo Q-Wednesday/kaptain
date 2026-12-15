@@ -15,10 +15,8 @@
 use super::*;
 
 fn template() -> AWSNodeTemplate {
-    let mut template: AWSNodeTemplate = serde_saphyr::from_str(include_str!(
-        "../../../../../config/samples/awsnodetemplate.yaml"
-    ))
-    .unwrap();
+    let mut template: AWSNodeTemplate =
+        serde_saphyr::from_str(sample!("awsnodetemplate.yaml")).unwrap();
     template.metadata.generation = Some(4);
     template
 }
