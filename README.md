@@ -5,9 +5,13 @@ A next-generation Kubernetes node autoscaler and Karpenter alternative.
 ## Status
 
 Early development. Rust definitions and generated CRDs cover NodePool,
-AWSCommitment, and AWSNodeTemplate. The main binary loads controller configuration
-and initializes shared Kubernetes and AWS clients. Controllers and resource
-resolution are not implemented yet.
+AWSCommitment, and AWSNodeTemplate. The AWSNodeTemplate controller resolves
+subnets and security groups. The NodePool controller reports whether
+`spec.templateRef` points to an existing AWSNodeTemplate that is not being
+deleted. Check `TemplateRefResolved` in `kubectl get np -o yaml`. A resolved
+template can still have `Ready=False` or `Ready=Unknown`. Kaptain rechecks
+resolved references every five minutes and retries missing or deleting
+templates and lookup failures every 30 seconds.
 
 ## Getting started
 
@@ -25,7 +29,7 @@ Expected output:
 kaptain 0.1.0
 ```
 
-Start the client bootstrap with an AWS profile and a kubeconfig, or with the
+Start the controllers with an AWS profile and a kubeconfig, or with the
 corresponding in-cluster identities:
 
 ```sh
@@ -34,8 +38,8 @@ cargo run --locked --jobs 1 -p kaptain -- --config config/samples/kaptain-config
 
 The configuration selects `cloudProvider: aws`. AWS credentials and region use
 the SDK's standard configuration chain, including shared profiles, IRSA, and
-EKS Pod Identity. The process waits for SIGINT or SIGTERM after initializing
-clients; initialization does not verify cloud permissions or CR access.
+EKS Pod Identity. The NodePool controller needs permission to list and watch
+`nodepools`, get `awsnodetemplates`, and update `nodepools/status`.
 
 ## Development
 

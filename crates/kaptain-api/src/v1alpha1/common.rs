@@ -17,7 +17,7 @@ use kube::KubeSchema;
 use serde::{Deserialize, Serialize};
 
 /// Minimal status shared by the initial CRDs; controllers populate it later.
-#[derive(Clone, Debug, Default, Deserialize, KubeSchema, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, KubeSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
