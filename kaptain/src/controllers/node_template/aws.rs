@@ -15,7 +15,6 @@
 //! Resolve AWSNodeTemplate dependencies and publish generation-aware status.
 
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +24,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::aws_node_template::{AMI, AWSNodeTemplateStatus, SecurityGroup, Subnet};
 use kube::api::PostParams;
+use kube::core::ApiResource;
 use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
 use kube::runtime::reflector::Store;
@@ -43,19 +43,19 @@ use crate::providers::aws::{
     AMIResolutionError, AWSConfigError, AWSProvider, InstanceProfileError,
     SecurityGroupResolutionError, SubnetResolutionError, profile_name,
 };
-use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, RETRY_INTERVAL, Reconciler};
+use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler};
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
 
-pub(super) struct Controller {
+struct Controller {
     templates: Api<AWSNodeTemplate>,
     cluster_version: ClusterVersion,
     provider: AWSProvider,
 }
 
 #[derive(Debug, Error)]
-pub(super) enum ReconcileError {
+enum ReconcileError {
     #[error(transparent)]
     Kubernetes(#[from] kube::Error),
     #[error(transparent)]
@@ -70,16 +70,30 @@ pub(super) enum ReconcileError {
     Stale,
 }
 
-impl Controller {
-    pub(super) async fn new(client: Client) -> Result<Self, AWSConfigError> {
-        let provider = AWSProvider::load().await?;
-        tracing::info!(cloud_provider = "aws", "AWS clients initialized");
-        Ok(Self {
-            templates: Api::all(client.clone()),
-            cluster_version: ClusterVersion::new(client),
-            provider,
-        })
-    }
+pub(super) async fn register(
+    manager: &mut Manager,
+    client: Client,
+) -> Result<ApiResource, AWSConfigError> {
+    let provider = AWSProvider::load().await?;
+    tracing::info!(cloud_provider = "aws", "AWS clients initialized");
+    let (controller, store) = manager.register(Controller {
+        templates: Api::all(client.clone()),
+        cluster_version: ClusterVersion::new(client),
+        provider,
+    });
+
+    let refresh = controller.clone();
+    manager.add(async move { refresh.cluster_version.run_refresh().await });
+    manager.add_periodic(PROFILE_GC_INTERVAL, move || {
+        let controller = controller.clone();
+        let store = store.clone();
+        async move {
+            if let Err(error) = sweep_profiles(&store, &controller).await {
+                tracing::warn!(%error, "Profile sweep skipped");
+            }
+        }
+    });
+    Ok(ApiResource::erase::<AWSNodeTemplate>(&()))
 }
 
 impl Reconciler for Controller {
@@ -108,13 +122,6 @@ impl Reconciler for Controller {
                 Ok(Action::requeue(CONFLICT_RETRY_INTERVAL))
             }
             other => other,
-        }
-    }
-
-    async fn background(&self, store: Store<AWSNodeTemplate>) -> Infallible {
-        tokio::select! {
-            result = self.cluster_version.run_refresh() => result,
-            result = run_profile_gc(store, self) => result,
         }
     }
 }
@@ -243,15 +250,6 @@ async fn finalize(
         cleanup_profiles(template, context, names, &in_use).await?;
     }
     Ok(Action::await_change())
-}
-
-async fn run_profile_gc(store: Store<AWSNodeTemplate>, context: &Controller) -> Infallible {
-    loop {
-        tokio::time::sleep(PROFILE_GC_INTERVAL).await;
-        if let Err(error) = sweep_profiles(&store, context).await {
-            tracing::warn!(%error, "Profile sweep skipped");
-        }
-    }
 }
 
 async fn sweep_profiles(

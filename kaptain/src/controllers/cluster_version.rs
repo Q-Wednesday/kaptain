@@ -14,7 +14,6 @@
 
 //! Kubernetes major and minor version shared by concurrent reconciles.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use kube::Client;
@@ -53,7 +52,7 @@ impl ClusterVersion {
         version
     }
 
-    pub(crate) async fn run_refresh(&self) -> Infallible {
+    pub(crate) async fn run_refresh(&self) {
         self.initialized.notified().await;
         loop {
             let interval = match &*self.current.lock().await {

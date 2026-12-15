@@ -30,6 +30,6 @@ pub(super) async fn register(
     cloud: CloudProvider,
 ) -> Result<ApiResource, Box<dyn Error>> {
     match cloud {
-        CloudProvider::AWS => Ok(manager.register(aws::Controller::new(client).await?)),
+        CloudProvider::AWS => Ok(aws::register(manager, client).await?),
     }
 }
