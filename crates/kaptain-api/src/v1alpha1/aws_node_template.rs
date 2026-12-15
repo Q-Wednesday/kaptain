@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use k8s_openapi::api::core::v1::NodeSelectorRequirement;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::{CustomResource, KubeSchema};
@@ -44,6 +45,10 @@ use serde::{Deserialize, Serialize};
 #[x_kube(validation = (
     "!self.amiSelectorTerms.exists(t, has(t.alias)) || size(self.amiSelectorTerms) == 1",
     "an AMI alias must be the only AMI selector term"
+))]
+#[x_kube(validation = (
+    "self.amiSelectorTerms.all(t, !has(t.alias) || (self.amiFamily == 'AL2023' && t.alias.startsWith('al2023@')) || (self.amiFamily == 'Bottlerocket' && t.alias.startsWith('bottlerocket@')))",
+    "the AMI alias must match amiFamily"
 ))]
 #[x_kube(validation = (
     "!has(self.blockDeviceMappings) || self.blockDeviceMappings.filter(b, has(b.rootVolume) && b.rootVolume).size() <= 1",
@@ -81,6 +86,9 @@ pub struct AWSNodeTemplateStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[x_kube(merge_strategy = ListMerge::Map(vec!["id".into()]))]
     pub security_groups: Vec<SecurityGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["id".into()]))]
+    pub amis: Vec<AMI>,
     /// Name of the verified IAM instance profile for the current template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_profile: Option<String>,
@@ -103,6 +111,16 @@ pub struct Subnet {
 pub struct SecurityGroup {
     pub id: String,
     pub name: String,
+}
+
+/// An available EC2 image and the node requirements for using it.
+#[derive(Clone, Debug, Deserialize, KubeSchema, PartialEq, Serialize)]
+pub struct AMI {
+    pub id: String,
+    /// Image name returned by EC2, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub requirements: Vec<NodeSelectorRequirement>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -155,32 +173,25 @@ pub struct SecurityGroupSelectorTerm {
     pub tags: BTreeMap<String, String>,
 }
 
+/// Select an AMI by ID or use a single alias for the entire list.
 #[derive(Clone, Debug, Deserialize, KubeSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[x_kube(validation = (
-    "(has(self.alias)) || (has(self.id)) || (has(self.name)) || (has(self.tags) && size(self.tags) > 0)",
-    "an AMI selector needs an alias, id, name, or nonempty tags"
-))]
-#[x_kube(validation = (
-    "!has(self.alias) || (!has(self.id) && !has(self.name) && !has(self.owner) && (!has(self.tags) || size(self.tags) == 0))",
-    "an AMI alias cannot be combined with other selector fields"
+    "has(self.alias) != has(self.id)",
+    "an AMI selector must specify exactly one of alias or id"
 ))]
 pub struct AMISelectorTerm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(regex(pattern = "^(al2023|bottlerocket)@[^@]+$"), length(max = 128))]
+    #[schemars(
+        regex(
+            pattern = "^(al2023@(latest|v[0-9]{8})|bottlerocket@(latest|v?[0-9]+[.][0-9]+[.][0-9]+))$"
+        ),
+        length(max = 128)
+    )]
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(regex(pattern = "^ami-[a-z0-9]+$"), length(max = 63))]
     pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 255))]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 255))]
-    pub owner: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[schemars(length(max = 20))]
-    pub tags: BTreeMap<String, String>,
 }
 
 // EBS configuration with fixed GiB values or deferred disk-size expressions.

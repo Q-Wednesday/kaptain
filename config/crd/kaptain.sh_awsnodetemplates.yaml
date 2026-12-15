@@ -36,39 +36,22 @@ spec:
                 type: string
               amiSelectorTerms:
                 items:
+                  description: Select an AMI by ID or use a single alias for the entire list.
                   properties:
                     alias:
                       maxLength: 128
                       nullable: true
-                      pattern: ^(al2023|bottlerocket)@[^@]+$
+                      pattern: ^(al2023@(latest|v[0-9]{8})|bottlerocket@(latest|v?[0-9]+[.][0-9]+[.][0-9]+))$
                       type: string
                     id:
                       maxLength: 63
                       nullable: true
                       pattern: ^ami-[a-z0-9]+$
                       type: string
-                    name:
-                      maxLength: 255
-                      minLength: 1
-                      nullable: true
-                      type: string
-                    owner:
-                      maxLength: 255
-                      minLength: 1
-                      nullable: true
-                      type: string
-                    tags:
-                      additionalProperties:
-                        type: string
-                      type: object
                   type: object
                   x-kubernetes-validations:
-                  - message: an AMI selector needs an alias, id, name, or nonempty tags
-                    rule: >-
-                      (has(self.alias)) || (has(self.id)) || (has(self.name)) || (has(self.tags) &&
-                      size(self.tags) > 0)
-                  - message: an AMI alias cannot be combined with other selector fields
-                    rule: "!has(self.alias) || (!has(self.id) && !has(self.name) && !has(self.owner) && (!has(self.tags) || size(self.tags) == 0))"
+                  - message: an AMI selector must specify exactly one of alias or id
+                    rule: has(self.alias) != has(self.id)
                 maxItems: 30
                 minItems: 1
                 type: array
@@ -218,12 +201,64 @@ spec:
             x-kubernetes-validations:
             - message: an AMI alias must be the only AMI selector term
               rule: "!self.amiSelectorTerms.exists(t, has(t.alias)) || size(self.amiSelectorTerms) == 1"
+            - message: the AMI alias must match amiFamily
+              rule: >-
+                self.amiSelectorTerms.all(t, !has(t.alias) || (self.amiFamily == 'AL2023' &&
+                t.alias.startsWith('al2023@')) || (self.amiFamily == 'Bottlerocket' &&
+                t.alias.startsWith('bottlerocket@')))
             - message: at most one block device may be marked as the kubelet root volume
               rule: "!has(self.blockDeviceMappings) || self.blockDeviceMappings.filter(b, has(b.rootVolume) && b.rootVolume).size() <= 1"
           status:
             description: Resolved dependencies and conditions for the current template specification.
             nullable: true
             properties:
+              amis:
+                items:
+                  description: An available EC2 image and the node requirements for using it.
+                  properties:
+                    id:
+                      type: string
+                    name:
+                      description: Image name returned by EC2, when available.
+                      nullable: true
+                      type: string
+                    requirements:
+                      items:
+                        description: >-
+                          A node selector requirement is a selector that contains values, a key, and an
+                          operator that relates the key and values.
+                        properties:
+                          key:
+                            description: The label key that the selector applies to.
+                            type: string
+                          operator:
+                            description: >-
+                              Represents a key's relationship to a set of values. Valid operators are In,
+                              NotIn, Exists, DoesNotExist. Gt, and Lt.
+                            type: string
+                          values:
+                            description: >-
+                              An array of string values. If the operator is In or NotIn, the values array
+                              must be non-empty. If the operator is Exists or DoesNotExist, the values array must
+                              be empty. If the operator is Gt or Lt, the values array must have a single
+                              element, which will be interpreted as an integer. This array is replaced during a
+                              strategic merge patch.
+                            items:
+                              type: string
+                            type: array
+                        required:
+                        - key
+                        - operator
+                        type: object
+                      type: array
+                  required:
+                  - id
+                  - requirements
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
               conditions:
                 items:
                   description: >-

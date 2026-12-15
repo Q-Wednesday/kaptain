@@ -24,7 +24,7 @@ kube = { workspace = true, features = ["client", "runtime", "rustls-tls"] }
 serde.workspace = true
 serde-saphyr.workspace = true
 thiserror = "2.0"
-tokio = { version = "1", features = ["macros", "rt", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

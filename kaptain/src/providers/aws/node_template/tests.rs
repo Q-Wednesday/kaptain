@@ -41,11 +41,20 @@ fn security_groups() -> Vec<SecurityGroup> {
     }]
 }
 
+fn amis() -> Vec<AMI> {
+    vec![AMI {
+        id: "ami-aaaa".into(),
+        name: Some("example-eks-node".into()),
+        requirements: Vec::new(),
+    }]
+}
+
 fn resolved_status(template: &AWSNodeTemplate, now: Time) -> AWSNodeTemplateStatus {
     template_status(
         template,
         Ok(subnets()),
         Ok(security_groups()),
+        Ok(amis()),
         Ok("workers".into()),
         now,
     )
@@ -63,42 +72,46 @@ fn condition<'a>(status: &'a AWSNodeTemplateStatus, kind: &str) -> &'a Condition
 #[test]
 fn resolution_is_stable_and_new_generations_do_not_reuse_ready() {
     let mut template = template();
-    let mut status = resolved_status(&template, now(1));
+    let status = resolved_status(&template, now(1));
     assert_eq!(status.subnets, subnets());
     assert_eq!(status.security_groups, security_groups());
     assert_eq!(status.instance_profile.as_deref(), Some("workers"));
     assert_eq!(condition(&status, "SubnetsReady").status, "True");
     assert_eq!(condition(&status, "SecurityGroupsReady").status, "True");
-    assert_eq!(condition(&status, "Ready").status, "Unknown");
+    assert_eq!(condition(&status, "AMIsReady").status, "True");
+    assert_eq!(condition(&status, "Ready").status, "True");
     template.status = Some(status.clone());
     assert_eq!(resolved_status(&template, now(2)), status);
 
-    set_condition(
-        &mut status.conditions,
-        "Ready",
-        "True",
-        "Resolved",
-        String::new(),
-        4,
-        &now(1),
-    );
-    template.status = Some(status);
     template.metadata.generation = Some(5);
-    let newer = resolved_status(&template, now(3));
+    let newer = template_status(
+        &template,
+        Ok(subnets()),
+        Ok(security_groups()),
+        Ok(Vec::new()),
+        Ok("workers".into()),
+        now(3),
+    );
+    assert!(newer.amis.is_empty());
+    assert_eq!(condition(&newer, "AMIsReady").reason, "AMINotFound");
+    for kind in ["Ready", "AMIsReady"] {
+        let condition = condition(&newer, kind);
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.observed_generation, Some(5));
+        assert_eq!(condition.last_transition_time, now(3));
+    }
     for kind in [
-        "Ready",
         "SubnetsReady",
         "SecurityGroupsReady",
         "InstanceProfileReady",
     ] {
         assert_eq!(condition(&newer, kind).observed_generation, Some(5));
+        assert_eq!(condition(&newer, kind).last_transition_time, now(1));
     }
-    assert_eq!(condition(&newer, "Ready").status, "Unknown");
-    assert_eq!(condition(&newer, "Ready").last_transition_time, now(3));
-    assert_eq!(
-        condition(&newer, "SubnetsReady").last_transition_time,
-        now(1)
-    );
+    template.status = Some(newer);
+    let recovered = resolved_status(&template, now(4));
+    assert_eq!(recovered.amis, amis());
+    assert_eq!(condition(&recovered, "Ready").status, "True");
 }
 
 #[test]
@@ -134,6 +147,7 @@ fn unmatched_subnets_do_not_clear_security_groups() {
         &template,
         Ok(Vec::new()),
         Ok(security_groups()),
+        Ok(amis()),
         Ok("workers".into()),
         now(2),
     );
@@ -154,6 +168,7 @@ fn failed_lookup_invalidates_candidates_until_a_later_success() {
             "an Availability Zone",
         )),
         Ok(security_groups()),
+        Ok(amis()),
         Ok("workers".into()),
         now(2),
     );
@@ -179,6 +194,7 @@ fn unmatched_security_groups_clear_candidates_and_recover_without_blocking_subne
         &template,
         Ok(subnets()),
         Ok(Vec::new()),
+        Ok(amis()),
         Ok("workers".into()),
         now(2),
     );
@@ -198,6 +214,7 @@ fn unmatched_security_groups_clear_candidates_and_recover_without_blocking_subne
             &template,
             Ok(subnets()),
             Ok(Vec::new()),
+            Ok(amis()),
             Ok("workers".into()),
             now(3)
         ),
@@ -206,7 +223,7 @@ fn unmatched_security_groups_clear_candidates_and_recover_without_blocking_subne
     let recovered = resolved_status(&template, now(4));
     assert_eq!(recovered.security_groups, security_groups());
     assert_eq!(condition(&recovered, "SecurityGroupsReady").status, "True");
-    assert_eq!(condition(&recovered, "Ready").status, "Unknown");
+    assert_eq!(condition(&recovered, "Ready").status, "True");
 }
 
 #[test]
@@ -230,6 +247,7 @@ fn profile_failure_clears_the_old_identity_but_preserves_network_results() {
             &template,
             Ok(subnets()),
             Ok(security_groups()),
+            Ok(amis()),
             Err(error),
             now(2),
         );

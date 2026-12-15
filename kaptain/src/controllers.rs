@@ -14,6 +14,8 @@
 
 //! Shared Kubernetes controller logic and defaults.
 
+pub(crate) mod cluster_version;
 pub(crate) mod conditions;
 pub(crate) mod defaults;
+pub(crate) mod labels;
 pub(crate) mod node_pool;

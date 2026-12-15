@@ -23,7 +23,7 @@ use futures_util::StreamExt;
 use http::StatusCode;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::aws_node_template::{AWSNodeTemplateStatus, SecurityGroup, Subnet};
+use kaptain_api::v1alpha1::aws_node_template::{AMI, AWSNodeTemplateStatus, SecurityGroup, Subnet};
 use kube::api::PostParams;
 use kube::runtime::controller::{Action, Config as ControllerConfig};
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
@@ -33,14 +33,16 @@ use kube::{Api, Client, ResourceExt};
 use thiserror::Error;
 
 use super::AWSProvider;
+use super::ami::AMIResolutionError;
 use super::instance_profile::{InstanceProfileError, profile_name};
 use super::security_group::SecurityGroupResolutionError;
 use super::subnet::SubnetResolutionError;
+use crate::controllers::cluster_version::ClusterVersion;
 use crate::controllers::conditions::{
-    DEPENDENCIES_NOT_READY, DEPENDENCIES_UNKNOWN, INSTANCE_PROFILE_CONFLICT,
-    INSTANCE_PROFILE_READY, INVALID_SELECTOR, READY, RESOLUTION_FAILED, RESOLVED, ROLE_NOT_FOUND,
-    SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN,
-    SUBNETS_NOT_FOUND, SUBNETS_READY, set_condition,
+    AMI_NOT_FOUND, AMIS_READY, DEPENDENCIES_NOT_READY, DEPENDENCIES_UNKNOWN,
+    INSTANCE_PROFILE_CONFLICT, INSTANCE_PROFILE_READY, INVALID_SELECTOR, READY, RESOLUTION_FAILED,
+    RESOLVED, ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY, STATUS_FALSE,
+    STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, set_condition,
 };
 use crate::controllers::defaults::{
     CONFLICT_RETRY_INTERVAL, DEFAULT_MAX_CONCURRENT_RECONCILES, REFRESH_INTERVAL, RETRY_INTERVAL,
@@ -51,6 +53,7 @@ const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
 
 struct Context {
     templates: Api<AWSNodeTemplate>,
+    cluster_version: ClusterVersion,
     provider: AWSProvider,
 }
 
@@ -72,9 +75,10 @@ enum ReconcileError {
 
 /// Watch cluster-scoped templates until SIGINT or SIGTERM requests shutdown.
 pub(super) async fn run(client: Client, provider: AWSProvider) {
-    let templates = Api::all(client);
+    let templates = Api::all(client.clone());
     let context = Arc::new(Context {
         templates: templates.clone(),
+        cluster_version: ClusterVersion::new(client),
         provider,
     });
     let controller = Controller::new(templates, watcher::Config::default())
@@ -88,9 +92,10 @@ pub(super) async fn run(client: Client, provider: AWSProvider) {
                 tracing::warn!(%error, "AWSNodeTemplate reconciliation failed");
             }
         });
-    // Stop the periodic sweep with the controller, without another watch or detached task.
+    // Stop both periodic tasks when the controller shuts down.
     tokio::select! {
         () = reconciles => {}
+        () = context.cluster_version.run_refresh() => {}
         () = run_profile_gc(store, &context) => {}
     }
 }
@@ -139,13 +144,16 @@ async fn resolve(template: &AWSNodeTemplate, context: &Context) -> Result<Action
         .status
         .as_ref()
         .and_then(|s| s.instance_profile.as_deref());
-    let (subnets, security_groups, profile) = tokio::join!(
+    let (subnets, security_groups, amis, profile) = tokio::join!(
         context
             .provider
             .resolve_subnets(&spec.subnet_selector_terms),
         context
             .provider
             .resolve_security_groups(&spec.security_group_selector_terms),
+        context
+            .provider
+            .resolve_amis(spec, &context.cluster_version),
         context
             .provider
             .ensure_instance_profile(uid, generation, &spec.role, current),
@@ -156,6 +164,9 @@ async fn resolve(template: &AWSNodeTemplate, context: &Context) -> Result<Action
     if let Err(error) = &security_groups {
         tracing::warn!(template = %name, %error, "Security group resolution failed");
     }
+    if let Err(error) = &amis {
+        tracing::warn!(template = %name, %error, "AMI resolution failed");
+    }
     if let Err(error) = &profile {
         tracing::warn!(template = %name, %error, "Instance profile resolution failed");
     }
@@ -163,16 +174,18 @@ async fn resolve(template: &AWSNodeTemplate, context: &Context) -> Result<Action
         template,
         subnets,
         security_groups,
+        amis,
         profile,
         Time(k8s_openapi::jiff::Timestamp::now()),
     );
-    let interval = if status.subnets.is_empty()
-        || status.security_groups.is_empty()
-        || status.instance_profile.is_none()
+    let interval = if status
+        .conditions
+        .iter()
+        .any(|c| c.type_ == READY && c.status == STATUS_TRUE)
     {
-        RETRY_INTERVAL
-    } else {
         REFRESH_INTERVAL
+    } else {
+        RETRY_INTERVAL
     };
     if template.status.as_ref() != Some(&status) {
         let mut updated = template.clone();
@@ -188,6 +201,7 @@ async fn resolve(template: &AWSNodeTemplate, context: &Context) -> Result<Action
                 template = %name,
                 subnets = status.subnets.len(),
                 security_groups = status.security_groups.len(),
+                amis = status.amis.len(),
                 instance_profile = ?status.instance_profile,
                 "Template status updated"
             );
@@ -328,6 +342,7 @@ fn template_status(
     template: &AWSNodeTemplate,
     subnets: Result<Vec<Subnet>, SubnetResolutionError>,
     security_groups: Result<Vec<SecurityGroup>, SecurityGroupResolutionError>,
+    amis: Result<Vec<AMI>, AMIResolutionError>,
     profile: Result<String, InstanceProfileError>,
     now: Time,
 ) -> AWSNodeTemplateStatus {
@@ -361,34 +376,66 @@ fn template_status(
         generation,
         &now,
     );
-    let instance_profile = update_profile(&mut conditions, profile, generation, &now);
-    let failed = conditions.iter().any(|condition| {
-        matches!(
-            condition.type_.as_str(),
-            SUBNETS_READY | SECURITY_GROUPS_READY | INSTANCE_PROFILE_READY
-        ) && condition.observed_generation == Some(generation)
-            && condition.status == STATUS_FALSE
-    });
-    let (ready, reason) = if failed {
-        (STATUS_FALSE, DEPENDENCIES_NOT_READY)
-    } else {
-        (STATUS_UNKNOWN, DEPENDENCIES_UNKNOWN)
-    };
-    set_condition(
+    let amis = update_candidates(
         &mut conditions,
-        READY,
-        ready,
-        reason,
-        "Template dependency resolution is incomplete".to_owned(),
+        AMIS_READY,
+        amis,
+        |error| matches!(error, AMIResolutionError::InvalidSelector(_)),
+        (
+            AMI_NOT_FOUND,
+            "No available AMIs match the configured selectors",
+        ),
         generation,
         &now,
     );
+    let instance_profile = update_profile(&mut conditions, profile, generation, &now);
+    update_ready(&mut conditions, generation, &now);
     AWSNodeTemplateStatus {
         subnets,
         security_groups,
+        amis,
         instance_profile,
         conditions,
     }
+}
+
+fn update_ready(conditions: &mut Vec<Condition>, generation: i64, now: &Time) {
+    let states = [
+        SUBNETS_READY,
+        SECURITY_GROUPS_READY,
+        AMIS_READY,
+        INSTANCE_PROFILE_READY,
+    ]
+    .map(|kind| {
+        conditions
+            .iter()
+            .find(|c| c.type_ == kind && c.observed_generation == Some(generation))
+            .map_or(STATUS_UNKNOWN, |c| c.status.as_str())
+    });
+    let (status, reason, message) = if states.contains(&STATUS_FALSE) {
+        (
+            STATUS_FALSE,
+            DEPENDENCIES_NOT_READY,
+            "One or more template dependencies are not ready",
+        )
+    } else if states.iter().all(|state| *state == STATUS_TRUE) {
+        (STATUS_TRUE, RESOLVED, "")
+    } else {
+        (
+            STATUS_UNKNOWN,
+            DEPENDENCIES_UNKNOWN,
+            "Template dependency resolution is incomplete",
+        )
+    };
+    set_condition(
+        conditions,
+        READY,
+        status,
+        reason,
+        message.to_owned(),
+        generation,
+        now,
+    );
 }
 
 fn update_profile(
