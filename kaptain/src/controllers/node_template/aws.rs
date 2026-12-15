@@ -15,26 +15,22 @@
 //! Resolve AWSNodeTemplate dependencies and publish generation-aware status.
 
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
-use futures_util::future::BoxFuture;
 use http::StatusCode;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::aws_node_template::{AMI, AWSNodeTemplateStatus, SecurityGroup, Subnet};
 use kube::api::PostParams;
-use kube::core::ApiResource;
-use kube::runtime::controller::{Action, Config as ControllerConfig};
+use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
 use kube::runtime::reflector::Store;
-use kube::runtime::{Controller as KubeController, watcher};
 use kube::{Api, Client, ResourceExt};
 use thiserror::Error;
 
-use super::NodeTemplateController;
 use crate::controllers::cluster_version::ClusterVersion;
 use crate::controllers::conditions::{
     AMI_NOT_FOUND, AMIS_READY, DEPENDENCIES_NOT_READY, DEPENDENCIES_UNKNOWN,
@@ -42,13 +38,12 @@ use crate::controllers::conditions::{
     RESOLVED, ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY, STATUS_FALSE,
     STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, set_condition,
 };
-use crate::controllers::defaults::{
-    CONFLICT_RETRY_INTERVAL, DEFAULT_MAX_CONCURRENT_RECONCILES, REFRESH_INTERVAL, RETRY_INTERVAL,
-};
+use crate::controllers::defaults::REFRESH_INTERVAL;
 use crate::providers::aws::{
     AMIResolutionError, AWSConfigError, AWSProvider, InstanceProfileError,
     SecurityGroupResolutionError, SubnetResolutionError, profile_name,
 };
+use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, RETRY_INTERVAL, Reconciler};
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
@@ -60,7 +55,7 @@ pub(super) struct Controller {
 }
 
 #[derive(Debug, Error)]
-enum ReconcileError {
+pub(super) enum ReconcileError {
     #[error(transparent)]
     Kubernetes(#[from] kube::Error),
     #[error(transparent)]
@@ -87,58 +82,63 @@ impl Controller {
     }
 }
 
-impl NodeTemplateController for Controller {
-    fn resource(&self) -> ApiResource {
-        ApiResource::erase::<AWSNodeTemplate>(&())
+impl Reconciler for Controller {
+    type Resource = AWSNodeTemplate;
+    type Error = FinalizerError<ReconcileError>;
+
+    fn api(&self) -> &Api<AWSNodeTemplate> {
+        &self.templates
     }
 
-    fn run(self: Arc<Self>) -> BoxFuture<'static, ()> {
-        Box::pin(async move {
-            let controller =
-                KubeController::new(self.templates.clone(), watcher::Config::default())
-                    .with_config(
-                        ControllerConfig::default().concurrency(DEFAULT_MAX_CONCURRENT_RECONCILES),
-                    )
-                    .shutdown_on_signal();
-            let store = controller.store();
-            let reconciles = controller
-                .run(reconcile, error_policy, self.clone())
-                .for_each(|result| async move {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "AWSNodeTemplate reconciliation failed");
-                    }
-                });
-            // Stop both periodic tasks when the controller shuts down.
-            tokio::select! {
-                () = reconciles => {}
-                () = self.cluster_version.run_refresh() => {}
-                () = run_profile_gc(store, &self) => {}
+    async fn reconcile(&self, template: Arc<AWSNodeTemplate>) -> Result<Action, Self::Error> {
+        let result = finalizer(&self.templates, FINALIZER, template, |event| async {
+            match event {
+                Event::Apply(template) => resolve(&template, self).await,
+                Event::Cleanup(template) => finalize(&template, self).await,
             }
         })
+        .await;
+
+        // Any Ok from Cleanup removes the finalizer. Requeue only outside the helper.
+        match result {
+            Err(FinalizerError::CleanupFailed(ReconcileError::ProfileInUse)) => {
+                Ok(Action::requeue(RETRY_INTERVAL))
+            }
+            Err(FinalizerError::CleanupFailed(ReconcileError::Stale)) => {
+                Ok(Action::requeue(CONFLICT_RETRY_INTERVAL))
+            }
+            other => other,
+        }
+    }
+
+    async fn background(&self, store: Store<AWSNodeTemplate>) -> Infallible {
+        tokio::select! {
+            result = self.cluster_version.run_refresh() => result,
+            result = run_profile_gc(store, self) => result,
+        }
     }
 }
 
-async fn reconcile(
-    template: Arc<AWSNodeTemplate>,
-    context: Arc<Controller>,
-) -> Result<Action, FinalizerError<ReconcileError>> {
-    let result = finalizer(&context.templates, FINALIZER, template, |event| async {
-        match event {
-            Event::Apply(template) => resolve(&template, &context).await,
-            Event::Cleanup(template) => finalize(&template, &context).await,
-        }
-    })
-    .await;
+impl ErrorPolicy for FinalizerError<ReconcileError> {
+    fn retry_action(&self) -> Action {
+        use FinalizerError::{AddFinalizer, ApplyFailed, CleanupFailed, RemoveFinalizer};
 
-    // Any Ok from Cleanup removes the finalizer. Requeue only outside the helper.
-    match result {
-        Err(FinalizerError::CleanupFailed(ReconcileError::ProfileInUse)) => {
-            Ok(Action::requeue(RETRY_INTERVAL))
+        let error = match self {
+            AddFinalizer(e)
+            | RemoveFinalizer(e)
+            | ApplyFailed(ReconcileError::Kubernetes(e))
+            | CleanupFailed(ReconcileError::Kubernetes(e)) => e,
+            _ => return Action::requeue(RETRY_INTERVAL),
+        };
+        match error {
+            kube::Error::Api(status) if status.code == StatusCode::NOT_FOUND.as_u16() => {
+                Action::await_change()
+            }
+            kube::Error::Api(status) if status.code == StatusCode::CONFLICT.as_u16() => {
+                Action::requeue(CONFLICT_RETRY_INTERVAL)
+            }
+            _ => Action::requeue(RETRY_INTERVAL),
         }
-        Err(FinalizerError::CleanupFailed(ReconcileError::Stale)) => {
-            Ok(Action::requeue(CONFLICT_RETRY_INTERVAL))
-        }
-        other => other,
     }
 }
 
@@ -245,7 +245,7 @@ async fn finalize(
     Ok(Action::await_change())
 }
 
-async fn run_profile_gc(store: Store<AWSNodeTemplate>, context: &Controller) {
+async fn run_profile_gc(store: Store<AWSNodeTemplate>, context: &Controller) -> Infallible {
     loop {
         tokio::time::sleep(PROFILE_GC_INTERVAL).await;
         if let Err(error) = sweep_profiles(&store, context).await {
@@ -335,31 +335,6 @@ async fn cleanup_profiles(
         }
     }
     result
-}
-
-fn error_policy(
-    _: Arc<AWSNodeTemplate>,
-    error: &FinalizerError<ReconcileError>,
-    _: Arc<Controller>,
-) -> Action {
-    use FinalizerError::{AddFinalizer, ApplyFailed, CleanupFailed, RemoveFinalizer};
-
-    let error = match error {
-        AddFinalizer(e)
-        | RemoveFinalizer(e)
-        | ApplyFailed(ReconcileError::Kubernetes(e))
-        | CleanupFailed(ReconcileError::Kubernetes(e)) => e,
-        _ => return Action::requeue(RETRY_INTERVAL),
-    };
-    match error {
-        kube::Error::Api(response) if response.code == StatusCode::NOT_FOUND.as_u16() => {
-            Action::await_change()
-        }
-        kube::Error::Api(response) if response.code == StatusCode::CONFLICT.as_u16() => {
-            Action::requeue(CONFLICT_RETRY_INTERVAL)
-        }
-        _ => Action::requeue(RETRY_INTERVAL),
-    }
 }
 
 fn template_status(

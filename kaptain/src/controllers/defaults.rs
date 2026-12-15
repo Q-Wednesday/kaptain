@@ -12,11 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Default concurrency, refresh, and retry settings for dependency resolution.
+//! Refresh interval for resolved controller dependencies.
 
 use std::time::Duration;
 
-pub(crate) const DEFAULT_MAX_CONCURRENT_RECONCILES: u16 = 100;
-pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
-pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(30);
-pub(crate) const CONFLICT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
