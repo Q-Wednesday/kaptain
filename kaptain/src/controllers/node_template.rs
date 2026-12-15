@@ -17,24 +17,19 @@
 mod aws;
 
 use std::error::Error;
-use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
 use kube::Client;
 use kube::core::ApiResource;
 
 use crate::CloudProvider;
+use crate::runtime::Manager;
 
-pub(super) trait NodeTemplateController: Send + Sync {
-    fn resource(&self) -> ApiResource;
-    fn run(self: Arc<Self>) -> BoxFuture<'static, ()>;
-}
-
-pub(super) async fn new(
+pub(super) async fn register(
+    manager: &mut Manager,
     client: Client,
     cloud: CloudProvider,
-) -> Result<Arc<dyn NodeTemplateController>, Box<dyn Error>> {
+) -> Result<ApiResource, Box<dyn Error>> {
     match cloud {
-        CloudProvider::AWS => Ok(Arc::new(aws::Controller::new(client).await?)),
+        CloudProvider::AWS => Ok(manager.register(aws::Controller::new(client).await?)),
     }
 }

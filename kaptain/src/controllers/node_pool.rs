@@ -16,74 +16,60 @@
 
 use std::sync::Arc;
 
-use futures_util::StreamExt;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kaptain_api::v1alpha1::{NodePool, common::ResourceStatus};
 use kube::api::PostParams;
 use kube::core::{ApiResource, DynamicObject, PartialObjectMeta};
-use kube::runtime::controller::{Action, Config as ControllerConfig};
-use kube::runtime::{Controller, watcher};
+use kube::runtime::controller::Action;
 use kube::{Api, Client, ResourceExt};
 
 use super::conditions::{
     RESOLUTION_FAILED, RESOLVED, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_DELETING,
     TEMPLATE_NOT_FOUND, TEMPLATE_REF_RESOLVED, UNSUPPORTED_KIND, set_condition,
 };
-use super::defaults::{
-    CONFLICT_RETRY_INTERVAL, DEFAULT_MAX_CONCURRENT_RECONCILES, REFRESH_INTERVAL, RETRY_INTERVAL,
-};
+use super::defaults::REFRESH_INTERVAL;
+use crate::runtime::{RETRY_INTERVAL, Reconciler};
 
-struct Context {
+pub(super) struct Controller {
     pools: Api<NodePool>,
     templates: Api<DynamicObject>,
     template_kind: String,
 }
 
-pub(crate) async fn run(client: Client, template: ApiResource) {
-    let pools = Api::all(client.clone());
-    let context = Arc::new(Context {
-        pools: pools.clone(),
-        templates: Api::all_with(client, &template),
-        template_kind: template.kind,
-    });
-    Controller::new(pools, watcher::Config::default())
-        .with_config(ControllerConfig::default().concurrency(DEFAULT_MAX_CONCURRENT_RECONCILES))
-        .shutdown_on_signal()
-        .run(reconcile, error_policy, context)
-        .for_each(|result| async move {
-            if let Err(error) = result {
-                tracing::warn!(%error, "NodePool reconciliation failed");
-            }
-        })
-        .await;
-}
-
-async fn reconcile(pool: Arc<NodePool>, context: Arc<Context>) -> Result<Action, kube::Error> {
-    if pool.metadata.deletion_timestamp.is_some() {
-        return Ok(Action::await_change());
-    }
-    let lookup = context
-        .templates
-        .get_metadata_opt(&pool.spec.template_ref.name);
-    let (status, action) = resolve_template(&pool, &context.template_kind, lookup).await;
-    if pool.status.as_ref() != Some(&status) {
-        let mut updated = (*pool).clone();
-        updated.status = Some(status);
-        context
-            .pools
-            .replace_status(&pool.name_any(), &PostParams::default(), &updated)
-            .await?;
-    }
-    Ok(action)
-}
-
-fn error_policy(_: Arc<NodePool>, error: &kube::Error, _: Arc<Context>) -> Action {
-    match error {
-        kube::Error::Api(status) if status.is_not_found() => Action::await_change(),
-        kube::Error::Api(status) if status.is_conflict() => {
-            Action::requeue(CONFLICT_RETRY_INTERVAL)
+impl Controller {
+    pub(super) fn new(client: Client, template: ApiResource) -> Self {
+        Self {
+            pools: Api::all(client.clone()),
+            templates: Api::all_with(client, &template),
+            template_kind: template.kind,
         }
-        _ => Action::requeue(RETRY_INTERVAL),
+    }
+}
+
+impl Reconciler for Controller {
+    type Resource = NodePool;
+    type Error = kube::Error;
+
+    fn api(&self) -> &Api<NodePool> {
+        &self.pools
+    }
+
+    async fn reconcile(&self, pool: Arc<NodePool>) -> Result<Action, kube::Error> {
+        if pool.metadata.deletion_timestamp.is_some() {
+            return Ok(Action::await_change());
+        }
+        let lookup = self
+            .templates
+            .get_metadata_opt(&pool.spec.template_ref.name);
+        let (status, action) = resolve_template(&pool, &self.template_kind, lookup).await;
+        if pool.status.as_ref() != Some(&status) {
+            let mut updated = (*pool).clone();
+            updated.status = Some(status);
+            self.pools
+                .replace_status(&pool.name_any(), &PostParams::default(), &updated)
+                .await?;
+        }
+        Ok(action)
     }
 }
 

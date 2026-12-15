@@ -25,13 +25,17 @@ use std::error::Error;
 use kube::Client;
 
 use crate::Config;
+use crate::runtime::Manager;
 
 /// Run the NodePool and NodeTemplate controllers until shutdown.
 ///
 /// # Errors
 /// Returns an error if the configured cloud provider cannot be initialized.
 pub async fn run(config: Config, client: Client) -> Result<(), Box<dyn Error>> {
-    let template = node_template::new(client.clone(), config.cloud_provider).await?;
-    tokio::join!(node_pool::run(client, template.resource()), template.run());
+    let mut manager = Manager::default();
+    let template =
+        node_template::register(&mut manager, client.clone(), config.cloud_provider).await?;
+    manager.register(node_pool::Controller::new(client, template));
+    manager.run().await;
     Ok(())
 }

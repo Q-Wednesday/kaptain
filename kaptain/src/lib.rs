@@ -29,6 +29,7 @@ mod config;
 mod controllers;
 mod labels;
 mod providers;
+mod runtime;
 
 pub use config::{CloudProvider, Config, ConfigError};
 pub use controllers::run;
