@@ -12,28 +12,127 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Map changes from multiple resources into one controller's reconcile queue.
+//! Share one reflector per resource, scope and watch configuration.
 
+use std::sync::Arc;
+
+use async_broadcast::{InactiveReceiver, broadcast};
+use futures_util::{Stream, StreamExt};
 use kube::Api;
 use kube::runtime::reflector::{ObjectRef, Store};
-use kube::runtime::{Controller, watcher};
+use kube::runtime::watcher::Event;
+use kube::runtime::{Controller, WatchStreamExt, reflector, watcher};
 
-use super::{Manager, Reconciler, SharedWatch, WatchedResource};
+use super::shared::recovering_watch;
+use super::{Manager, Reconciler, SharedStore, WatchedResource};
 
-pub(crate) enum Watch<K: WatchedResource> {
-    Api(Api<K>),
-    Shared(SharedWatch<K>),
+const EVENT_BUFFER: usize = 128;
+
+#[derive(Clone)]
+enum Change<K> {
+    Applied(Arc<K>),
+    Deleted(Arc<K>),
 }
 
-impl<K: WatchedResource> From<Api<K>> for Watch<K> {
-    fn from(api: Api<K>) -> Self {
-        Self::Api(api)
+struct Watch<K: WatchedResource> {
+    url: String,
+    config: watcher::Config,
+    cache: SharedStore<K>,
+    events: InactiveReceiver<Change<K>>,
+}
+
+impl<K: WatchedResource> Watch<K> {
+    fn applied(&self) -> impl Stream<Item = Arc<K>> + 'static {
+        self.events
+            .activate_cloned()
+            .filter_map(|change| async move {
+                match change {
+                    Change::Applied(obj) => Some(obj),
+                    Change::Deleted(_) => None,
+                }
+            })
+    }
+
+    fn touched(&self) -> impl Stream<Item = Arc<K>> + 'static {
+        self.events.activate_cloned().map(|change| match change {
+            Change::Applied(obj) | Change::Deleted(obj) => obj,
+        })
     }
 }
 
-impl<K: WatchedResource> From<SharedWatch<K>> for Watch<K> {
-    fn from(watch: SharedWatch<K>) -> Self {
-        Self::Shared(watch)
+impl Manager {
+    fn watch<K: WatchedResource>(
+        &mut self,
+        api: &Api<K>,
+        config: watcher::Config,
+    ) -> Arc<Watch<K>> {
+        let api = api.clone();
+        let url = api.resource_url().to_owned();
+        let options = config.clone();
+        let source = recovering_watch(move || watcher(api.clone(), options.clone()));
+        self.share(url, config, source)
+    }
+
+    fn share<K: WatchedResource>(
+        &mut self,
+        url: String,
+        config: watcher::Config,
+        source: impl Stream<Item = watcher::Result<Event<K>>> + Send + 'static,
+    ) -> Arc<Watch<K>> {
+        if let Some(watch) = self
+            .watches
+            .iter()
+            .filter_map(|entry| entry.downcast_ref::<Arc<Watch<K>>>())
+            .find(|watch| watch.url == url && watch.config == config)
+        {
+            return watch.clone();
+        }
+
+        // A shared kube-rs writer retains deleted objects until every reader acknowledges
+        // them. Use a single writer and publish changes only after it updates the store.
+        let (store, writer) = reflector::store();
+        let (cache, observe) = SharedStore::track(store.clone());
+        let (mut sender, receiver) = broadcast(EVENT_BUFFER);
+        sender.set_await_active(false);
+        let watch = Arc::new(Watch {
+            url,
+            config,
+            cache,
+            events: receiver.deactivate(),
+        });
+        self.watches.push(Box::new(watch.clone()));
+        self.add(async move {
+            let events = reflector(writer, source).inspect(observe).default_backoff();
+            tokio::pin!(events);
+            while let Some(event) = events.next().await {
+                let change = match event {
+                    Err(error) => {
+                        tracing::warn!(kind = %K::kind(&()), %error, "Watch failed");
+                        continue;
+                    }
+                    Ok(_) if sender.receiver_count() == 0 => continue,
+                    Ok(Event::Apply(obj)) => Change::Applied(Arc::new(obj)),
+                    Ok(Event::Delete(obj)) => Change::Deleted(Arc::new(obj)),
+                    Ok(Event::Init | Event::InitApply(_)) => continue,
+                    Ok(Event::InitDone) => {
+                        // Publish only the committed snapshot, never a partial relist.
+                        for obj in store.state() {
+                            if sender.broadcast_direct(Change::Applied(obj)).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                // The cache must keep updating after the last event consumer leaves.
+                let _ = sender.broadcast_direct(change).await;
+            }
+        });
+        watch
+    }
+
+    pub(crate) fn store<K: WatchedResource>(&mut self, api: &Api<K>) -> SharedStore<K> {
+        self.watch(api, watcher::Config::default()).cache.clone()
     }
 }
 
@@ -42,41 +141,44 @@ pub(crate) struct ControllerBuilder<'a, R: Reconciler> {
     manager: &'a mut Manager,
     reconciler: R,
     controller: Controller<R::Resource>,
+    cache: SharedStore<R::Resource>,
 }
 
 impl<'a, R: Reconciler> ControllerBuilder<'a, R> {
     pub(super) fn new(manager: &'a mut Manager, reconciler: R) -> Self {
-        let controller = Controller::new(reconciler.api().clone(), watcher::Config::default());
+        let watch = manager.watch(reconciler.api(), reconciler.watch_config());
+        let cache = watch.cache.clone();
+        let controller = Controller::for_shared_stream(watch.applied(), cache.store.clone());
         Self {
             manager,
             reconciler,
             controller,
+            cache,
         }
     }
 
     /// The mapper selects primary objects from the controller's store for each event.
     pub(crate) fn watch<K: WatchedResource>(
         mut self,
-        source: impl Into<Watch<K>>,
+        api: &Api<K>,
         map: impl Fn(&Store<R::Resource>, &K) -> Vec<ObjectRef<R::Resource>> + Send + Sync + 'static,
     ) -> Self {
         let store = self.controller.store();
-        self.controller = match source.into() {
-            Watch::Api(api) => {
-                self.controller
-                    .watches(api, watcher::Config::default(), move |event| {
-                        map(&store, &event)
-                    })
-            }
-            Watch::Shared(SharedWatch { cache, events }) => self
-                .controller
-                .reconcile_all_on(cache.resyncs())
-                .watches_shared_stream(events, move |event| map(&store, &event)),
-        };
+        let watch = self.manager.watch(api, watcher::Config::default());
+        self.controller = self
+            .controller
+            .reconcile_all_on(watch.cache.resyncs())
+            .watches_shared_stream(watch.touched(), move |event| map(&store, &event));
         self
     }
 
-    pub(crate) fn register(self) {
-        self.manager.register(self.reconciler, self.controller);
+    pub(crate) fn register(self) -> (Arc<R>, SharedStore<R::Resource>) {
+        (
+            self.manager.register(self.reconciler, self.controller),
+            self.cache,
+        )
     }
 }
+
+#[cfg(test)]
+mod tests;

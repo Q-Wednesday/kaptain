@@ -256,8 +256,7 @@ async fn changing_the_reference_replaces_stale_success_and_preserves_other_condi
 async fn a_not_ready_template_resolves_until_deleted() {
     let template = template_with_readiness(1, STATUS_FALSE);
     let pool = pool();
-    let (store, writer) = reflector::store_shared(1);
-    let mut events = writer.subscribe().unwrap();
+    let (store, writer) = reflector::store();
     let (templates, observe) = SharedStore::track(store);
     let input = stream::iter([
         Ok(Event::Init),
@@ -267,9 +266,8 @@ async fn a_not_ready_template_resolves_until_deleted() {
     ]);
     let mut source = std::pin::pin!(reflector(writer, input).inspect(observe).touched_objects());
     for expected in ["TemplateRefResolved", "TemplateNotFound"] {
-        source.next().await.unwrap().unwrap();
         assert_eq!(
-            events.next().await.unwrap().name_any(),
+            source.next().await.unwrap().unwrap().name_any(),
             pool.spec.template_ref.name
         );
         let (status, _) = resolve_template(&pool, &templates).await;

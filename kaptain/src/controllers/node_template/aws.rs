@@ -37,14 +37,12 @@ use crate::controllers::conditions::{
     STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, condition_status,
     set_condition, set_ready,
 };
-use crate::controllers::defaults::{REFRESH_INTERVAL, TEMPLATE_EVENT_BUFFER};
+use crate::controllers::defaults::REFRESH_INTERVAL;
 use crate::providers::aws::{
     AMIResolutionError, AWSConfigError, AWSProvider, InstanceProfileError,
     SecurityGroupResolutionError, SubnetResolutionError, profile_name,
 };
-use crate::runtime::{
-    CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler, SharedWatch,
-};
+use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler};
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
@@ -58,7 +56,7 @@ impl super::NodeTemplate for AWSNodeTemplate {
 }
 
 struct Controller {
-    templates: Api<AWSNodeTemplate>,
+    template_api: Api<AWSNodeTemplate>,
     cluster_version: ClusterVersion,
     provider: AWSProvider,
 }
@@ -81,32 +79,35 @@ enum ReconcileError {
 
 pub(in crate::controllers) async fn register(
     manager: &mut Manager,
-    client: Client,
-) -> Result<SharedWatch<AWSNodeTemplate>, AWSConfigError> {
+    kube_client: Client,
+) -> Result<Api<AWSNodeTemplate>, AWSConfigError> {
     let provider = AWSProvider::load().await?;
     tracing::info!(cloud_provider = "aws", "AWS clients initialized");
-    let (controller, templates) = manager.register_shared(
-        Controller {
-            templates: Api::all(client.clone()),
-            cluster_version: ClusterVersion::new(client),
+    let (controller, template_store) = manager
+        .controller(Controller {
+            template_api: Api::all(kube_client.clone()),
+            cluster_version: ClusterVersion::new(kube_client),
             provider,
-        },
-        TEMPLATE_EVENT_BUFFER,
-    );
+        })
+        .register();
 
-    let store = templates.store();
+    let template_api = controller.template_api.clone();
     let refresh = controller.clone();
     manager.add(async move { refresh.cluster_version.run_refresh().await });
     manager.add_periodic(PROFILE_GC_INTERVAL, move || {
         let controller = controller.clone();
-        let store = store.clone();
+        let template_store = template_store.clone();
         async move {
-            if let Err(error) = sweep_profiles(&store, &controller).await {
+            let Ok(ready_template_store) = template_store.ready().await else {
+                tracing::warn!("Profile sweep skipped while the template cache is unavailable");
+                return;
+            };
+            if let Err(error) = sweep_profiles(ready_template_store, &controller).await {
                 tracing::warn!(%error, "Profile sweep skipped");
             }
         }
     });
-    Ok(templates)
+    Ok(template_api)
 }
 
 impl Reconciler for Controller {
@@ -114,11 +115,11 @@ impl Reconciler for Controller {
     type Error = FinalizerError<ReconcileError>;
 
     fn api(&self) -> &Api<AWSNodeTemplate> {
-        &self.templates
+        &self.template_api
     }
 
     async fn reconcile(&self, template: Arc<AWSNodeTemplate>) -> Result<Action, Self::Error> {
-        let result = finalizer(&self.templates, FINALIZER, template, |event| async {
+        let result = finalizer(&self.template_api, FINALIZER, template, |event| async {
             match event {
                 Event::Apply(template) => resolve(&template, self).await,
                 Event::Cleanup(template) => finalize(&template, self).await,
@@ -234,7 +235,7 @@ async fn resolve(
         // Keep resourceVersion from this read: a concurrent spec change must
         // conflict instead of accepting results for a different generation.
         let saved = context
-            .templates
+            .template_api
             .replace_status(&name, &PostParams::default(), &updated)
             .await?;
         if let Some(status) = &saved.status {
@@ -266,10 +267,10 @@ async fn finalize(
 }
 
 async fn sweep_profiles(
-    store: &Store<AWSNodeTemplate>,
+    template_store: &Store<AWSNodeTemplate>,
     context: &Controller,
 ) -> Result<(), InstanceProfileError> {
-    let templates = store.state();
+    let templates = template_store.state();
     let eligible: Vec<_> = templates
         .iter()
         .filter_map(|template| Some((template, protected_profiles(template)?)))
@@ -333,7 +334,10 @@ async fn cleanup_profiles(
 ) -> Result<(), ReconcileError> {
     let uid = template_uid(template)?;
     // Discard a list that could include profiles created by a newer revision.
-    let current = context.templates.get_metadata(&template.name_any()).await?;
+    let current = context
+        .template_api
+        .get_metadata(&template.name_any())
+        .await?;
     if current.metadata.uid.as_deref() != Some(uid)
         || current.metadata.resource_version != template.metadata.resource_version
     {

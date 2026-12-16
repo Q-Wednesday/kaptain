@@ -26,15 +26,15 @@ use crate::runtime::RETRY_INTERVAL;
 type VersionResult = Result<String, Arc<kube::Error>>;
 
 pub(crate) struct ClusterVersion {
-    client: Client,
+    kube_client: Client,
     current: Mutex<Option<VersionResult>>,
     initialized: Notify,
 }
 
 impl ClusterVersion {
-    pub(crate) fn new(client: Client) -> Self {
+    pub(crate) fn new(kube_client: Client) -> Self {
         Self {
-            client,
+            kube_client,
             current: Mutex::default(),
             initialized: Notify::new(),
         }
@@ -66,7 +66,7 @@ impl ClusterVersion {
     }
 
     async fn fetch(&self) -> VersionResult {
-        self.client
+        self.kube_client
             .apiserver_version()
             .await
             .map(|info| format!("{}.{}", info.major, info.minor.trim_end_matches('+')))

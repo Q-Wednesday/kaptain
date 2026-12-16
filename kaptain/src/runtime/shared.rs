@@ -31,7 +31,7 @@ type WatchResult<K> = watcher::Result<Event<K>>;
 
 #[derive(Clone)]
 pub(crate) struct SharedStore<K: Resource<DynamicType = ()> + 'static> {
-    store: Store<K>,
+    pub(super) store: Store<K>,
     healthy: watch::Receiver<bool>,
 }
 
@@ -43,7 +43,7 @@ impl<K: Resource<DynamicType = ()> + Clone + 'static> SharedStore<K> {
         let observe = move |event: &WatchResult<K>| {
             let available = *health.borrow();
             match event {
-                Err(_) if available => {
+                Err(_) | Ok(Event::Init) if initialized && available => {
                     health.send_replace(false);
                 }
                 Ok(Event::Apply(_) | Event::Delete(_)) if !available => {
@@ -63,11 +63,15 @@ impl<K: Resource<DynamicType = ()> + Clone + 'static> SharedStore<K> {
     }
 
     /// Only a synchronized snapshot can distinguish a missing object from a failed lookup.
-    pub(crate) async fn get(&self, key: &ObjectRef<K>) -> Result<Option<Arc<K>>, CacheUnavailable> {
+    pub(crate) async fn ready(&self) -> Result<&Store<K>, CacheUnavailable> {
         match timeout(RETRY_INTERVAL, self.store.wait_until_ready()).await {
-            Ok(Ok(())) if *self.healthy.borrow() => Ok(self.store.get(key)),
+            Ok(Ok(())) if *self.healthy.borrow() => Ok(&self.store),
             _ => Err(CacheUnavailable),
         }
+    }
+
+    pub(crate) async fn get(&self, key: &ObjectRef<K>) -> Result<Option<Arc<K>>, CacheUnavailable> {
+        Ok(self.ready().await?.get(key))
     }
 
     /// Notify dependents on watch failure, recovery, or completion of a relist.
