@@ -15,8 +15,10 @@
 pub mod aws_commitment;
 pub mod aws_node_template;
 pub mod common;
+pub mod node_instance;
 pub mod node_pool;
 
 pub use aws_commitment::{AWSCommitment, AWSCommitmentSpec};
 pub use aws_node_template::{AWSNodeTemplate, AWSNodeTemplateSpec};
+pub use node_instance::{NodeInstance, NodeInstanceSpec};
 pub use node_pool::{NodePool, NodePoolSpec};

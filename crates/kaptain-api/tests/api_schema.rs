@@ -13,13 +13,19 @@
 // limitations under the License.
 
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
-use kube::{CustomResourceExt, core::cel::validate_cel_schema};
+use kube::{
+    CustomResourceExt, ResourceExt,
+    core::cel::{validate_cel_schema, validate_cel_update},
+};
 use schemars::JsonSchema;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use kaptain_api::v1alpha1::{
-    AWSCommitment, AWSCommitmentSpec, AWSNodeTemplate, AWSNodeTemplateSpec, NodePool, NodePoolSpec,
+    AWSCommitment, AWSCommitmentSpec, AWSNodeTemplate, AWSNodeTemplateSpec, NodeInstance,
+    NodeInstanceSpec, NodePool, NodePoolSpec,
+    common::{Requirement, RequirementOperator, ResourceRef},
+    node_instance::{NodeInstanceStatus, PowerState},
 };
 
 const POOL: &str = include_str!("../../../config/samples/nodepool.yaml");
@@ -74,6 +80,62 @@ fn documented_examples_match_types_and_admission_rules() {
         let value = sample::<AWSCommitment>(text);
         assert!(accepts::<AWSCommitmentSpec>(&AWSCommitment::crd(), &value));
     }
+}
+
+fn node_instance() -> NodeInstance {
+    let spec = NodeInstanceSpec {
+        template_ref: ResourceRef {
+            kind: "AWSNodeTemplate".into(),
+            name: "example".into(),
+        },
+        requirements: vec![Requirement {
+            key: "example.com/gpu-count".into(),
+            operator: RequirementOperator::Gte,
+            values: vec!["2".into()],
+        }],
+        preferred_requirements: vec![],
+        requests: Default::default(),
+        taints: vec![],
+        startup_taints: vec![],
+    };
+    NodeInstance::new("example", spec)
+}
+
+#[test]
+fn node_instance_allows_launch_results_but_rejects_spec_changes() {
+    let original = node_instance();
+    let mut launched = original.clone();
+    launched
+        .labels_mut()
+        .insert("topology.kubernetes.io/zone".into(), "us-east-1a".into());
+    launched.status = Some(NodeInstanceStatus {
+        provider_id: Some("example:///instance".into()),
+        image_id: Some("ami-example".into()),
+        power_state: Some(PowerState::Running),
+        ..Default::default()
+    });
+    validate_cel_update(&launched, &original).unwrap();
+    let value = serde_json::to_value(&launched).unwrap();
+    assert_eq!(value["status"]["providerID"], "example:///instance");
+    assert_eq!(value["status"]["imageID"], "ami-example");
+
+    launched.spec.requirements.clear();
+    assert!(validate_cel_update(&launched, &original).is_err());
+}
+
+#[test]
+fn node_instance_accepts_pod_constraints_on_top_of_a_full_pool() {
+    let mut instance = node_instance();
+    instance
+        .spec
+        .requirements
+        .extend((0..100).map(|i| Requirement {
+            key: format!("example.com/pool-{i}"),
+            operator: RequirementOperator::Exists,
+            values: vec![],
+        }));
+    let value = serde_json::to_value(instance).unwrap();
+    assert!(accepts::<NodeInstanceSpec>(&NodeInstance::crd(), &value));
 }
 
 #[test]
@@ -144,6 +206,16 @@ fn reserved_instance_zone_and_count_follow_scope() {
 }
 
 #[test]
+fn pool_accepts_inclusive_integer_bounds() {
+    let mut pool = sample::<NodePool>(POOL);
+    pool["spec"]["requirements"] = json!([
+        {"key": "example.com/vcpu", "operator": "Gte", "values": ["4"]},
+        {"key": "example.com/vcpu", "operator": "Lte", "values": ["8"]}
+    ]);
+    assert!(accepts::<NodePoolSpec>(&NodePool::crd(), &pool));
+}
+
+#[test]
 fn pool_rejects_inconsistent_requirements_and_windows() {
     let crd = NodePool::crd();
     let original = sample::<NodePool>(POOL);
@@ -152,6 +224,8 @@ fn pool_rejects_inconsistent_requirements_and_windows() {
         json!({"key": "example.com/test", "operator": "Exists", "values": ["x"]}),
         json!({"key": "example.com/test", "operator": "Gt", "values": ["large"]}),
         json!({"key": "example.com/test", "operator": "Gt", "values": ["9223372036854775808"]}),
+        json!({"key": "example.com/test", "operator": "Gte", "values": ["4.5"]}),
+        json!({"key": "example.com/test", "operator": "Lte", "values": ["4", "8"]}),
     ] {
         let mut value = original.clone();
         value["spec"]["requirements"] = json!([requirement]);
@@ -221,6 +295,7 @@ fn aws_template_validates_identity_selectors_and_disk_sizes() {
 fn generated_crds_are_cluster_scoped_with_status_subresources() {
     for crd in [
         NodePool::crd(),
+        NodeInstance::crd(),
         AWSCommitment::crd(),
         AWSNodeTemplate::crd(),
     ] {
