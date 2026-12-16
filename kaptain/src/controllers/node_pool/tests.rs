@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use futures_util::{FutureExt, StreamExt, stream};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kube::runtime::{
     WatchStreamExt, reflector,
@@ -30,7 +31,29 @@ fn pool() -> NodePool {
 }
 
 fn template() -> AWSNodeTemplate {
-    serde_saphyr::from_str(sample!("awsnodetemplate.yaml")).unwrap()
+    template_with_readiness(1, STATUS_TRUE)
+}
+
+fn template_with_readiness(generation: i64, state: &str) -> AWSNodeTemplate {
+    let mut template: AWSNodeTemplate =
+        serde_saphyr::from_str(sample!("awsnodetemplate.yaml")).unwrap();
+    template.metadata.generation = Some(generation);
+    set_ready(
+        &mut template.status.get_or_insert_default().conditions,
+        state,
+        String::new(),
+        generation,
+        &Time(k8s_openapi::jiff::Timestamp::from_second(1).unwrap()),
+    );
+    template
+}
+
+fn condition<'a>(status: &'a ResourceStatus, kind: &str) -> &'a Condition {
+    status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == kind)
+        .unwrap_or_else(|| panic!("missing condition {kind}"))
 }
 
 fn named_template(name: &str) -> AWSNodeTemplate {
@@ -105,8 +128,10 @@ async fn an_unsynced_store_never_reports_a_missing_template() {
     let start = tokio::time::Instant::now();
     let (status, action) = resolution.await;
     assert_eq!(start.elapsed(), RETRY_INTERVAL);
-    assert_eq!(status.conditions[0].status, "Unknown");
-    assert_eq!(status.conditions[0].reason, "ResolutionFailed");
+    let resolved = condition(&status, TEMPLATE_REF_RESOLVED);
+    assert_eq!(resolved.status, "Unknown");
+    assert_eq!(resolved.reason, "ResolutionFailed");
+    assert_eq!(condition(&status, READY).status, "Unknown");
     assert_eq!(action, Action::requeue(RETRY_INTERVAL));
 }
 
@@ -118,16 +143,39 @@ async fn resolves_template_with_stable_status() {
     let (status, action) = resolve_template(&pool, &templates).await;
     assert_eq!(action, Action::requeue(REFRESH_INTERVAL));
     assert_eq!(status.observed_generation, Some(3));
-    assert_eq!(status.conditions.len(), 1);
-    let condition = &status.conditions[0];
-    assert_eq!(condition.type_, "TemplateRefResolved");
-    assert_eq!(condition.status, "True");
-    assert_eq!(condition.reason, "Resolved");
-    assert_eq!(condition.observed_generation, Some(3));
+    assert_eq!(status.conditions.len(), 2);
+    for kind in ["TemplateRefResolved", "Ready"] {
+        let current = condition(&status, kind);
+        assert_eq!(current.status, "True");
+        assert_eq!(current.reason, kind);
+        assert_eq!(current.observed_generation, Some(3));
+    }
 
     pool.status = Some(status.clone());
     let (unchanged, _) = resolve_template(&pool, &templates).await;
     assert_eq!(unchanged, status);
+}
+
+#[tokio::test]
+async fn readiness_follows_the_current_template_generation() {
+    let (templates, mut writer) = template_store();
+    let mut pool = pool();
+    let mut template = template();
+    writer.apply_watcher_event(&Event::Apply(template.clone()));
+    pool.status = Some(resolve_template(&pool, &templates).await.0);
+
+    template.metadata.generation = Some(2);
+    writer.apply_watcher_event(&Event::Apply(template));
+    let (stale, _) = resolve_template(&pool, &templates).await;
+    assert_eq!(condition(&stale, TEMPLATE_REF_RESOLVED).status, "True");
+    assert_eq!(condition(&stale, READY).status, "Unknown");
+    assert_eq!(condition(&stale, READY).reason, "ReconcilingDependents");
+    pool.status = Some(stale);
+
+    let updated = template_with_readiness(2, STATUS_TRUE);
+    writer.apply_watcher_event(&Event::Apply(updated));
+    let (recovered, _) = resolve_template(&pool, &templates).await;
+    assert_eq!(condition(&recovered, READY).status, "True");
 }
 
 #[tokio::test]
@@ -138,8 +186,10 @@ async fn unsupported_kind_ignores_a_cached_template_with_the_same_name() {
     pool.spec.template_ref.kind = "OtherTemplate".into();
     let (status, action) = resolve_template(&pool, &templates).await;
     assert_eq!(action, Action::await_change());
-    assert_eq!(status.conditions[0].status, "False");
-    assert_eq!(status.conditions[0].reason, "UnsupportedKind");
+    let resolved = condition(&status, TEMPLATE_REF_RESOLVED);
+    assert_eq!(resolved.status, "False");
+    assert_eq!(resolved.reason, "UnsupportedKind");
+    assert_eq!(condition(&status, READY).status, "False");
 }
 
 #[tokio::test]
@@ -148,8 +198,10 @@ async fn missing_and_deleting_templates_retry_until_replaced() {
     let (templates, mut writer) = template_store();
     let (missing, action) = resolve_template(&pool, &templates).await;
     assert_eq!(action, Action::requeue(RETRY_INTERVAL));
-    assert_eq!(missing.conditions[0].status, "False");
-    assert_eq!(missing.conditions[0].reason, "TemplateNotFound");
+    let resolved = condition(&missing, TEMPLATE_REF_RESOLVED);
+    assert_eq!(resolved.status, "False");
+    assert_eq!(resolved.reason, "TemplateNotFound");
+    let transition = resolved.last_transition_time.clone();
 
     let mut deleting = template();
     deleting.metadata.deletion_timestamp =
@@ -158,18 +210,17 @@ async fn missing_and_deleting_templates_retry_until_replaced() {
     pool.status = Some(missing);
     let (status, action) = resolve_template(&pool, &templates).await;
     assert_eq!(action, Action::requeue(RETRY_INTERVAL));
-    assert_eq!(status.conditions[0].reason, "TemplateDeleting");
-    assert_eq!(status.conditions[0].status, "False");
-    assert_eq!(
-        status.conditions[0].last_transition_time,
-        pool.status.as_ref().unwrap().conditions[0].last_transition_time
-    );
+    let resolved = condition(&status, TEMPLATE_REF_RESOLVED);
+    assert_eq!(resolved.reason, "TemplateDeleting");
+    assert_eq!(resolved.status, "False");
+    assert_eq!(resolved.last_transition_time, transition);
+    assert_eq!(condition(&status, READY).status, "False");
 
     pool.status = Some(status);
     writer.apply_watcher_event(&Event::Apply(template()));
     let (recovered, _) = resolve_template(&pool, &templates).await;
-    assert_eq!(recovered.conditions.len(), 1);
-    assert_eq!(recovered.conditions[0].status, "True");
+    assert_eq!(condition(&recovered, READY).status, "True");
+    assert_eq!(condition(&recovered, TEMPLATE_REF_RESOLVED).status, "True");
 }
 
 #[tokio::test]
@@ -178,9 +229,9 @@ async fn changing_the_reference_replaces_stale_success_and_preserves_other_condi
     let (templates, mut writer) = template_store();
     writer.apply_watcher_event(&Event::Apply(template()));
     let (mut status, _) = resolve_template(&pool, &templates).await;
-    let mut other = status.conditions[0].clone();
+    let mut other = condition(&status, TEMPLATE_REF_RESOLVED).clone();
     other.type_ = "OtherCondition".into();
-    status.conditions.push(other.clone());
+    status.conditions.insert(0, other.clone());
     pool.status = Some(status);
     pool.metadata.generation = Some(4);
     pool.spec.template_ref.name = "missing".into();
@@ -188,25 +239,22 @@ async fn changing_the_reference_replaces_stale_success_and_preserves_other_condi
 
     assert_eq!(action, Action::requeue(RETRY_INTERVAL));
     assert_eq!(status.observed_generation, Some(4));
-    assert_eq!(status.conditions.len(), 2);
-    assert_eq!(status.conditions[0].observed_generation, Some(4));
-    assert_eq!(status.conditions[0].status, "False");
-    assert_eq!(status.conditions[0].reason, "TemplateNotFound");
-    assert_eq!(status.conditions[1], other);
+    assert_eq!(status.conditions.len(), 3);
+    for (kind, reason) in [
+        (TEMPLATE_REF_RESOLVED, "TemplateNotFound"),
+        (READY, "UnhealthyDependents"),
+    ] {
+        let current = condition(&status, kind);
+        assert_eq!(current.observed_generation, Some(4));
+        assert_eq!(current.status, "False");
+        assert_eq!(current.reason, reason);
+    }
+    assert!(status.conditions.contains(&other));
 }
 
 #[tokio::test]
 async fn a_not_ready_template_resolves_until_deleted() {
-    let mut template = template();
-    set_condition(
-        &mut template.status.get_or_insert_default().conditions,
-        "Ready",
-        "False",
-        "DependenciesNotReady",
-        String::new(),
-        1,
-        &Time(k8s_openapi::jiff::Timestamp::from_second(1).unwrap()),
-    );
+    let template = template_with_readiness(1, STATUS_FALSE);
     let pool = pool();
     let (store, writer) = reflector::store_shared(1);
     let mut events = writer.subscribe().unwrap();
@@ -218,16 +266,15 @@ async fn a_not_ready_template_resolves_until_deleted() {
         Ok(Event::Delete(template)),
     ]);
     let mut source = std::pin::pin!(reflector(writer, input).inspect(observe).touched_objects());
-    for expected in ["Resolved", "TemplateNotFound"] {
+    for expected in ["TemplateRefResolved", "TemplateNotFound"] {
         source.next().await.unwrap().unwrap();
         assert_eq!(
             events.next().await.unwrap().name_any(),
             pool.spec.template_ref.name
         );
-        assert_eq!(
-            resolve_template(&pool, &templates).await.0.conditions[0].reason,
-            expected
-        );
+        let (status, _) = resolve_template(&pool, &templates).await;
+        assert_eq!(condition(&status, TEMPLATE_REF_RESOLVED).reason, expected);
+        assert_eq!(condition(&status, READY).status, "False");
     }
 }
 
@@ -250,30 +297,28 @@ async fn watch_failure_recovery_and_empty_relist_each_requeue_pools() {
     for _ in 0..3 {
         source.next().await.unwrap().unwrap();
     }
-    assert_eq!(
-        resolve_template(&pool, &templates).await.0.conditions[0].status,
-        "True"
-    );
+    let (status, _) = resolve_template(&pool, &templates).await;
+    assert_eq!(condition(&status, TEMPLATE_REF_RESOLVED).status, "True");
     assert!(resyncs.next().now_or_never().is_none());
 
     assert!(source.next().await.unwrap().is_err());
     assert_eq!(resyncs.next().now_or_never(), Some(Some(())));
     let (status, action) = resolve_template(&pool, &templates).await;
-    assert_eq!(status.conditions[0].status, "Unknown");
+    assert_eq!(condition(&status, TEMPLATE_REF_RESOLVED).status, "Unknown");
+    assert_eq!(condition(&status, READY).status, "Unknown");
     assert_eq!(action, Action::requeue(RETRY_INTERVAL));
 
     source.next().await.unwrap().unwrap();
     assert_eq!(resyncs.next().now_or_never(), Some(Some(())));
-    assert_eq!(
-        resolve_template(&pool, &templates).await.0.conditions[0].status,
-        "True"
-    );
+    let (status, _) = resolve_template(&pool, &templates).await;
+    assert_eq!(condition(&status, TEMPLATE_REF_RESOLVED).status, "True");
 
     source.next().await.unwrap().unwrap();
     source.next().await.unwrap().unwrap();
     assert_eq!(resyncs.next().now_or_never(), Some(Some(())));
+    let (status, _) = resolve_template(&pool, &templates).await;
     assert_eq!(
-        resolve_template(&pool, &templates).await.0.conditions[0].reason,
+        condition(&status, TEMPLATE_REF_RESOLVED).reason,
         "TemplateNotFound"
     );
 }

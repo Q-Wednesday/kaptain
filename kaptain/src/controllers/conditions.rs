@@ -26,7 +26,6 @@ pub(crate) const SECURITY_GROUPS_READY: &str = "SecurityGroupsReady";
 pub(crate) const AMIS_READY: &str = "AMIsReady";
 pub(crate) const INSTANCE_PROFILE_READY: &str = "InstanceProfileReady";
 
-pub(crate) const RESOLVED: &str = "Resolved";
 pub(crate) const SUBNETS_NOT_FOUND: &str = "SubnetsNotFound";
 pub(crate) const SECURITY_GROUPS_NOT_FOUND: &str = "SecurityGroupsNotFound";
 pub(crate) const AMI_NOT_FOUND: &str = "AMINotFound";
@@ -34,13 +33,44 @@ pub(crate) const ROLE_NOT_FOUND: &str = "RoleNotFound";
 pub(crate) const INSTANCE_PROFILE_CONFLICT: &str = "InstanceProfileConflict";
 pub(crate) const INVALID_SELECTOR: &str = "InvalidSelector";
 pub(crate) const RESOLUTION_FAILED: &str = "ResolutionFailed";
-pub(crate) const DEPENDENCIES_NOT_READY: &str = "DependenciesNotReady";
-pub(crate) const DEPENDENCIES_UNKNOWN: &str = "DependenciesUnknown";
+const UNHEALTHY_DEPENDENTS: &str = "UnhealthyDependents";
+const RECONCILING_DEPENDENTS: &str = "ReconcilingDependents";
 
 pub(crate) const TEMPLATE_REF_RESOLVED: &str = "TemplateRefResolved";
 pub(crate) const UNSUPPORTED_KIND: &str = "UnsupportedKind";
 pub(crate) const TEMPLATE_NOT_FOUND: &str = "TemplateNotFound";
 pub(crate) const TEMPLATE_DELETING: &str = "TemplateDeleting";
+
+/// A condition from an earlier specification cannot establish current readiness.
+pub(super) fn condition_status<'a>(
+    conditions: &'a [Condition],
+    kind: &str,
+    generation: Option<i64>,
+) -> &'a str {
+    let Some(generation) = generation else {
+        return STATUS_UNKNOWN;
+    };
+    conditions
+        .iter()
+        .find(|c| c.type_ == kind && c.observed_generation == Some(generation))
+        .map_or(STATUS_UNKNOWN, |c| c.status.as_str())
+}
+
+/// Keep specific failure reasons on the dependent conditions.
+pub(super) fn set_ready(
+    conditions: &mut Vec<Condition>,
+    status: &str,
+    message: String,
+    generation: i64,
+    now: &Time,
+) {
+    let reason = match status {
+        STATUS_TRUE => READY,
+        STATUS_FALSE => UNHEALTHY_DEPENDENTS,
+        _ => RECONCILING_DEPENDENTS,
+    };
+    set_condition(conditions, READY, status, reason, message, generation, now);
+}
 
 /// Preserve the transition time when only the reason, message, or generation changes.
 pub(crate) fn set_condition(

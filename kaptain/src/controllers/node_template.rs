@@ -14,4 +14,13 @@
 
 //! Cloud-specific node template controllers.
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use kube::core::ClusterResourceScope;
+
+use crate::runtime::WatchedResource;
+
 pub(super) mod aws;
+
+pub(super) trait NodeTemplate: WatchedResource<Scope = ClusterResourceScope> {
+    fn conditions(&self) -> &[Condition];
+}

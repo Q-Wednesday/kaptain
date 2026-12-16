@@ -46,6 +46,11 @@ use super::common::ResourceStatus;
         description = "Name of the referenced commitment, if any"
     ),
     printcolumn(
+        name = "Ready",
+        type_ = "string",
+        json_path = r#".status.conditions[?(@.type=="Ready")].status"#
+    ),
+    printcolumn(
         name = "Age",
         type_ = "date",
         json_path = ".metadata.creationTimestamp"
