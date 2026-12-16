@@ -10,6 +10,9 @@ kind: ClusterRole
 metadata:
   name: kaptain
 rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "watch"]
   - apiGroups: [kaptain.sh]
     resources: ["*"]
     verbs: ["*"]

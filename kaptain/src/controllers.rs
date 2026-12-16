@@ -19,6 +19,7 @@ mod conditions;
 mod defaults;
 mod node_pool;
 mod node_template;
+mod provisioning;
 
 use std::error::Error;
 
@@ -28,12 +29,13 @@ use self::node_template::NodeTemplate;
 use crate::runtime::Manager;
 use crate::{CloudProvider, Config};
 
-/// Run the NodePool and NodeTemplate controllers until shutdown.
+/// Run the resource controllers until shutdown.
 ///
 /// # Errors
 /// Returns an error if cloud initialization or shutdown signal handling fails.
 pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Error>> {
     let mut manager = Manager::default();
+    provisioning::register(&mut manager, kube_client.clone());
     match config.cloud_provider {
         CloudProvider::AWS => {
             register_with_templates(&mut manager, kube_client, node_template::aws::register)
