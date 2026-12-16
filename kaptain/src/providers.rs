@@ -15,3 +15,4 @@
 //! Cloud provider implementations.
 
 pub(crate) mod aws;
+pub(crate) mod instance_type;
