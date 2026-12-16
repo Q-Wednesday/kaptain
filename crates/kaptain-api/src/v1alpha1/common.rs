@@ -14,7 +14,57 @@
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::KubeSchema;
+use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
+
+/// A cluster-scoped KAPTAIN resource reference identified by kind and name.
+#[derive(Clone, Debug, Deserialize, KubeSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceRef {
+    #[schemars(length(min = 1, max = 63))]
+    pub kind: String,
+    #[schemars(length(min = 1, max = 253))]
+    pub name: String,
+}
+
+/// A Kubernetes-style constraint. Conditions are ANDed; In values are unordered.
+#[derive(Clone, Debug, Deserialize, KubeSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+// Separate rules keep each CEL cost estimate within budget for combined node requirements.
+#[x_kube(validation = (
+    "!(self.operator in ['In', 'NotIn']) || (has(self.values) && size(self.values) > 0)",
+    "In and NotIn require at least one value"
+))]
+#[x_kube(validation = (
+    "!(self.operator in ['Exists', 'DoesNotExist']) || !has(self.values) || size(self.values) == 0",
+    "Exists and DoesNotExist do not accept values"
+))]
+#[x_kube(validation = (
+    r"!(self.operator in ['Gt', 'Gte', 'Lt', 'Lte']) || (has(self.values) && size(self.values) == 1 && self.values[0].matches('^-?\\d+$') && int(self.values[0]) <= 9223372036854775807)",
+    "Gt, Gte, Lt and Lte require one signed 64-bit integer"
+))]
+pub struct Requirement {
+    #[schemars(length(min = 1, max = 317))]
+    pub key: String,
+    /// Numeric comparisons use Gt (>), Gte (>=), Lt (<) or Lte (<=).
+    pub operator: RequirementOperator,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(schema_with = "requirement_values")]
+    #[x_kube(merge_strategy = ListMerge::Set)]
+    pub values: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+pub enum RequirementOperator {
+    In,
+    NotIn,
+    Exists,
+    DoesNotExist,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
 
 /// Minimal status shared by the initial CRDs; controllers populate it later.
 #[derive(Clone, Debug, Default, Deserialize, KubeSchema, PartialEq, Serialize)]
@@ -25,4 +75,20 @@ pub struct ResourceStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[x_kube(merge_strategy = ListMerge::Map(vec!["type".into()]))]
     pub conditions: Vec<Condition>,
+}
+
+fn requirement_values(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array",
+        "maxItems": 100,
+        "items": {"type": "string", "maxLength": 63}
+    })
+}
+
+pub(super) fn nonnegative_quantity(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "string",
+        "maxLength": 64,
+        "pattern": "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+|[numkMGTPE]|[EPTGMK]i)?$"
+    })
 }

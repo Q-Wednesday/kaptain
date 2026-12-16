@@ -19,7 +19,8 @@ use kube::{CustomResource, KubeSchema};
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
-use super::common::ResourceStatus;
+pub use super::common::{Requirement, RequirementOperator, ResourceRef};
+use super::common::{ResourceStatus, nonnegative_quantity};
 
 /// Supply constraints, shared commitment references, and lifecycle policy.
 #[expect(
@@ -86,43 +87,6 @@ pub struct NodePoolSpec {
     pub disruption_rules: Vec<DisruptionRule>,
     #[serde(default)]
     pub lifecycle: PoolLifecycle,
-}
-
-/// A cluster-scoped KAPTAIN resource reference identified by kind and name.
-#[derive(Clone, Debug, Deserialize, KubeSchema, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResourceRef {
-    #[schemars(length(min = 1, max = 63))]
-    pub kind: String,
-    #[schemars(length(min = 1, max = 253))]
-    pub name: String,
-}
-
-/// A Kubernetes-style constraint. Conditions are ANDed; In values are unordered.
-#[derive(Clone, Debug, Deserialize, KubeSchema, Serialize)]
-#[serde(rename_all = "camelCase")]
-#[x_kube(validation = (
-    "self.operator in ['In', 'NotIn'] ? (has(self.values) && size(self.values) > 0) : self.operator in ['Exists', 'DoesNotExist'] ? (!has(self.values) || size(self.values) == 0) : (has(self.values) && size(self.values) == 1 && self.values[0].matches('^-?[0-9]+$') && int(self.values[0]) == int(self.values[0]))",
-    "values must match the operator; Gt and Lt require one signed 64-bit integer"
-))]
-pub struct Requirement {
-    #[schemars(length(min = 1, max = 317))]
-    pub key: String,
-    pub operator: RequirementOperator,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(schema_with = "requirement_values")]
-    #[x_kube(merge_strategy = ListMerge::Set)]
-    pub values: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
-pub enum RequirementOperator {
-    In,
-    NotIn,
-    Exists,
-    DoesNotExist,
-    Gt,
-    Lt,
 }
 
 /// Labels and taints copied to provisioned nodes.
@@ -198,14 +162,6 @@ fn default_reuse_ttl() -> String {
     "0s".into()
 }
 
-fn requirement_values(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({
-        "type": "array",
-        "maxItems": 100,
-        "items": {"type": "string", "maxLength": 63}
-    })
-}
-
 fn default_consolidate_after() -> String {
     "5m".into()
 }
@@ -244,12 +200,4 @@ fn positive_duration(generate: &mut SchemaGenerator) -> Schema {
         "message": "duration must be positive"
     });
     Schema::try_from(value).expect("duration schema is an object")
-}
-
-fn nonnegative_quantity(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({
-        "type": "string",
-        "maxLength": 64,
-        "pattern": "^\\+?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+|[numkMGTPE]|[EPTGMK]i)?$"
-    })
 }

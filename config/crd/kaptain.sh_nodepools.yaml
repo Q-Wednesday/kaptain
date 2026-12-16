@@ -230,13 +230,16 @@ spec:
                       minLength: 1
                       type: string
                     operator:
+                      description: Numeric comparisons use Gt (>), Gte (>=), Lt (<) or Lte (<=).
                       enum:
                       - In
                       - NotIn
                       - Exists
                       - DoesNotExist
                       - Gt
+                      - Gte
                       - Lt
+                      - Lte
                       type: string
                     values:
                       items:
@@ -250,8 +253,12 @@ spec:
                   - operator
                   type: object
                   x-kubernetes-validations:
-                  - message: values must match the operator; Gt and Lt require one signed 64-bit integer
-                    rule: "self.operator in ['In', 'NotIn'] ? (has(self.values) && size(self.values) > 0) : self.operator in ['Exists', 'DoesNotExist'] ? (!has(self.values) || size(self.values) == 0) : (has(self.values) && size(self.values) == 1 && self.values[0].matches('^-?[0-9]+$') && int(self.values[0]) == int(self.values[0]))"
+                  - message: In and NotIn require at least one value
+                    rule: "!(self.operator in ['In', 'NotIn']) || (has(self.values) && size(self.values) > 0)"
+                  - message: Exists and DoesNotExist do not accept values
+                    rule: "!(self.operator in ['Exists', 'DoesNotExist']) || !has(self.values) || size(self.values) == 0"
+                  - message: Gt, Gte, Lt and Lte require one signed 64-bit integer
+                    rule: "!(self.operator in ['Gt', 'Gte', 'Lt', 'Lte']) || (has(self.values) && size(self.values) == 1 && self.values[0].matches('^-?\\\\d+$') && int(self.values[0]) <= 9223372036854775807)"
                 maxItems: 100
                 type: array
               reuseTTL:
