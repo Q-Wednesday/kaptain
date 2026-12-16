@@ -32,10 +32,10 @@ use thiserror::Error;
 
 use crate::controllers::cluster_version::ClusterVersion;
 use crate::controllers::conditions::{
-    AMI_NOT_FOUND, AMIS_READY, DEPENDENCIES_NOT_READY, DEPENDENCIES_UNKNOWN,
-    INSTANCE_PROFILE_CONFLICT, INSTANCE_PROFILE_READY, INVALID_SELECTOR, READY, RESOLUTION_FAILED,
-    RESOLVED, ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY, STATUS_FALSE,
-    STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, set_condition,
+    AMI_NOT_FOUND, AMIS_READY, INSTANCE_PROFILE_CONFLICT, INSTANCE_PROFILE_READY, INVALID_SELECTOR,
+    READY, RESOLUTION_FAILED, ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY,
+    STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, condition_status,
+    set_condition, set_ready,
 };
 use crate::controllers::defaults::{REFRESH_INTERVAL, TEMPLATE_EVENT_BUFFER};
 use crate::providers::aws::{
@@ -48,6 +48,14 @@ use crate::runtime::{
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
+
+impl super::NodeTemplate for AWSNodeTemplate {
+    fn conditions(&self) -> &[Condition] {
+        self.status
+            .as_ref()
+            .map_or(&[], |status| &status.conditions)
+    }
+}
 
 struct Controller {
     templates: Api<AWSNodeTemplate>,
@@ -408,36 +416,21 @@ fn update_ready(conditions: &mut Vec<Condition>, generation: i64, now: &Time) {
         AMIS_READY,
         INSTANCE_PROFILE_READY,
     ]
-    .map(|kind| {
-        conditions
-            .iter()
-            .find(|c| c.type_ == kind && c.observed_generation == Some(generation))
-            .map_or(STATUS_UNKNOWN, |c| c.status.as_str())
-    });
-    let (status, reason, message) = if states.contains(&STATUS_FALSE) {
+    .map(|kind| condition_status(conditions, kind, Some(generation)));
+    let (status, message) = if states.contains(&STATUS_FALSE) {
         (
             STATUS_FALSE,
-            DEPENDENCIES_NOT_READY,
             "One or more template dependencies are not ready",
         )
     } else if states.iter().all(|state| *state == STATUS_TRUE) {
-        (STATUS_TRUE, RESOLVED, "")
+        (STATUS_TRUE, "")
     } else {
         (
             STATUS_UNKNOWN,
-            DEPENDENCIES_UNKNOWN,
             "Template dependency resolution is incomplete",
         )
     };
-    set_condition(
-        conditions,
-        READY,
-        status,
-        reason,
-        message.to_owned(),
-        generation,
-        now,
-    );
+    set_ready(conditions, status, message.to_owned(), generation, now);
 }
 
 fn update_profile(
@@ -449,7 +442,7 @@ fn update_profile(
     use InstanceProfileError as Error;
 
     let (status, reason, message) = match &result {
-        Ok(_) => (STATUS_TRUE, RESOLVED, String::new()),
+        Ok(_) => (STATUS_TRUE, INSTANCE_PROFILE_READY, String::new()),
         Err(error) => {
             let (status, reason) = match error {
                 Error::RoleNotFound(_) => (STATUS_FALSE, ROLE_NOT_FOUND),
@@ -483,7 +476,7 @@ fn update_candidates<T, E: Display>(
     now: &Time,
 ) -> Vec<T> {
     let (candidates, state, reason, message) = match result {
-        Ok(items) if !items.is_empty() => (items, STATUS_TRUE, RESOLVED, String::new()),
+        Ok(items) if !items.is_empty() => (items, STATUS_TRUE, kind, String::new()),
         Ok(items) => (items, STATUS_FALSE, not_found, message.to_owned()),
         Err(error) if invalid_selector(&error) => (
             Vec::new(),

@@ -256,7 +256,7 @@ fn aws_template_status_records_resolved_dependencies_and_condition_generations()
             "type": "SubnetsReady",
             "status": "True",
             "observedGeneration": 4,
-            "reason": "Resolved",
+            "reason": "SubnetsReady",
             "message": "",
             "lastTransitionTime": "2026-12-11T00:00:00Z"
         }]

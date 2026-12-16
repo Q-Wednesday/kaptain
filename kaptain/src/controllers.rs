@@ -23,9 +23,9 @@ mod node_template;
 use std::error::Error;
 
 use kube::Client;
-use kube::core::ClusterResourceScope;
 
-use crate::runtime::{Manager, SharedWatch, WatchedResource};
+use self::node_template::NodeTemplate;
+use crate::runtime::{Manager, SharedWatch};
 use crate::{CloudProvider, Config};
 
 /// Run the NodePool and NodeTemplate controllers until shutdown.
@@ -50,7 +50,7 @@ async fn register_with_templates<T, E>(
     register_templates: impl AsyncFnOnce(&mut Manager, Client) -> Result<SharedWatch<T>, E>,
 ) -> Result<(), E>
 where
-    T: WatchedResource<Scope = ClusterResourceScope>,
+    T: NodeTemplate,
 {
     let templates = register_templates(manager, client.clone()).await?;
     node_pool::register(manager, client, templates);

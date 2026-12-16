@@ -74,10 +74,17 @@ fn resolution_is_stable_and_new_generations_do_not_reuse_ready() {
     assert_eq!(status.subnets, subnets());
     assert_eq!(status.security_groups, security_groups());
     assert_eq!(status.instance_profile.as_deref(), Some("workers"));
-    assert_eq!(condition(&status, "SubnetsReady").status, "True");
-    assert_eq!(condition(&status, "SecurityGroupsReady").status, "True");
-    assert_eq!(condition(&status, "AMIsReady").status, "True");
-    assert_eq!(condition(&status, "Ready").status, "True");
+    for kind in [
+        "SubnetsReady",
+        "SecurityGroupsReady",
+        "AMIsReady",
+        "InstanceProfileReady",
+        "Ready",
+    ] {
+        let current = condition(&status, kind);
+        assert_eq!(current.status, "True");
+        assert_eq!(current.reason, kind);
+    }
     template.status = Some(status.clone());
     assert_eq!(resolved_status(&template, now(2)), status);
 
@@ -92,6 +99,7 @@ fn resolution_is_stable_and_new_generations_do_not_reuse_ready() {
     );
     assert!(newer.amis.is_empty());
     assert_eq!(condition(&newer, "AMIsReady").reason, "AMINotFound");
+    assert_eq!(condition(&newer, "Ready").reason, "UnhealthyDependents");
     for kind in ["Ready", "AMIsReady"] {
         let condition = condition(&newer, kind);
         assert_eq!(condition.status, "False");
@@ -173,6 +181,7 @@ fn failed_lookup_invalidates_candidates_until_a_later_success() {
     assert!(status.subnets.is_empty());
     assert_eq!(condition(&status, "SubnetsReady").status, "Unknown");
     assert_eq!(condition(&status, "Ready").status, "Unknown");
+    assert_eq!(condition(&status, "Ready").reason, "ReconcilingDependents");
     template.status = Some(status);
     let recovered = resolved_status(&template, now(3));
     assert_eq!(recovered.subnets, subnets());

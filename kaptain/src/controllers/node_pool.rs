@@ -12,34 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Resolve NodePool template references independently of template readiness.
+//! Track NodePool template references and readiness for the current template generation.
 
 use std::sync::Arc;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kaptain_api::v1alpha1::{NodePool, common::ResourceStatus};
 use kube::api::PostParams;
-use kube::core::ClusterResourceScope;
 use kube::runtime::controller::Action;
 use kube::runtime::reflector::{ObjectRef, Store};
 use kube::{Api, Client, Resource, ResourceExt};
 
 use self::TemplateResolution::{Deleting, Failed, NotFound, Resolved, UnsupportedKind};
 use super::conditions::{
-    RESOLUTION_FAILED, RESOLVED, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_DELETING,
-    TEMPLATE_NOT_FOUND, TEMPLATE_REF_RESOLVED, UNSUPPORTED_KIND, set_condition,
+    READY, RESOLUTION_FAILED, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_DELETING,
+    TEMPLATE_NOT_FOUND, TEMPLATE_REF_RESOLVED, UNSUPPORTED_KIND, condition_status, set_condition,
+    set_ready,
 };
 use super::defaults::REFRESH_INTERVAL;
-use crate::runtime::{
-    Manager, RETRY_INTERVAL, Reconciler, SharedStore, SharedWatch, WatchedResource,
-};
+use super::node_template::NodeTemplate;
+use crate::runtime::{Manager, RETRY_INTERVAL, Reconciler, SharedStore, SharedWatch};
 
-struct Controller<T: Resource<DynamicType = ()> + 'static> {
+struct Controller<T: NodeTemplate> {
     pools: Api<NodePool>,
     templates: SharedStore<T>,
 }
 
-pub(super) fn register<T: WatchedResource<Scope = ClusterResourceScope>>(
+pub(super) fn register<T: NodeTemplate>(
     manager: &mut Manager,
     client: Client,
     templates: SharedWatch<T>,
@@ -70,10 +69,7 @@ fn referencing_pools<T: Resource<DynamicType = ()>>(
         .collect()
 }
 
-impl<T> Reconciler for Controller<T>
-where
-    T: Resource<DynamicType = ()> + Clone + Send + Sync + 'static,
-{
+impl<T: NodeTemplate> Reconciler for Controller<T> {
     type Resource = NodePool;
     type Error = kube::Error;
 
@@ -97,15 +93,15 @@ where
     }
 }
 
-enum TemplateResolution {
-    Resolved,
+enum TemplateResolution<T> {
+    Resolved(Arc<T>),
     UnsupportedKind,
     NotFound,
     Deleting,
     Failed,
 }
 
-async fn resolve_template<T: Resource<DynamicType = ()> + Clone + 'static>(
+async fn resolve_template<T: NodeTemplate>(
     pool: &NodePool,
     templates: &SharedStore<T>,
 ) -> (ResourceStatus, Action) {
@@ -122,20 +118,25 @@ async fn resolve_template<T: Resource<DynamicType = ()> + Clone + 'static>(
             Ok(Some(template)) if template.meta().deletion_timestamp.is_some() => {
                 (Deleting, format!("{template_kind} {name} is being deleted"))
             }
-            Ok(Some(_)) => (Resolved, String::new()),
+            Ok(Some(template)) => (Resolved(template), String::new()),
             Ok(None) => (NotFound, format!("{template_kind} {name} not found")),
             Err(_) => (Failed, format!("{template_kind} cache is unavailable")),
         }
     };
     let retry = Action::requeue(RETRY_INTERVAL);
     let (state, reason, action) = match resolution {
-        Resolved => (STATUS_TRUE, RESOLVED, Action::requeue(REFRESH_INTERVAL)),
+        Resolved(_) => (
+            STATUS_TRUE,
+            TEMPLATE_REF_RESOLVED,
+            Action::requeue(REFRESH_INTERVAL),
+        ),
         UnsupportedKind => (STATUS_FALSE, UNSUPPORTED_KIND, Action::await_change()),
         NotFound => (STATUS_FALSE, TEMPLATE_NOT_FOUND, retry),
         Deleting => (STATUS_FALSE, TEMPLATE_DELETING, retry),
         Failed => (STATUS_UNKNOWN, RESOLUTION_FAILED, retry),
     };
     let generation = pool.metadata.generation.unwrap_or_default();
+    let now = Time(k8s_openapi::jiff::Timestamp::now());
     let mut status = pool.status.clone().unwrap_or_default();
     status.observed_generation = Some(generation);
     set_condition(
@@ -143,11 +144,31 @@ async fn resolve_template<T: Resource<DynamicType = ()> + Clone + 'static>(
         TEMPLATE_REF_RESOLVED,
         state,
         reason,
-        message,
+        message.clone(),
         generation,
-        &Time(k8s_openapi::jiff::Timestamp::now()),
+        &now,
     );
+    let (state, message) = match resolution {
+        Resolved(template) => template_readiness(template.as_ref(), &template_kind, name),
+        _ => (state, message),
+    };
+    set_ready(&mut status.conditions, state, message, generation, &now);
     (status, action)
+}
+
+fn template_readiness<T: NodeTemplate>(
+    template: &T,
+    kind: &str,
+    name: &str,
+) -> (&'static str, String) {
+    match condition_status(template.conditions(), READY, template.meta().generation) {
+        STATUS_TRUE => (STATUS_TRUE, String::new()),
+        STATUS_FALSE => (STATUS_FALSE, format!("{kind} {name} is not ready")),
+        _ => (
+            STATUS_UNKNOWN,
+            format!("Waiting for {kind} {name} to report readiness for its current generation"),
+        ),
+    }
 }
 
 #[cfg(test)]
