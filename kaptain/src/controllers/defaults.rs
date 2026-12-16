@@ -16,5 +16,4 @@
 
 use std::time::Duration;
 
-pub(super) const TEMPLATE_EVENT_BUFFER: usize = 128;
 pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(300);

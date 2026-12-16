@@ -31,35 +31,35 @@ use super::conditions::{
 };
 use super::defaults::REFRESH_INTERVAL;
 use super::node_template::NodeTemplate;
-use crate::runtime::{Manager, RETRY_INTERVAL, Reconciler, SharedStore, SharedWatch};
+use crate::runtime::{Manager, RETRY_INTERVAL, Reconciler, SharedStore};
 
 struct Controller<T: NodeTemplate> {
-    pools: Api<NodePool>,
-    templates: SharedStore<T>,
+    node_pool_api: Api<NodePool>,
+    template_store: SharedStore<T>,
 }
 
 pub(super) fn register<T: NodeTemplate>(
     manager: &mut Manager,
-    client: Client,
-    templates: SharedWatch<T>,
+    kube_client: Client,
+    template_api: Api<T>,
 ) {
-    let pools = Controller {
-        pools: Api::all(client),
-        templates: templates.cache(),
+    let controller = Controller {
+        node_pool_api: Api::all(kube_client),
+        template_store: manager.store(&template_api),
     };
     manager
-        .controller(pools)
-        .watch(templates, referencing_pools)
+        .controller(controller)
+        .watch(&template_api, referencing_pools)
         .register();
 }
 
 fn referencing_pools<T: Resource<DynamicType = ()>>(
-    store: &Store<NodePool>,
+    node_pool_store: &Store<NodePool>,
     template: &T,
 ) -> Vec<ObjectRef<NodePool>> {
     let kind = T::kind(&());
     let name = template.name_any();
-    store
+    node_pool_store
         .state_filter(|pool| {
             let reference = &pool.spec.template_ref;
             reference.kind == kind && reference.name == name
@@ -74,18 +74,18 @@ impl<T: NodeTemplate> Reconciler for Controller<T> {
     type Error = kube::Error;
 
     fn api(&self) -> &Api<NodePool> {
-        &self.pools
+        &self.node_pool_api
     }
 
     async fn reconcile(&self, pool: Arc<NodePool>) -> Result<Action, kube::Error> {
         if pool.metadata.deletion_timestamp.is_some() {
             return Ok(Action::await_change());
         }
-        let (status, action) = resolve_template(&pool, &self.templates).await;
+        let (status, action) = resolve_template(&pool, &self.template_store).await;
         if pool.status.as_ref() != Some(&status) {
             let mut updated = (*pool).clone();
             updated.status = Some(status);
-            self.pools
+            self.node_pool_api
                 .replace_status(&pool.name_any(), &PostParams::default(), &updated)
                 .await?;
         }
@@ -103,7 +103,7 @@ enum TemplateResolution<T> {
 
 async fn resolve_template<T: NodeTemplate>(
     pool: &NodePool,
-    templates: &SharedStore<T>,
+    template_store: &SharedStore<T>,
 ) -> (ResourceStatus, Action) {
     let template_kind = T::kind(&());
     let reference = &pool.spec.template_ref;
@@ -114,7 +114,7 @@ async fn resolve_template<T: NodeTemplate>(
             format!("Expected {template_kind}, got {}", reference.kind),
         )
     } else {
-        match templates.get(&ObjectRef::new(name)).await {
+        match template_store.get(&ObjectRef::new(name)).await {
             Ok(Some(template)) if template.meta().deletion_timestamp.is_some() => {
                 (Deleting, format!("{template_kind} {name} is being deleted"))
             }

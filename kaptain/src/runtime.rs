@@ -17,6 +17,7 @@
 mod shared;
 mod watch;
 
+use std::any::Any;
 use std::error::Error;
 use std::fmt::Debug;
 use std::io;
@@ -27,8 +28,7 @@ use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, join_all};
 use futures_util::stream::FuturesUnordered;
 use kube::runtime::controller::{Action, Config, Error as ControllerError};
-use kube::runtime::reflector::{ReflectHandle, Store};
-use kube::runtime::{Controller, WatchStreamExt, reflector, watcher};
+use kube::runtime::{Controller, watcher};
 use kube::{Api, Resource};
 use serde::de::DeserializeOwned;
 use tokio::sync::Notify;
@@ -57,6 +57,10 @@ pub(crate) trait Reconciler: Send + Sync + 'static {
 
     fn api(&self) -> &Api<Self::Resource>;
 
+    fn watch_config(&self) -> watcher::Config {
+        watcher::Config::default()
+    }
+
     fn reconcile(
         &self,
         resource: Arc<Self::Resource>,
@@ -77,24 +81,9 @@ impl ErrorPolicy for kube::Error {
     }
 }
 
-/// The cache and event stream are backed by a single reflector.
-pub(crate) struct SharedWatch<K: WatchedResource> {
-    cache: SharedStore<K>,
-    events: ReflectHandle<K>,
-}
-
-impl<K: WatchedResource> SharedWatch<K> {
-    pub(crate) fn cache(&self) -> SharedStore<K> {
-        self.cache.clone()
-    }
-
-    pub(crate) fn store(&self) -> Store<K> {
-        self.events.reader()
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Manager {
+    watches: Vec<Box<dyn Any + Send>>,
     controllers: Vec<BoxFuture<'static, ()>>,
     tasks: FuturesUnordered<BoxFuture<'static, ()>>,
     shutdown: Arc<Notify>,
@@ -111,28 +100,6 @@ impl Manager {
         self.controllers
             .push(Box::pin(run_controller(controller, reconciler.clone())));
         reconciler
-    }
-
-    /// Drive the watch once and expose its cache and events to dependent controllers.
-    pub(crate) fn register_shared<R: Reconciler>(
-        &mut self,
-        reconciler: R,
-        buffer: usize,
-    ) -> (Arc<R>, SharedWatch<R::Resource>) {
-        let (store, writer) = reflector::store_shared(buffer);
-        let events = writer
-            .subscribe()
-            .expect("store_shared enables subscriptions");
-        let (cache, observe) = SharedStore::track(store);
-        let api = reconciler.api().clone();
-        let watch =
-            shared::recovering_watch(move || watcher(api.clone(), watcher::Config::default()));
-        let stream = reflector(writer, watch).inspect(observe).applied_objects();
-        let controller = Controller::for_stream(stream, events.reader());
-        (
-            self.register(reconciler, controller),
-            SharedWatch { cache, events },
-        )
     }
 
     pub(crate) fn controller<R: Reconciler>(&mut self, reconciler: R) -> ControllerBuilder<'_, R> {
@@ -169,6 +136,8 @@ impl Manager {
     where
         F: Future<Output = io::Result<()>>,
     {
+        drop(self.watches);
+        let has_controllers = !self.controllers.is_empty();
         let mut controllers = join_all(self.controllers);
         let mut tasks = self.tasks;
         let shutdown = signal();
@@ -177,15 +146,19 @@ impl Manager {
             tokio::select! {
                 biased;
                 result = &mut shutdown => {
+                    if !has_controllers {
+                        return result;
+                    }
                     result?;
                     break;
                 }
-                _ = &mut controllers => return Ok(()),
+                // An empty join_all is ready immediately, even when stores are still running.
+                _ = &mut controllers, if has_controllers || tasks.is_empty() => return Ok(()),
                 Some(()) = tasks.next() => {}
             }
         }
 
-        // Stop cache consumers before the controllers stop updating their stores.
+        // Stop background tasks and watch producers before draining controllers.
         drop(tasks);
         self.shutdown.notify_waiters();
         tracing::info!("Draining controllers");

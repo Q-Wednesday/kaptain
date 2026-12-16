@@ -10,6 +10,7 @@ publish = false
 default-run = "kaptain"
 
 [dependencies]
+async-broadcast = "0.7"
 async-stream = "0.3"
 aws-config = { version = "1.14", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-ec2 = "1.288"

@@ -22,37 +22,38 @@ mod node_template;
 
 use std::error::Error;
 
-use kube::Client;
+use kube::{Api, Client};
 
 use self::node_template::NodeTemplate;
-use crate::runtime::{Manager, SharedWatch};
+use crate::runtime::Manager;
 use crate::{CloudProvider, Config};
 
 /// Run the NodePool and NodeTemplate controllers until shutdown.
 ///
 /// # Errors
 /// Returns an error if cloud initialization or shutdown signal handling fails.
-pub async fn run(config: Config, client: Client) -> Result<(), Box<dyn Error>> {
+pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Error>> {
     let mut manager = Manager::default();
     match config.cloud_provider {
         CloudProvider::AWS => {
-            register_with_templates(&mut manager, client, node_template::aws::register).await?;
+            register_with_templates(&mut manager, kube_client, node_template::aws::register)
+                .await?;
         }
     }
     manager.run().await?;
     Ok(())
 }
 
-// Consume each provider's typed watch before returning to the common startup path.
+// Pass each provider's template API to NodePool before returning to the common startup path.
 async fn register_with_templates<T, E>(
     manager: &mut Manager,
-    client: Client,
-    register_templates: impl AsyncFnOnce(&mut Manager, Client) -> Result<SharedWatch<T>, E>,
+    kube_client: Client,
+    register_templates: impl AsyncFnOnce(&mut Manager, Client) -> Result<Api<T>, E>,
 ) -> Result<(), E>
 where
     T: NodeTemplate,
 {
-    let templates = register_templates(manager, client.clone()).await?;
-    node_pool::register(manager, client, templates);
+    let template_api = register_templates(manager, kube_client.clone()).await?;
+    node_pool::register(manager, kube_client, template_api);
     Ok(())
 }
