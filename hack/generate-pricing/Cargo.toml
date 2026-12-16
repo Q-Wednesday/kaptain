@@ -1,0 +1,20 @@
+[package]
+name = "generate-pricing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Generate regional instance price snapshots for Kaptain"
+publish = false
+
+[dependencies]
+anyhow = "1"
+aws-config.workspace = true
+aws-sdk-ec2.workspace = true
+aws-sdk-pricing = "1"
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+tokio.workspace = true
+
+[lints]
+workspace = true

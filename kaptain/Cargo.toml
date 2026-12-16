@@ -12,8 +12,8 @@ default-run = "kaptain"
 [dependencies]
 async-broadcast = "0.7"
 async-stream = "0.3"
-aws-config = { version = "1.14", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-sdk-ec2 = "1.288"
+aws-config.workspace = true
+aws-sdk-ec2.workspace = true
 aws-sdk-iam = "1"
 aws-sdk-ssm = "1"
 clap = { version = "4.5", features = ["derive"] }
@@ -26,12 +26,12 @@ kube = { workspace = true, features = ["client", "unstable-runtime", "rustls-tls
 serde.workspace = true
 serde-saphyr.workspace = true
 thiserror = "2.0"
-tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
 git2 = { version = "0.20", default-features = false }
