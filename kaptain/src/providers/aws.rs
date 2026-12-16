@@ -19,7 +19,7 @@ mod instance_profile;
 mod security_group;
 mod subnet;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_sdk_ec2::error::ProvideErrorMetadata;
@@ -30,6 +30,20 @@ pub(crate) use ami::AMIResolutionError;
 pub(crate) use instance_profile::{InstanceProfileError, profile_name};
 pub(crate) use security_group::SecurityGroupResolutionError;
 pub(crate) use subnet::SubnetResolutionError;
+
+use crate::providers::instance_type::HourlyPrice;
+
+/// Prices for one AWS region, keyed by EC2 instance type name.
+#[expect(dead_code, reason = "pending AWS price discovery")]
+type Pricing = HashMap<String, InstancePrice>;
+
+#[expect(dead_code, reason = "pending AWS price discovery")]
+#[derive(Debug, Default)]
+struct InstancePrice {
+    on_demand: Option<HourlyPrice>,
+    /// Spot quotes keyed by Availability Zone.
+    spot: HashMap<String, HourlyPrice>,
+}
 
 fn add_tag_filters(
     filters: &mut Vec<Filter>,
