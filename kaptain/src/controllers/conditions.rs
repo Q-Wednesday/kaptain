@@ -21,6 +21,9 @@ pub(crate) const STATUS_FALSE: &str = "False";
 pub(crate) const STATUS_UNKNOWN: &str = "Unknown";
 
 pub(crate) const READY: &str = "Ready";
+pub(crate) const INITIALIZED: &str = "Initialized";
+pub(crate) const FAILED: &str = "Failed";
+pub(crate) const RELEASED: &str = "Released";
 pub(crate) const SUBNETS_READY: &str = "SubnetsReady";
 pub(crate) const SECURITY_GROUPS_READY: &str = "SecurityGroupsReady";
 pub(crate) const AMIS_READY: &str = "AMIsReady";
