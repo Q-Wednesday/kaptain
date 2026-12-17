@@ -47,9 +47,11 @@ pub(super) fn hourly_price(usd: f64) -> Option<HourlyPrice> {
     (micros >= 1.0 && micros < u64::MAX as f64).then_some(HourlyPrice(micros as u64))
 }
 
+type ZonalPrices = HashMap<String, (DateTime, HourlyPrice)>;
+
 #[derive(Default)]
 pub(super) struct SpotPrices {
-    by_type: HashMap<String, HashMap<String, (DateTime, HourlyPrice)>>,
+    by_type: HashMap<String, ZonalPrices>,
 }
 
 impl SpotPrices {

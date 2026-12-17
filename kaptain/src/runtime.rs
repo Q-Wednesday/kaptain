@@ -142,21 +142,19 @@ impl Manager {
         let mut tasks = self.tasks;
         let shutdown = signal();
         tokio::pin!(shutdown);
-        loop {
+        let result = loop {
             tokio::select! {
                 biased;
-                result = &mut shutdown => {
-                    if !has_controllers {
-                        return result;
-                    }
-                    result?;
-                    break;
-                }
+                result = &mut shutdown => break result,
                 // An empty join_all is ready immediately, even when stores are still running.
                 _ = &mut controllers, if has_controllers || tasks.is_empty() => return Ok(()),
                 Some(()) = tasks.next() => {}
             }
+        };
+        if !has_controllers {
+            return result;
         }
+        result?;
 
         // Stop background tasks and watch producers before draining controllers.
         drop(tasks);

@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use async_broadcast::{InactiveReceiver, broadcast};
+use async_broadcast::{InactiveReceiver, Sender, broadcast};
 use futures_util::{Stream, StreamExt};
 use kube::Api;
 use kube::runtime::reflector::{ObjectRef, Store};
@@ -101,38 +101,48 @@ impl Manager {
             events: receiver.deactivate(),
         });
         self.watches.push(Box::new(watch.clone()));
-        self.add(async move {
-            let events = reflector(writer, source).inspect(observe).default_backoff();
-            tokio::pin!(events);
-            while let Some(event) = events.next().await {
-                let change = match event {
-                    Err(error) => {
-                        tracing::warn!(kind = %K::kind(&()), %error, "Watch failed");
-                        continue;
-                    }
-                    Ok(_) if sender.receiver_count() == 0 => continue,
-                    Ok(Event::Apply(obj)) => Change::Applied(Arc::new(obj)),
-                    Ok(Event::Delete(obj)) => Change::Deleted(Arc::new(obj)),
-                    Ok(Event::Init | Event::InitApply(_)) => continue,
-                    Ok(Event::InitDone) => {
-                        // Publish only the committed snapshot, never a partial relist.
-                        for obj in store.state() {
-                            if sender.broadcast_direct(Change::Applied(obj)).await.is_err() {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                };
-                // The cache must keep updating after the last event consumer leaves.
-                let _ = sender.broadcast_direct(change).await;
-            }
-        });
+        let events = reflector(writer, source).inspect(observe).default_backoff();
+        self.add(forward_events(events, store, sender));
         watch
     }
 
     pub(crate) fn store<K: WatchedResource>(&mut self, api: &Api<K>) -> SharedStore<K> {
         self.watch(api, watcher::Config::default()).cache.clone()
+    }
+}
+
+async fn forward_events<K: WatchedResource>(
+    events: impl Stream<Item = watcher::Result<Event<K>>>,
+    store: Store<K>,
+    sender: Sender<Change<K>>,
+) {
+    tokio::pin!(events);
+    while let Some(event) = events.next().await {
+        let change = match event {
+            Err(error) => {
+                tracing::warn!(kind = %K::kind(&()), %error, "Watch failed");
+                continue;
+            }
+            Ok(_) if sender.receiver_count() == 0 => continue,
+            Ok(Event::Apply(obj)) => Change::Applied(Arc::new(obj)),
+            Ok(Event::Delete(obj)) => Change::Deleted(Arc::new(obj)),
+            Ok(Event::Init | Event::InitApply(_)) => continue,
+            Ok(Event::InitDone) => {
+                publish_snapshot(&store, &sender).await;
+                continue;
+            }
+        };
+        // The cache must keep updating after the last event consumer leaves.
+        let _ = sender.broadcast_direct(change).await;
+    }
+}
+
+// Publish only the committed snapshot, never a partial relist.
+async fn publish_snapshot<K: WatchedResource>(store: &Store<K>, sender: &Sender<Change<K>>) {
+    for obj in store.state() {
+        if sender.broadcast_direct(Change::Applied(obj)).await.is_err() {
+            break;
+        }
     }
 }
 

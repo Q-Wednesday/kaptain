@@ -70,33 +70,8 @@ impl Client {
             ("Compute Instance", "Shared"),
             ("Compute Instance (bare metal)", "Dedicated"),
         ] {
-            let mut request = self.pricing.get_products().service_code("AmazonEC2");
-            for (field, value) in [
-                ("regionCode", region),
-                ("productFamily", family),
-                ("tenancy", tenancy),
-                ("operatingSystem", "Linux"),
-                ("preInstalledSw", "NA"),
-                ("capacitystatus", "Used"),
-                ("marketoption", "OnDemand"),
-            ] {
-                request = request.filters(
-                    Filter::builder()
-                        .r#type(FilterType::TermMatch)
-                        .field(field)
-                        .value(value)
-                        .build()?,
-                );
-            }
-            let mut pages = request.into_paginator().send();
-            let mut seen_tokens = HashSet::new();
-            while let Some(page) = pages.next().await {
-                let page = page.with_context(|| format!("GetProducts for {family}"))?;
-                for item in page_products(page, &mut seen_tokens)? {
-                    let product = serde_json::from_str(&item).context("parsing EC2 product")?;
-                    add_product(&mut prices, &product)?;
-                }
-            }
+            self.add_family_prices(&mut prices, region, family, tenancy)
+                .await?;
             // Bare metal isn't available in every region, but shared instances must be present.
             ensure!(
                 !prices.is_empty(),
@@ -104,6 +79,43 @@ impl Client {
             );
         }
         Ok(prices)
+    }
+
+    async fn add_family_prices(
+        &self,
+        prices: &mut Prices,
+        region: &str,
+        family: &str,
+        tenancy: &str,
+    ) -> Result<()> {
+        let mut request = self.pricing.get_products().service_code("AmazonEC2");
+        for (field, value) in [
+            ("regionCode", region),
+            ("productFamily", family),
+            ("tenancy", tenancy),
+            ("operatingSystem", "Linux"),
+            ("preInstalledSw", "NA"),
+            ("capacitystatus", "Used"),
+            ("marketoption", "OnDemand"),
+        ] {
+            request = request.filters(
+                Filter::builder()
+                    .r#type(FilterType::TermMatch)
+                    .field(field)
+                    .value(value)
+                    .build()?,
+            );
+        }
+        let mut pages = request.into_paginator().send();
+        let mut seen_tokens = HashSet::new();
+        while let Some(page) = pages.next().await {
+            let page = page.with_context(|| format!("GetProducts for {family}"))?;
+            for item in page_products(page, &mut seen_tokens)? {
+                let product = serde_json::from_str(&item).context("parsing EC2 product")?;
+                add_product(prices, &product)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -133,30 +145,35 @@ fn add_product(prices: &mut Prices, product: &Value) -> Result<()> {
             .filter(|dimensions| !dimensions.is_empty())
             .with_context(|| format!("missing price dimensions for {name}"))?;
         for dimension in dimensions.values() {
-            let unit = dimension["unit"]
-                .as_str()
-                .filter(|unit| !unit.is_empty())
-                .with_context(|| format!("missing price unit for {name}"))?;
-            if unit != "Hrs" {
-                continue;
-            }
-            let usd = dimension["pricePerUnit"]["USD"]
-                .as_str()
-                .context("missing USD rate")?;
-            let price = usd
-                .parse::<f64>()
-                .with_context(|| format!("invalid hourly rate for {name}"))?;
-            if price == 0.0 {
-                continue;
-            }
-            ensure!(
-                price.is_finite() && price > 0.0,
-                "invalid hourly rate for {name}"
-            );
-            if let Some(previous) = prices.insert(name.to_owned(), price) {
-                ensure!(previous == price, "conflicting hourly rates for {name}");
-            }
+            add_dimension(prices, name, dimension)?;
         }
+    }
+    Ok(())
+}
+
+fn add_dimension(prices: &mut Prices, name: &str, dimension: &Value) -> Result<()> {
+    let unit = dimension["unit"]
+        .as_str()
+        .filter(|unit| !unit.is_empty())
+        .with_context(|| format!("missing price unit for {name}"))?;
+    if unit != "Hrs" {
+        return Ok(());
+    }
+    let usd = dimension["pricePerUnit"]["USD"]
+        .as_str()
+        .context("missing USD rate")?;
+    let price = usd
+        .parse::<f64>()
+        .with_context(|| format!("invalid hourly rate for {name}"))?;
+    if price == 0.0 {
+        return Ok(());
+    }
+    ensure!(
+        price.is_finite() && price > 0.0,
+        "invalid hourly rate for {name}"
+    );
+    if let Some(previous) = prices.insert(name.to_owned(), price) {
+        ensure!(previous == price, "conflicting hourly rates for {name}");
     }
     Ok(())
 }

@@ -42,7 +42,9 @@ use crate::providers::aws::{
     AMIResolutionError, AWSProvider, InstanceProfileError, SecurityGroupResolutionError,
     SubnetResolutionError, profile_name,
 };
-use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler};
+use crate::runtime::{
+    CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler, SharedStore,
+};
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
@@ -94,17 +96,7 @@ pub(in crate::controllers) fn register(
     let refresh = controller.clone();
     manager.add(async move { refresh.cluster_version.run_refresh().await });
     manager.add_periodic(PROFILE_GC_INTERVAL, move || {
-        let controller = controller.clone();
-        let template_store = template_store.clone();
-        async move {
-            let Ok(ready_template_store) = template_store.ready().await else {
-                tracing::warn!("Profile sweep skipped while the template cache is unavailable");
-                return;
-            };
-            if let Err(error) = sweep_profiles(ready_template_store, &controller).await {
-                tracing::warn!(%error, "Profile sweep skipped");
-            }
-        }
+        run_profile_sweep(template_store.clone(), controller.clone())
     });
     template_api
 }
@@ -185,19 +177,12 @@ async fn resolve(
         .status
         .as_ref()
         .and_then(|s| s.instance_profile.as_deref());
+    let provider = &context.provider;
     let (subnets, security_groups, amis, profile) = tokio::join!(
-        context
-            .provider
-            .resolve_subnets(&spec.subnet_selector_terms),
-        context
-            .provider
-            .resolve_security_groups(&spec.security_group_selector_terms),
-        context
-            .provider
-            .resolve_amis(spec, context.cluster_version.get()),
-        context
-            .provider
-            .ensure_instance_profile(uid, generation, &spec.role, current),
+        provider.resolve_subnets(&spec.subnet_selector_terms),
+        provider.resolve_security_groups(&spec.security_group_selector_terms),
+        provider.resolve_amis(spec, context.cluster_version.get()),
+        provider.ensure_instance_profile(uid, generation, &spec.role, current),
     );
     if let Err(error) = &subnets {
         tracing::warn!(template = %name, %error, "Subnet resolution failed");
@@ -228,27 +213,30 @@ async fn resolve(
     } else {
         RETRY_INTERVAL
     };
-    if template.status.as_ref() != Some(&status) {
-        let mut updated = template.clone();
-        updated.status = Some(status);
-        // Keep resourceVersion from this read: a concurrent spec change must
-        // conflict instead of accepting results for a different generation.
-        let saved = context
-            .template_api
-            .replace_status(&name, &PostParams::default(), &updated)
-            .await?;
-        if let Some(status) = &saved.status {
-            tracing::info!(
-                template = %name,
-                subnets = status.subnets.len(),
-                security_groups = status.security_groups.len(),
-                amis = status.amis.len(),
-                instance_profile = ?status.instance_profile,
-                "Template status updated"
-            );
-        }
+    let action = Action::requeue(interval);
+    if template.status.as_ref() == Some(&status) {
+        return Ok(action);
     }
-    Ok(Action::requeue(interval))
+
+    let mut updated = template.clone();
+    updated.status = Some(status);
+    // Keep resourceVersion from this read: a concurrent spec change must
+    // conflict instead of accepting results for a different generation.
+    let saved = context
+        .template_api
+        .replace_status(&name, &PostParams::default(), &updated)
+        .await?;
+    if let Some(status) = &saved.status {
+        tracing::info!(
+            template = %name,
+            subnets = status.subnets.len(),
+            security_groups = status.security_groups.len(),
+            amis = status.amis.len(),
+            instance_profile = ?status.instance_profile,
+            "Template status updated"
+        );
+    }
+    Ok(action)
 }
 
 async fn finalize(
@@ -263,6 +251,16 @@ async fn finalize(
         cleanup_profiles(template, context, names, &in_use).await?;
     }
     Ok(Action::await_change())
+}
+
+async fn run_profile_sweep(store: SharedStore<AWSNodeTemplate>, controller: Arc<Controller>) {
+    let Ok(template_store) = store.ready().await else {
+        tracing::warn!("Profile sweep skipped while the template cache is unavailable");
+        return;
+    };
+    if let Err(error) = sweep_profiles(template_store, &controller).await {
+        tracing::warn!(%error, "Profile sweep skipped");
+    }
 }
 
 async fn sweep_profiles(
@@ -444,19 +442,16 @@ fn update_profile(
 ) -> Option<String> {
     use InstanceProfileError as Error;
 
-    let (status, reason, message) = match &result {
-        Ok(_) => (STATUS_TRUE, INSTANCE_PROFILE_READY, String::new()),
-        Err(error) => {
-            let (status, reason) = match error {
-                Error::RoleNotFound(_) => (STATUS_FALSE, ROLE_NOT_FOUND),
-                Error::Conflict(_) => (STATUS_FALSE, INSTANCE_PROFILE_CONFLICT),
-                Error::Request { .. } | Error::Unconfirmed(_) => {
-                    (STATUS_UNKNOWN, RESOLUTION_FAILED)
-                }
-            };
-            (status, reason, error.to_string())
-        }
+    let (status, reason) = match &result {
+        Ok(_) => (STATUS_TRUE, INSTANCE_PROFILE_READY),
+        Err(Error::RoleNotFound(_)) => (STATUS_FALSE, ROLE_NOT_FOUND),
+        Err(Error::Conflict(_)) => (STATUS_FALSE, INSTANCE_PROFILE_CONFLICT),
+        Err(Error::Request { .. } | Error::Unconfirmed(_)) => (STATUS_UNKNOWN, RESOLUTION_FAILED),
     };
+    let message = result
+        .as_ref()
+        .err()
+        .map_or_else(String::new, ToString::to_string);
     set_condition(
         conditions,
         INSTANCE_PROFILE_READY,

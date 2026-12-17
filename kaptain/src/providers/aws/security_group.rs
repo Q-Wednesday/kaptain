@@ -97,14 +97,13 @@ fn filters(term: &SecurityGroupSelectorTerm) -> Result<Vec<Filter>, SecurityGrou
         (filter::GROUP_ID, &term.id),
         (filter::GROUP_NAME, &term.name),
     ] {
-        if let Some(value) = value {
-            if value.is_empty() {
-                return Err(SecurityGroupResolutionError::InvalidSelector(
-                    "security group IDs and names must not be empty",
-                ));
-            }
-            filters.push(Filter::builder().name(key).values(value).build());
+        let Some(value) = value else { continue };
+        if value.is_empty() {
+            return Err(SecurityGroupResolutionError::InvalidSelector(
+                "security group IDs and names must not be empty",
+            ));
         }
+        filters.push(Filter::builder().name(key).values(value).build());
     }
     add_tag_filters(&mut filters, &term.tags)
         .map_err(SecurityGroupResolutionError::InvalidSelector)?;
