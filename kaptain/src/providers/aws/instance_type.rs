@@ -14,7 +14,10 @@
 
 //! Regional EC2 specifications and the zones and purchase options AWS advertises.
 
+mod capacity;
+mod labels;
 mod pricing;
+mod resolver;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -30,10 +33,15 @@ use aws_sdk_ec2::types::{
 };
 use thiserror::Error;
 
+pub(crate) use resolver::ResolvedTemplate;
+
 use self::DiscoveryError::InvalidResponse;
 use super::{AWSProvider, filter, sdk_error_message};
+use crate::config::default_vm_memory_overhead_bps;
 use crate::labels::{ARCH_AMD64, ARCH_ARM64};
-use crate::providers::instance_type::{CapacityType, HourlyPrice, Offering};
+use crate::providers::instance_type::{
+    CapacityType, HourlyPrice, Offering, RESOURCE_AMD_GPU, RESOURCE_NVIDIA_GPU,
+};
 
 const TYPES_PAGE_SIZE: i32 = 100;
 const OFFERINGS_PAGE_SIZE: i32 = 1000;
@@ -54,8 +62,10 @@ type InstanceTypes = BTreeMap<String, InstanceSpec>;
 type Zones = BTreeMap<String, BTreeSet<String>>;
 
 /// Each refresh replaces just its own snapshot. Readers can keep both across a batch.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct InstanceTypeCatalog {
+    region: String,
+    vm_memory_overhead_bps: u16,
     types: Arc<InstanceTypes>,
     spot: Arc<pricing::SpotPrices>,
 }
@@ -64,7 +74,7 @@ struct InstanceSpec {
     architectures: Vec<&'static str>,
     vcpus: i32,
     memory_mib: i64,
-    gpu_count: i32,
+    gpus: BTreeMap<&'static str, i32>,
     max_enis: Option<i32>,
     ipv4_per_eni: Option<i32>,
     zones: BTreeSet<String>,
@@ -74,6 +84,11 @@ struct InstanceSpec {
 }
 
 impl AWSProvider {
+    pub(crate) fn with_vm_memory_overhead(mut self, overhead_bps: u16) -> Self {
+        self.instance_types.get_mut().vm_memory_overhead_bps = overhead_bps;
+        self
+    }
+
     pub(crate) async fn instance_types(&self) -> Option<InstanceTypeCatalog> {
         let catalog = self.instance_types.read().await;
         (!catalog.types.is_empty()).then(|| catalog.clone())
@@ -117,7 +132,7 @@ impl AWSProvider {
                 architectures = ?spec.architectures,
                 vcpus = spec.vcpus,
                 memory_mib = spec.memory_mib,
-                gpu_count = spec.gpu_count,
+                gpus = ?spec.gpus,
                 max_enis = spec.max_enis,
                 ipv4_per_eni = spec.ipv4_per_eni,
                 zones = ?spec.zones,
@@ -214,30 +229,40 @@ fn parse_offering(offering: InstanceTypeOffering) -> Result<(String, String), Di
 }
 
 impl InstanceTypeCatalog {
-    #[cfg_attr(not(test), expect(dead_code, reason = "pending scheduling simulation"))]
-    pub(crate) fn offerings(&self) -> impl Iterator<Item = (&str, Offering)> {
-        self.types.iter().flat_map(move |(name, spec)| {
-            spec.offerings(name, &self.spot)
-                .map(move |offering| (name.as_str(), offering))
-        })
+    pub(super) fn new(region: &str) -> Self {
+        Self {
+            region: region.into(),
+            vm_memory_overhead_bps: default_vm_memory_overhead_bps(),
+            types: Arc::default(),
+            spot: Arc::default(),
+        }
     }
 }
 
 impl InstanceSpec {
-    fn offerings(&self, name: &str, spot: &pricing::SpotPrices) -> impl Iterator<Item = Offering> {
-        self.zones.iter().flat_map(move |zone| {
-            self.capacity_types.iter().map(move |&capacity_type| {
-                let price = match capacity_type {
-                    CapacityType::OnDemand => self.on_demand,
-                    CapacityType::Spot => spot.price(name, zone),
-                };
-                Offering {
-                    zone: zone.clone(),
-                    capacity_type,
-                    price,
-                }
+    fn offerings(
+        &self,
+        name: &str,
+        zones: &BTreeSet<&str>,
+        spot: &pricing::SpotPrices,
+    ) -> Vec<Offering> {
+        self.zones
+            .iter()
+            .filter(|zone| zones.contains(zone.as_str()))
+            .flat_map(|zone| {
+                self.capacity_types.iter().map(move |&capacity_type| {
+                    let price = match capacity_type {
+                        CapacityType::OnDemand => self.on_demand,
+                        CapacityType::Spot => spot.price(name, zone),
+                    };
+                    Offering {
+                        zone: zone.clone(),
+                        capacity_type,
+                        price,
+                    }
+                })
             })
-        })
+            .collect()
     }
 
     fn from_ec2(info: &InstanceTypeInfo) -> Option<(String, Self)> {
@@ -270,18 +295,34 @@ impl InstanceSpec {
             capacity_types.push(CapacityType::Spot);
         }
         let network = info.network_info();
-        let gpu_count = info
-            .gpu_info()
-            .into_iter()
-            .flat_map(|gpu| gpu.gpus())
-            .filter_map(|gpu| gpu.count())
-            .sum();
+        // VPC CNI assigns Pod IPs on the default network card only.
+        let max_enis = network.and_then(|n| {
+            if n.network_cards().is_empty() {
+                return n.maximum_network_interfaces();
+            }
+            let index = n.default_network_card_index().unwrap_or_default();
+            n.network_cards()
+                .iter()
+                .find(|card| card.network_card_index() == Some(index))?
+                .maximum_network_interfaces()
+        });
+        let mut gpus = BTreeMap::new();
+        for gpu in info.gpu_info().into_iter().flat_map(|info| info.gpus()) {
+            let resource = match gpu.manufacturer()?.to_ascii_lowercase().as_str() {
+                "nvidia" => RESOURCE_NVIDIA_GPU,
+                "amd" => RESOURCE_AMD_GPU,
+                _ => continue,
+            };
+            if let Some(count) = gpu.count().filter(|&n| n > 0) {
+                *gpus.entry(resource).or_default() += count;
+            }
+        }
         let spec = Self {
             architectures,
             vcpus,
             memory_mib,
-            gpu_count,
-            max_enis: network.and_then(|n| n.maximum_network_interfaces()),
+            gpus,
+            max_enis,
             ipv4_per_eni: network.and_then(|n| n.ipv4_addresses_per_interface()),
             capacity_types,
             zones: BTreeSet::new(),

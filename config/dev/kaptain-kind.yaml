@@ -38,6 +38,7 @@ metadata:
 data:
   config.yaml: |
     cloudProvider: aws
+    vmMemoryOverhead: "7.5%"
 ---
 apiVersion: apps/v1
 kind: Deployment

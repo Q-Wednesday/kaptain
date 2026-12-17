@@ -19,9 +19,25 @@ fn sample_selects_aws_and_existing_global_settings_remain_compatible() {
     let sample = sample!("kaptain-config.yaml");
     let config: Config = serde_saphyr::from_str(sample).unwrap();
     assert_eq!(config.cloud_provider, CloudProvider::AWS);
+    let legacy: Config = serde_saphyr::from_str("cloudProvider: aws").unwrap();
+    assert_eq!(config.vm_memory_overhead_bps, legacy.vm_memory_overhead_bps);
     let with_webhook =
         format!("{sample}\nprovisionFilterWebhook:\n  service:\n    name: example-policy\n");
     assert!(serde_saphyr::from_str::<Config>(&with_webhook).is_ok());
+}
+
+#[test]
+fn vm_memory_overhead_accepts_zero_and_rejects_invalid_percentages() {
+    let parse = |value: &str| {
+        serde_saphyr::from_str::<Config>(&format!(
+            "cloudProvider: aws\nvmMemoryOverhead: '{value}'"
+        ))
+    };
+    assert_eq!(parse("0%").unwrap().vm_memory_overhead_bps, 0);
+    assert_eq!(parse("99.99%").unwrap().vm_memory_overhead_bps, 9999);
+    for value in ["-1%", "100%", "7.5", "1.234%"] {
+        assert!(parse(value).is_err(), "{value}");
+    }
 }
 
 #[test]

@@ -32,7 +32,7 @@ use tokio::sync::RwLock;
 pub(crate) use ami::AMIResolutionError;
 pub(crate) use disk::validate_disks;
 pub(crate) use instance_profile::{InstanceProfileError, profile_name};
-pub(crate) use instance_type::DiscoveryError;
+pub(crate) use instance_type::{DiscoveryError, ResolvedTemplate};
 pub(crate) use security_group::SecurityGroupResolutionError;
 pub(crate) use subnet::SubnetResolutionError;
 
@@ -115,7 +115,7 @@ impl AWSProvider {
         let region = config.region().ok_or(AWSConfigError::MissingRegion)?;
         Ok(Self {
             region: region.to_string(),
-            instance_types: RwLock::default(),
+            instance_types: RwLock::new(InstanceTypeCatalog::new(region.as_ref())),
             ec2: aws_sdk_ec2::Client::new(config),
             ssm: aws_sdk_ssm::Client::new(config),
             iam: aws_sdk_iam::Client::new(config),

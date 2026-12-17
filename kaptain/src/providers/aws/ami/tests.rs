@@ -21,23 +21,24 @@ use crate::providers::aws::tests::assert_filters;
 
 #[test]
 fn aliases_use_the_cluster_minor_and_family_specific_release_paths() {
-    let latest = Alias::parse(&AMIFamily::AL2023, "al2023@latest")
-        .unwrap()
-        .paths("1.34");
+    let latest = Alias::parse(&AMIFamily::AL2023, "al2023@latest").unwrap();
     assert_eq!(
-        latest[0],
+        latest.paths("1.34", Variant::Standard)[0],
         "/aws/service/eks/optimized-ami/1.34/amazon-linux-2023/x86_64/standard/recommended/image_id"
     );
-    let pinned = Alias::parse(&AMIFamily::AL2023, "al2023@v20261201")
-        .unwrap()
-        .paths("1.34");
-    assert!(pinned[1].ends_with("/amazon-eks-node-al2023-arm64-standard-1.34-v20261201/image_id"));
-    let pinned = Alias::parse(&AMIFamily::Bottlerocket, "bottlerocket@v1.42.0")
-        .unwrap()
-        .paths("1.33");
+    let pinned = Alias::parse(&AMIFamily::AL2023, "al2023@v20261201").unwrap();
+    assert!(
+        pinned.paths("1.34", Variant::Nvidia)[1]
+            .ends_with("/arm64/nvidia/amazon-eks-node-al2023-arm64-nvidia-1.34-v20261201/image_id")
+    );
+    let pinned = Alias::parse(&AMIFamily::Bottlerocket, "bottlerocket@v1.42.0").unwrap();
     assert_eq!(
-        pinned[1],
+        pinned.paths("1.33", Variant::Standard)[1],
         "/aws/service/bottlerocket/aws-k8s-1.33/arm64/1.42.0/image_id"
+    );
+    assert_eq!(
+        pinned.paths("1.33", Variant::Nvidia)[0],
+        "/aws/service/bottlerocket/aws-k8s-1.33-nvidia/x86_64/1.42.0/image_id"
     );
     assert!(Alias::parse(&AMIFamily::AL2023, "bottlerocket@latest").is_err());
     assert!(Alias::parse(&AMIFamily::AL2023, "al2023@invalid").is_err());
@@ -45,7 +46,7 @@ fn aliases_use_the_cluster_minor_and_family_specific_release_paths() {
 
 #[test]
 fn explicit_ids_share_one_filter_and_never_match_unavailable_images() {
-    let ids = ["ami-bbbb", "ami-aaaa", "ami-bbbb"].map(|id| Some(id.to_owned()));
+    let ids = ["ami-bbbb", "ami-aaaa", "ami-bbbb"].map(str::to_owned);
     let filters = image_filters(ids).unwrap();
     assert_eq!(filters.len(), 2);
     assert_eq!(filters[0].name(), Some("image-id"));
@@ -64,10 +65,10 @@ fn an_unpublished_architecture_does_not_discard_the_other_image() {
     );
     let arm = parameter_id("arm64".into(), Err(missing)).unwrap();
     assert_filters(
-        &image_filters([Some("ami-aaaa".to_owned()), arm]).unwrap(),
+        &image_filters([Some("ami-aaaa".to_owned()), arm].into_iter().flatten()).unwrap(),
         &[("image-id", "ami-aaaa"), ("state", "available")],
     );
-    assert!(image_filters([None, None]).is_none());
+    assert!(image_filters([]).is_none());
 }
 
 #[test]
@@ -81,11 +82,33 @@ fn candidates_preserve_optional_image_names_and_map_architectures() {
             .set_name(name.map(str::to_owned))
             .architecture(arch)
             .build();
-        let ami = candidate(image).unwrap().unwrap();
+        let ami = candidate(image, None).unwrap().unwrap();
+        assert_eq!(ami.requirements.len(), 1);
         assert_eq!(ami.name.as_deref(), name);
         let requirement = &ami.requirements[0];
         assert_eq!(requirement.key, "kubernetes.io/arch");
         assert_eq!(requirement.operator, "In");
         assert_eq!(requirement.values.as_ref().unwrap(), &[expected]);
     }
+}
+
+#[test]
+fn alias_requirements_separate_standard_and_nvidia_images() {
+    let image = Image::builder()
+        .image_id("ami-aaaa")
+        .architecture(ArchitectureValues::X8664)
+        .build();
+    let requirements = |variant| {
+        candidate(image.clone(), Some(variant))
+            .unwrap()
+            .unwrap()
+            .requirements
+    };
+    let standard = requirements(Variant::Standard);
+    assert_eq!(standard[1].key, LABEL_INSTANCE_GPU_COUNT);
+    assert_eq!(standard[1].operator, "DoesNotExist");
+    let nvidia = requirements(Variant::Nvidia);
+    assert_eq!(nvidia[1].operator, "Exists");
+    assert_eq!(nvidia[2].key, LABEL_INSTANCE_GPU_MANUFACTURER);
+    assert_eq!(nvidia[2].values.as_ref().unwrap(), &["nvidia"]);
 }
