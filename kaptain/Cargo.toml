@@ -24,6 +24,7 @@ k8s-openapi.workspace = true
 kaptain-api.workspace = true
 kube = { workspace = true, features = ["client", "unstable-runtime", "rustls-tls"] }
 serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde-saphyr.workspace = true
 thiserror = "2.0"
 tokio = { workspace = true, features = ["signal", "sync", "time"] }

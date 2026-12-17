@@ -16,33 +16,35 @@
 
 mod ami;
 mod instance_profile;
+mod instance_type;
 mod security_group;
 mod subnet;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::Filter;
 use thiserror::Error;
+use tokio::sync::RwLock;
 
 pub(crate) use ami::AMIResolutionError;
 pub(crate) use instance_profile::{InstanceProfileError, profile_name};
+pub(crate) use instance_type::DiscoveryError;
 pub(crate) use security_group::SecurityGroupResolutionError;
 pub(crate) use subnet::SubnetResolutionError;
 
-use crate::providers::instance_type::HourlyPrice;
+use self::instance_type::InstanceTypeCatalog;
 
-/// Prices for one AWS region, keyed by EC2 instance type name.
-#[expect(dead_code, reason = "pending AWS price discovery")]
-type Pricing = HashMap<String, InstancePrice>;
-
-#[expect(dead_code, reason = "pending AWS price discovery")]
-#[derive(Debug, Default)]
-struct InstancePrice {
-    on_demand: Option<HourlyPrice>,
-    /// Spot quotes keyed by Availability Zone.
-    spot: HashMap<String, HourlyPrice>,
+mod filter {
+    pub(super) const VIRTUALIZATION_TYPE: &str = "supported-virtualization-type";
+    pub(super) const ARCHITECTURE: &str = "processor-info.supported-architecture";
+    pub(super) const IMAGE_ID: &str = "image-id";
+    pub(super) const STATE: &str = "state";
+    pub(super) const SUBNET_ID: &str = "subnet-id";
+    pub(super) const GROUP_ID: &str = "group-id";
+    pub(super) const GROUP_NAME: &str = "group-name";
+    pub(super) const TAG_PREFIX: &str = "tag:";
 }
 
 fn add_tag_filters(
@@ -57,7 +59,7 @@ fn add_tag_filters(
         // filters can collapse into one and lose the selector's AND semantics.
         filters.push(
             Filter::builder()
-                .name(format!("tag:{key}"))
+                .name(format!("{}{key}", filter::TAG_PREFIX))
                 .values(value)
                 .build(),
         );
@@ -85,6 +87,8 @@ fn sdk_error_message(error: &(impl std::error::Error + ProvideErrorMetadata)) ->
 
 /// AWS service clients shared by controllers and resource resolvers.
 pub struct AWSProvider {
+    region: String,
+    instance_types: RwLock<InstanceTypeCatalog>,
     ec2: aws_sdk_ec2::Client,
     ssm: aws_sdk_ssm::Client,
     iam: aws_sdk_iam::Client,
@@ -106,14 +110,18 @@ impl AWSProvider {
     }
 
     fn from_config(config: &SdkConfig) -> Result<Self, AWSConfigError> {
-        if config.region().is_none() {
-            return Err(AWSConfigError::MissingRegion);
-        }
+        let region = config.region().ok_or(AWSConfigError::MissingRegion)?;
         Ok(Self {
+            region: region.to_string(),
+            instance_types: RwLock::default(),
             ec2: aws_sdk_ec2::Client::new(config),
             ssm: aws_sdk_ssm::Client::new(config),
             iam: aws_sdk_iam::Client::new(config),
         })
+    }
+
+    pub(crate) fn region(&self) -> &str {
+        &self.region
     }
 
     pub fn ec2(&self) -> &aws_sdk_ec2::Client {

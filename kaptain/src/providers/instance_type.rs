@@ -41,7 +41,6 @@ pub(crate) struct Offering {
     pub price: Option<HourlyPrice>,
 }
 
-#[expect(dead_code, reason = "pending capacity type discovery")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CapacityType {
     Spot,
