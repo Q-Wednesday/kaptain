@@ -34,17 +34,16 @@ pub(super) async fn next(rx: &mut Receiver<ObjectRef<Pod>>) -> Option<Vec<Object
     tokio::pin!(timer);
 
     loop {
-        tokio::select! {
+        let trigger = tokio::select! {
             biased;
             _ = &mut timer => break,
-            trigger = rx.recv() => {
-                let Some(key) = trigger else { break };
-                // Repeated updates to the same pod must not postpone the batch.
-                if seen.insert(key.clone()) {
-                    batch.push(key);
-                    timer.as_mut().reset(deadline.min(Instant::now() + IDLE));
-                }
-            }
+            trigger = rx.recv() => trigger,
+        };
+        let Some(key) = trigger else { break };
+        // Repeated updates to the same pod must not postpone the batch.
+        if seen.insert(key.clone()) {
+            batch.push(key);
+            timer.as_mut().reset(deadline.min(Instant::now() + IDLE));
         }
     }
     Some(batch)

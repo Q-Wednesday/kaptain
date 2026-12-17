@@ -70,14 +70,10 @@ fn generate(directory: &Path, check: bool) -> Result<(), Box<dyn Error>> {
     }
     for (name, content) in rendered {
         let path = directory.join(name);
-        if check {
-            if fs::read_to_string(&path)? != content {
-                return Err(
-                    format!("{} is stale; run cargo run --bin crdgen", path.display()).into(),
-                );
-            }
-        } else {
+        if !check {
             fs::write(&path, content)?;
+        } else if fs::read_to_string(&path)? != content {
+            return Err(format!("{} is stale; run cargo run --bin crdgen", path.display()).into());
         }
     }
     Ok(())

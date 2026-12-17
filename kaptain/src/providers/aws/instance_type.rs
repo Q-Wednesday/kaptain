@@ -25,7 +25,8 @@ use aws_sdk_ec2::operation::describe_instance_type_offerings::DescribeInstanceTy
 use aws_sdk_ec2::operation::describe_instance_types::DescribeInstanceTypesError;
 use aws_sdk_ec2::operation::describe_spot_price_history::DescribeSpotPriceHistoryError;
 use aws_sdk_ec2::types::{
-    ArchitectureType, Filter, InstanceTypeInfo, LocationType, UsageClassType, VirtualizationType,
+    ArchitectureType, Filter, InstanceTypeInfo, InstanceTypeOffering, LocationType, UsageClassType,
+    VirtualizationType,
 };
 use thiserror::Error;
 
@@ -191,45 +192,54 @@ impl AWSProvider {
                 .instance_type_offerings
                 .ok_or(InvalidResponse("missing EC2 instance type offerings"))?;
             for offering in offerings {
-                let (Some(name), Some(zone)) = (offering.instance_type, offering.location) else {
-                    return Err(InvalidResponse("incomplete EC2 offering"));
-                };
-                if name.as_str().is_empty()
-                    || zone.is_empty()
-                    || offering.location_type != Some(LocationType::AvailabilityZone)
-                {
-                    return Err(InvalidResponse("invalid EC2 availability zone offering"));
-                }
-                zones.entry(name.as_str().into()).or_default().insert(zone);
+                let (name, zone) = parse_offering(offering)?;
+                zones.entry(name).or_default().insert(zone);
             }
         }
         Ok(zones)
     }
 }
 
+fn parse_offering(offering: InstanceTypeOffering) -> Result<(String, String), DiscoveryError> {
+    let (Some(name), Some(zone)) = (offering.instance_type, offering.location) else {
+        return Err(InvalidResponse("incomplete EC2 offering"));
+    };
+    if name.as_str().is_empty()
+        || zone.is_empty()
+        || offering.location_type != Some(LocationType::AvailabilityZone)
+    {
+        return Err(InvalidResponse("invalid EC2 availability zone offering"));
+    }
+    Ok((name.as_str().into(), zone))
+}
+
 impl InstanceTypeCatalog {
     #[cfg_attr(not(test), expect(dead_code, reason = "pending scheduling simulation"))]
     pub(crate) fn offerings(&self) -> impl Iterator<Item = (&str, Offering)> {
         self.types.iter().flat_map(move |(name, spec)| {
-            spec.zones.iter().flat_map(move |zone| {
-                spec.capacity_types.iter().map(move |&capacity_type| {
-                    let price = match capacity_type {
-                        CapacityType::OnDemand => spec.on_demand,
-                        CapacityType::Spot => self.spot.price(name, zone),
-                    };
-                    let offering = Offering {
-                        zone: zone.clone(),
-                        capacity_type,
-                        price,
-                    };
-                    (name.as_str(), offering)
-                })
-            })
+            spec.offerings(name, &self.spot)
+                .map(move |offering| (name.as_str(), offering))
         })
     }
 }
 
 impl InstanceSpec {
+    fn offerings(&self, name: &str, spot: &pricing::SpotPrices) -> impl Iterator<Item = Offering> {
+        self.zones.iter().flat_map(move |zone| {
+            self.capacity_types.iter().map(move |&capacity_type| {
+                let price = match capacity_type {
+                    CapacityType::OnDemand => self.on_demand,
+                    CapacityType::Spot => spot.price(name, zone),
+                };
+                Offering {
+                    zone: zone.clone(),
+                    capacity_type,
+                    price,
+                }
+            })
+        })
+    }
+
     fn from_ec2(info: &InstanceTypeInfo) -> Option<(String, Self)> {
         let name = info.instance_type()?.as_str();
         let virtualization = info.supported_virtualization_types();
@@ -266,20 +276,18 @@ impl InstanceSpec {
             .flat_map(|gpu| gpu.gpus())
             .filter_map(|gpu| gpu.count())
             .sum();
-        Some((
-            name.to_owned(),
-            Self {
-                architectures,
-                vcpus,
-                memory_mib,
-                gpu_count,
-                max_enis: network.and_then(|n| n.maximum_network_interfaces()),
-                ipv4_per_eni: network.and_then(|n| n.ipv4_addresses_per_interface()),
-                capacity_types,
-                zones: BTreeSet::new(),
-                on_demand: None,
-            },
-        ))
+        let spec = Self {
+            architectures,
+            vcpus,
+            memory_mib,
+            gpu_count,
+            max_enis: network.and_then(|n| n.maximum_network_interfaces()),
+            ipv4_per_eni: network.and_then(|n| n.ipv4_addresses_per_interface()),
+            capacity_types,
+            zones: BTreeSet::new(),
+            on_demand: None,
+        };
+        Some((name.to_owned(), spec))
     }
 }
 

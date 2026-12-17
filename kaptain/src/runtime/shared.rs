@@ -100,19 +100,19 @@ where
         let mut watch = Box::pin(start());
         let mut next = watch.next().await;
         while let Some(event) = next {
-            match event {
-                Ok(event) => yield Ok(event),
-                Err(error) => {
-                    let expired = resource_version_expired(&error);
-                    yield Err(error);
+            let Err(error) = event else {
+                yield event;
+                next = watch.next().await;
+                continue;
+            };
+            let expired = resource_version_expired(&error);
+            yield Err(error);
 
-                    if !expired && let Ok(resumed) = timeout(RETRY_INTERVAL, watch.next()).await {
-                        next = resumed;
-                        continue;
-                    }
-                    watch = Box::pin(start());
-                }
+            if !expired && let Ok(resumed) = timeout(RETRY_INTERVAL, watch.next()).await {
+                next = resumed;
+                continue;
             }
+            watch = Box::pin(start());
             next = watch.next().await;
         }
     }

@@ -43,13 +43,12 @@ async fn run(
     refresh: impl AsyncFn(&AWSProvider) -> Result<(), DiscoveryError>,
 ) {
     loop {
-        let delay = match refresh(&provider).await {
-            Ok(()) => interval,
-            Err(error) => {
-                let types_cached = provider.instance_types().await.is_some();
-                tracing::warn!(region = provider.region(), %error, types_cached, "EC2 catalog refresh failed");
-                RETRY_INTERVAL
-            }
+        let delay = if let Err(error) = refresh(&provider).await {
+            let types_cached = provider.instance_types().await.is_some();
+            tracing::warn!(region = provider.region(), %error, types_cached, "EC2 catalog refresh failed");
+            RETRY_INTERVAL
+        } else {
+            interval
         };
         sleep(delay).await;
     }

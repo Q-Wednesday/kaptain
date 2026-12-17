@@ -46,14 +46,7 @@ pub(super) fn select(
 ) -> Selection {
     let mut nominations = HashMap::new();
     for instance in instances.state_filter(|instance| in_flight(instance, now)) {
-        let Some(names) = instance.annotations().get(NOMINATED_PODS) else {
-            continue;
-        };
-        for entry in names.split(',') {
-            let Some((namespace, name)) = entry.trim().split_once('/') else {
-                continue;
-            };
-            let key = ObjectRef::<Pod>::new(name).within(namespace);
+        for key in nominated_pods(&instance) {
             // Two different instances claiming the same pod require replanning.
             let slot = nominations
                 .entry(key)
@@ -72,13 +65,24 @@ pub(super) fn select(
         let Some(pod) = pod::pending(pods, &key) else {
             continue;
         };
-        if let Some(Some(instance)) = nominations.remove(&key) {
+        if let Some(instance) = nominations.remove(&key).flatten() {
             result.nominated.push((pod, instance));
         } else {
             result.pending.push(pod);
         }
     }
     result
+}
+
+fn nominated_pods(instance: &NodeInstance) -> impl Iterator<Item = ObjectRef<Pod>> {
+    let names = instance
+        .annotations()
+        .get(NOMINATED_PODS)
+        .map_or("", String::as_str);
+    names.split(',').filter_map(|entry| {
+        let (namespace, name) = entry.trim().split_once('/')?;
+        Some(ObjectRef::new(name).within(namespace))
+    })
 }
 
 fn in_flight(instance: &NodeInstance, now: Timestamp) -> bool {

@@ -163,30 +163,10 @@ enum Alias<'a> {
 impl<'a> Alias<'a> {
     // Existing objects may predate the CRD validation rules.
     fn parse(family: &AMIFamily, alias: &'a str) -> Result<Self, AMIResolutionError> {
-        let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
         match (family, alias.split_once('@')) {
-            (AMIFamily::AL2023, Some(("al2023", release))) => {
-                if release == "latest"
-                    || release
-                        .strip_prefix('v')
-                        .is_some_and(|s| s.len() == 8 && digits(s))
-                {
-                    return Ok(Self::AL2023(release));
-                }
-                Err(AMIResolutionError::InvalidSelector(
-                    "expected al2023@latest or al2023@vYYYYMMDD",
-                ))
-            }
+            (AMIFamily::AL2023, Some(("al2023", release))) => Self::al2023(release),
             (AMIFamily::Bottlerocket, Some(("bottlerocket", release))) => {
-                let version = release.strip_prefix('v').unwrap_or(release);
-                if release == "latest"
-                    || (version.split('.').count() == 3 && version.split('.').all(digits))
-                {
-                    return Ok(Self::Bottlerocket(version));
-                }
-                Err(AMIResolutionError::InvalidSelector(
-                    "expected bottlerocket@latest or bottlerocket@vX.Y.Z",
-                ))
+                Self::bottlerocket(release)
             }
             _ => Err(AMIResolutionError::InvalidSelector(
                 "alias must match amiFamily",
@@ -194,20 +174,52 @@ impl<'a> Alias<'a> {
         }
     }
 
+    fn al2023(release: &'a str) -> Result<Self, AMIResolutionError> {
+        if release == "latest"
+            || release
+                .strip_prefix('v')
+                .is_some_and(|date| date.len() == 8 && date.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return Ok(Self::AL2023(release));
+        }
+        Err(AMIResolutionError::InvalidSelector(
+            "expected al2023@latest or al2023@vYYYYMMDD",
+        ))
+    }
+
+    fn bottlerocket(release: &'a str) -> Result<Self, AMIResolutionError> {
+        let version = release.strip_prefix('v').unwrap_or(release);
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        if release == "latest"
+            || (version.split('.').count() == 3 && version.split('.').all(digits))
+        {
+            return Ok(Self::Bottlerocket(version));
+        }
+        Err(AMIResolutionError::InvalidSelector(
+            "expected bottlerocket@latest or bottlerocket@vX.Y.Z",
+        ))
+    }
+
     fn paths(&self, k8s: &str) -> [String; 2] {
-        [ArchitectureValues::X8664, ArchitectureValues::Arm64].map(|arch| match self {
+        [ArchitectureValues::X8664, ArchitectureValues::Arm64].map(|arch| self.path(k8s, arch))
+    }
+
+    fn path(&self, k8s: &str, arch: ArchitectureValues) -> String {
+        match self {
             Self::AL2023(release) => {
                 let image = if *release == "latest" {
                     "recommended".to_owned()
                 } else {
                     format!("amazon-eks-node-al2023-{arch}-standard-{k8s}-{release}")
                 };
-                format!("/aws/service/eks/optimized-ami/{k8s}/amazon-linux-2023/{arch}/standard/{image}/image_id")
+                format!(
+                    "/aws/service/eks/optimized-ami/{k8s}/amazon-linux-2023/{arch}/standard/{image}/image_id"
+                )
             }
             Self::Bottlerocket(version) => {
                 format!("/aws/service/bottlerocket/aws-k8s-{k8s}/{arch}/{version}/image_id")
             }
-        })
+        }
     }
 }
 
