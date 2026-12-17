@@ -17,15 +17,17 @@
 mod cluster_version;
 mod conditions;
 mod defaults;
+mod instance_type;
 mod node_pool;
 mod node_template;
 mod provisioning;
 
 use std::error::Error;
+use std::sync::Arc;
 
-use kube::{Api, Client};
+use kube::Client;
 
-use self::node_template::NodeTemplate;
+use crate::providers::aws::AWSProvider;
 use crate::runtime::Manager;
 use crate::{CloudProvider, Config};
 
@@ -36,26 +38,15 @@ use crate::{CloudProvider, Config};
 pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Error>> {
     let mut manager = Manager::default();
     provisioning::register(&mut manager, kube_client.clone());
-    match config.cloud_provider {
+    let template_api = match config.cloud_provider {
         CloudProvider::AWS => {
-            register_with_templates(&mut manager, kube_client, node_template::aws::register)
-                .await?;
+            let provider = Arc::new(AWSProvider::load().await?);
+            tracing::info!(cloud_provider = "aws", "AWS clients initialized");
+            instance_type::register(&mut manager, provider.clone());
+            node_template::aws::register(&mut manager, kube_client.clone(), provider)
         }
-    }
+    };
+    node_pool::register(&mut manager, kube_client, template_api);
     manager.run().await?;
-    Ok(())
-}
-
-// Pass each provider's template API to NodePool before returning to the common startup path.
-async fn register_with_templates<T, E>(
-    manager: &mut Manager,
-    kube_client: Client,
-    register_templates: impl AsyncFnOnce(&mut Manager, Client) -> Result<Api<T>, E>,
-) -> Result<(), E>
-where
-    T: NodeTemplate,
-{
-    let template_api = register_templates(manager, kube_client.clone()).await?;
-    node_pool::register(manager, kube_client, template_api);
     Ok(())
 }

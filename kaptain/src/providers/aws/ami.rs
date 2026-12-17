@@ -19,14 +19,14 @@ use std::error::Error as StdError;
 
 use aws_sdk_ec2::error::SdkError;
 use aws_sdk_ec2::operation::describe_images::DescribeImagesError;
-use aws_sdk_ec2::types::{ArchitectureValues, Filter, Image};
+use aws_sdk_ec2::types::{ArchitectureValues, Filter, Image, ImageState};
 use aws_sdk_ssm::operation::get_parameter::{GetParameterError, GetParameterOutput};
 use k8s_openapi::api::core::v1::NodeSelectorRequirement;
 use kaptain_api::v1alpha1::AWSNodeTemplateSpec;
 use kaptain_api::v1alpha1::aws_node_template::{AMI, AMIFamily};
 use thiserror::Error;
 
-use super::{AWSProvider, sdk_error_message};
+use super::{AWSProvider, filter, sdk_error_message};
 use crate::labels::{ARCH_AMD64, ARCH_ARM64, LABEL_ARCH};
 
 #[derive(Debug, Error)]
@@ -111,10 +111,13 @@ fn image_filters(ids: impl IntoIterator<Item = Option<String>>) -> Option<Vec<Fi
     ids.dedup();
     Some(vec![
         Filter::builder()
-            .name("image-id")
+            .name(filter::IMAGE_ID)
             .set_values(Some(ids))
             .build(),
-        Filter::builder().name("state").values("available").build(),
+        Filter::builder()
+            .name(filter::STATE)
+            .values(ImageState::Available.as_str())
+            .build(),
     ])
 }
 

@@ -22,7 +22,7 @@ use aws_sdk_ec2::types::Filter;
 use kaptain_api::v1alpha1::aws_node_template::{Subnet, SubnetSelectorTerm};
 use thiserror::Error;
 
-use super::{AWSProvider, add_tag_filters, sdk_error_message};
+use super::{AWSProvider, add_tag_filters, filter, sdk_error_message};
 
 const SUBNET_PAGE_SIZE: i32 = 500;
 
@@ -101,7 +101,7 @@ fn filters(term: &SubnetSelectorTerm) -> Result<Vec<Filter>, SubnetResolutionErr
                 "subnet IDs must not be empty",
             ));
         }
-        filters.push(Filter::builder().name("subnet-id").values(id).build());
+        filters.push(Filter::builder().name(filter::SUBNET_ID).values(id).build());
     }
     add_tag_filters(&mut filters, &term.tags).map_err(SubnetResolutionError::InvalidSelector)?;
     Ok(filters)

@@ -39,8 +39,8 @@ use crate::controllers::conditions::{
 };
 use crate::controllers::defaults::REFRESH_INTERVAL;
 use crate::providers::aws::{
-    AMIResolutionError, AWSConfigError, AWSProvider, InstanceProfileError,
-    SecurityGroupResolutionError, SubnetResolutionError, profile_name,
+    AMIResolutionError, AWSProvider, InstanceProfileError, SecurityGroupResolutionError,
+    SubnetResolutionError, profile_name,
 };
 use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler};
 
@@ -58,7 +58,7 @@ impl super::NodeTemplate for AWSNodeTemplate {
 struct Controller {
     template_api: Api<AWSNodeTemplate>,
     cluster_version: ClusterVersion,
-    provider: AWSProvider,
+    provider: Arc<AWSProvider>,
 }
 
 #[derive(Debug, Error)]
@@ -77,12 +77,11 @@ enum ReconcileError {
     Stale,
 }
 
-pub(in crate::controllers) async fn register(
+pub(in crate::controllers) fn register(
     manager: &mut Manager,
     kube_client: Client,
-) -> Result<Api<AWSNodeTemplate>, AWSConfigError> {
-    let provider = AWSProvider::load().await?;
-    tracing::info!(cloud_provider = "aws", "AWS clients initialized");
+    provider: Arc<AWSProvider>,
+) -> Api<AWSNodeTemplate> {
     let (controller, template_store) = manager
         .controller(Controller {
             template_api: Api::all(kube_client.clone()),
@@ -107,7 +106,7 @@ pub(in crate::controllers) async fn register(
             }
         }
     });
-    Ok(template_api)
+    template_api
 }
 
 impl Reconciler for Controller {

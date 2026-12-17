@@ -22,7 +22,7 @@ use aws_sdk_ec2::types::Filter;
 use kaptain_api::v1alpha1::aws_node_template::{SecurityGroup, SecurityGroupSelectorTerm};
 use thiserror::Error;
 
-use super::{AWSProvider, add_tag_filters, sdk_error_message};
+use super::{AWSProvider, add_tag_filters, filter, sdk_error_message};
 
 const SECURITY_GROUP_PAGE_SIZE: i32 = 500;
 
@@ -93,7 +93,10 @@ fn filters(term: &SecurityGroupSelectorTerm) -> Result<Vec<Filter>, SecurityGrou
         ));
     }
     let mut filters = Vec::new();
-    for (key, value) in [("group-id", &term.id), ("group-name", &term.name)] {
+    for (key, value) in [
+        (filter::GROUP_ID, &term.id),
+        (filter::GROUP_NAME, &term.name),
+    ] {
         if let Some(value) = value {
             if value.is_empty() {
                 return Err(SecurityGroupResolutionError::InvalidSelector(

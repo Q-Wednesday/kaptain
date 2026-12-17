@@ -1,0 +1,113 @@
+// Copyright 2026 The Kaptain Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Regional On-Demand prices and zonal Linux Spot quotes.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use aws_sdk_ec2::primitives::DateTime;
+use aws_sdk_ec2::types::{RiProductDescription, SpotPrice};
+use serde_json::value::RawValue;
+
+use super::{AWSProvider, DiscoveryError, HourlyPrice};
+
+const SPOT_PAGE_SIZE: i32 = 1000;
+pub(super) const SNAPSHOT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/data/aws_pricing.json"
+));
+
+pub(super) fn on_demand<'a>(
+    snapshot: &'a str,
+    region: &str,
+) -> serde_json::Result<HashMap<&'a str, f64>> {
+    // Borrow each region as a JSON slice. Only decode prices for our region.
+    let regions: HashMap<&str, &RawValue> = serde_json::from_str(snapshot)?;
+    match regions.get(region) {
+        Some(data) => serde_json::from_str(data.get()),
+        None => Ok(HashMap::new()),
+    }
+}
+
+pub(super) fn hourly_price(usd: f64) -> Option<HourlyPrice> {
+    let micros = (usd * 1_000_000.0).round();
+    (micros >= 1.0 && micros < u64::MAX as f64).then_some(HourlyPrice(micros as u64))
+}
+
+#[derive(Default)]
+pub(super) struct SpotPrices {
+    by_type: HashMap<String, HashMap<String, (DateTime, HourlyPrice)>>,
+}
+
+impl SpotPrices {
+    pub(super) fn price(&self, name: &str, zone: &str) -> Option<HourlyPrice> {
+        self.by_type.get(name)?.get(zone).map(|&(_, price)| price)
+    }
+
+    pub(super) fn record(&mut self, quote: SpotPrice) {
+        let (Some(name), Some(zone), Some(time)) = (
+            quote.instance_type,
+            quote.availability_zone,
+            quote.timestamp,
+        ) else {
+            return;
+        };
+        let usd = quote.spot_price.and_then(|s| s.parse().ok());
+        let Some(price) = usd.and_then(hourly_price) else {
+            return;
+        };
+        let zones = self.by_type.entry(name.as_str().into()).or_default();
+        let latest = zones.entry(zone).or_insert((time, price));
+        if time > latest.0 {
+            *latest = (time, price);
+        }
+    }
+}
+
+impl AWSProvider {
+    pub(crate) async fn refresh_spot_prices(&self) -> Result<(), DiscoveryError> {
+        // EC2 includes the price in effect at StartTime, even if it changed earlier.
+        let mut pages = self
+            .ec2
+            .describe_spot_price_history()
+            .product_descriptions(RiProductDescription::LinuxUnix.as_str())
+            .start_time(SystemTime::now().into())
+            .into_paginator()
+            .page_size(SPOT_PAGE_SIZE)
+            .send();
+        let mut prices = SpotPrices::default();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(|e| DiscoveryError::SpotPrices(Box::new(e)))?;
+            let history = page
+                .spot_price_history
+                .ok_or(DiscoveryError::InvalidResponse(
+                    "missing EC2 Spot price history",
+                ))?;
+            for quote in history {
+                prices.record(quote);
+            }
+        }
+        if prices.by_type.is_empty() {
+            return Err(DiscoveryError::InvalidResponse(
+                "EC2 returned no usable Spot prices",
+            ));
+        }
+        let quotes: usize = prices.by_type.values().map(HashMap::len).sum();
+        self.instance_types.write().await.spot = Arc::new(prices);
+        tracing::info!(region = self.region(), quotes, "Refreshed EC2 Spot prices");
+        Ok(())
+    }
+}
