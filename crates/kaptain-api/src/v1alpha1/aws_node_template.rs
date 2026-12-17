@@ -127,7 +127,6 @@ pub struct AMI {
 pub enum AMIFamily {
     AL2023,
     Bottlerocket,
-    Custom,
 }
 
 /// Initial typed kubelet settings; additional fields can be added compatibly.

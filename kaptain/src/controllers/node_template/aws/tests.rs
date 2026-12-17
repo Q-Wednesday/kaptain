@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+
 use super::*;
 
 fn template() -> AWSNodeTemplate {
@@ -118,6 +120,34 @@ fn resolution_is_stable_and_new_generations_do_not_reuse_ready() {
     let recovered = resolved_status(&template, now(4));
     assert_eq!(recovered.amis, amis());
     assert_eq!(condition(&recovered, "Ready").status, "True");
+}
+
+#[test]
+fn invalid_disk_prevents_readiness_until_the_template_is_fixed() {
+    let mut template = template();
+    for (input, reason) in [
+        ("$UNKNOWN", "invalid expression"),
+        ("$VCPU / 0", "division by zero"),
+        ("0.9", "outside the EBS volume type range"),
+    ] {
+        template.spec.block_device_mappings[0].ebs.volume_size_gib =
+            Some(IntOrString::String(input.into()));
+        let status = resolved_status(&template, now(1));
+        let disks = condition(&status, BLOCK_DEVICE_MAPPINGS_READY);
+        assert_eq!(disks.reason, INVALID_BLOCK_DEVICE_MAPPING);
+        assert!(disks.message.contains("blockDeviceMappings[0]"));
+        assert!(disks.message.contains(reason));
+        assert_eq!(condition(&status, READY).status, STATUS_FALSE);
+        template.status = Some(status);
+    }
+    template.metadata.generation = Some(5);
+    template.spec.block_device_mappings[0].ebs.volume_size_gib = Some(IntOrString::Int(40));
+    let status = resolved_status(&template, now(2));
+    assert_eq!(condition(&status, READY).status, STATUS_TRUE);
+    assert_eq!(
+        condition(&status, BLOCK_DEVICE_MAPPINGS_READY).observed_generation,
+        Some(5)
+    );
 }
 
 #[test]

@@ -32,15 +32,16 @@ use thiserror::Error;
 
 use crate::controllers::cluster_version::ClusterVersion;
 use crate::controllers::conditions::{
-    AMI_NOT_FOUND, AMIS_READY, INSTANCE_PROFILE_CONFLICT, INSTANCE_PROFILE_READY, INVALID_SELECTOR,
-    READY, RESOLUTION_FAILED, ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY,
+    AMI_NOT_FOUND, AMIS_READY, BLOCK_DEVICE_MAPPINGS_READY, INSTANCE_PROFILE_CONFLICT,
+    INSTANCE_PROFILE_READY, INVALID_BLOCK_DEVICE_MAPPING, INVALID_SELECTOR, READY,
+    RESOLUTION_FAILED, ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY,
     STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, condition_status,
     set_condition, set_ready,
 };
 use crate::controllers::defaults::REFRESH_INTERVAL;
 use crate::providers::aws::{
     AMIResolutionError, AWSProvider, InstanceProfileError, SecurityGroupResolutionError,
-    SubnetResolutionError, profile_name,
+    SubnetResolutionError, profile_name, validate_disks,
 };
 use crate::runtime::{
     CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler, SharedStore,
@@ -400,6 +401,23 @@ fn template_status(
         &now,
     );
     let instance_profile = update_profile(&mut conditions, profile, generation, &now);
+    let (state, reason, message) = match validate_disks(&template.spec) {
+        Ok(()) => (STATUS_TRUE, BLOCK_DEVICE_MAPPINGS_READY, String::new()),
+        Err(error) => (
+            STATUS_FALSE,
+            INVALID_BLOCK_DEVICE_MAPPING,
+            error.to_string(),
+        ),
+    };
+    set_condition(
+        &mut conditions,
+        BLOCK_DEVICE_MAPPINGS_READY,
+        state,
+        reason,
+        message,
+        generation,
+        &now,
+    );
     update_ready(&mut conditions, generation, &now);
     AWSNodeTemplateStatus {
         subnets,
@@ -416,6 +434,7 @@ fn update_ready(conditions: &mut Vec<Condition>, generation: i64, now: &Time) {
         SECURITY_GROUPS_READY,
         AMIS_READY,
         INSTANCE_PROFILE_READY,
+        BLOCK_DEVICE_MAPPINGS_READY,
     ]
     .map(|kind| condition_status(conditions, kind, Some(generation)));
     let (status, message) = if states.contains(&STATUS_FALSE) {
