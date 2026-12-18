@@ -14,25 +14,38 @@
 
 //! Normalize static constraints once for both cache lookup and candidate matching.
 
+use std::borrow::Cow;
+
+use bit_set::BitSet;
 use k8s_openapi::api::core::v1::{NodeSelectorTerm, PodSpec, Taint};
 
-use super::{Eligibility, PoolView, requirements};
-use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_NODE_POOL, LABEL_ZONE};
+use super::requirements::{self, EXISTS, IN, NOT_IN};
+use super::{Eligibility, OfferingIndex, PoolView};
+use crate::labels::LABEL_HOSTNAME;
 
-#[derive(Eq, Hash, PartialEq)]
+const NO_SCHEDULE: &str = "NoSchedule";
+const NO_EXECUTE: &str = "NoExecute";
+const EQUAL: &str = "Equal";
+
+pub(super) enum MatchResult {
+    Exact(BitSet),
+    NeedsCheck(BitSet),
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub(super) struct PodConstraints<'a> {
     selector: Vec<(&'a str, &'a str)>,
     required: Option<Vec<Term<'a>>>,
     tolerations: Vec<Toleration<'a>>,
 }
 
-#[derive(Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Term<'a> {
     deferred: bool,
     expressions: Vec<(&'a str, &'a str, Vec<&'a str>)>,
 }
 
-#[derive(Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Toleration<'a> {
     key: &'a str,
     effect: &'a str,
@@ -68,12 +81,12 @@ impl<'a> PodConstraints<'a> {
             });
         let tolerations = sorted_unique(spec.tolerations.iter().flatten().filter_map(|t| {
             let effect = t.effect.as_deref().unwrap_or_default();
-            if !matches!(effect, "" | "NoSchedule" | "NoExecute") {
+            if !matches!(effect, "" | NO_SCHEDULE | NO_EXECUTE) {
                 return None;
             }
             let value = match t.operator.as_deref().unwrap_or_default() {
-                "" | "Equal" => Some(t.value.as_deref().unwrap_or_default()),
-                "Exists" => None,
+                "" | EQUAL => Some(t.value.as_deref().unwrap_or_default()),
+                EXISTS => None,
                 _ => return None,
             };
             Some(Toleration {
@@ -93,33 +106,108 @@ impl<'a> PodConstraints<'a> {
         self.selector.is_empty() && self.required.is_none()
     }
 
-    /// Reject the entire pool before iterating any offerings if a hard taint is not tolerated.
-    pub(super) fn scan(
-        &self,
-        view: PoolView<'_>,
-    ) -> Option<impl Iterator<Item = (usize, Eligibility)>> {
-        let node = view.pool.spec.node.as_ref();
-        if node.is_some_and(|n| n.taints.iter().any(|t| !self.tolerates(t))) {
+    /// Resolve pool-wide predicates before building or reading the offering index.
+    pub(super) fn for_pool(&self, view: PoolView<'_>) -> Option<Cow<'_, Self>> {
+        if let Some(node) = &view.pool.spec.node
+            && node.taints.iter().any(|t| !self.tolerates(t))
+        {
             return None;
         }
-        let offerings = view.offerings();
-        Some(offerings.enumerate().map(move |(id, (machine, offering))| {
-            let label = |key: &str| match key {
-                LABEL_NODE_POOL => view.pool.metadata.name.as_deref(),
-                LABEL_ZONE => Some(offering.zone.as_str()),
-                LABEL_CAPACITY_TYPE => Some(offering.capacity_type.as_str()),
-                _ => machine
-                    .labels
-                    .get(key)
-                    .or_else(|| node?.labels.get(key))
-                    .map(String::as_str),
+
+        let mut fixed_selector = false;
+        for &(key, expected) in &self.selector {
+            let Some(actual) = view.pool_label(key) else {
+                continue;
             };
-            (id, self.evaluate(label))
-        }))
+            if actual != expected {
+                return None;
+            }
+            fixed_selector = true;
+        }
+        let mut expressions = self.required.iter().flatten().flat_map(|t| &t.expressions);
+        if !fixed_selector && !expressions.any(|(key, _, _)| view.pool_label(key).is_some()) {
+            return Some(Cow::Borrowed(self));
+        }
+
+        let mut remaining = self.clone();
+        remaining
+            .selector
+            .retain(|(key, _)| view.pool_label(key).is_none());
+        if let Some(terms) = &mut remaining.required {
+            terms.retain_mut(|term| term.restrict_pool(view));
+            if terms.is_empty() {
+                return None;
+            }
+            // A fully resolved OR branch satisfies the whole required affinity.
+            if terms
+                .iter()
+                .any(|t| !t.deferred && t.expressions.is_empty())
+            {
+                remaining.required = None;
+            }
+        }
+        Some(Cow::Owned(remaining))
+    }
+
+    /// An exact type in a mandatory conjunction can drive the entire scan. A single
+    /// alternative in an OR cannot restrict the other branches.
+    pub(super) fn shortest_list<'b>(&self, index: &'b OfferingIndex) -> Option<&'b [usize]> {
+        let expressions = match self.required.as_deref() {
+            Some([term]) => term.expressions.as_slice(),
+            _ => &[],
+        };
+        let equalities = expressions.iter().filter_map(|(key, op, values)| {
+            let (IN, [value]) = (*op, values.as_slice()) else {
+                return None;
+            };
+            Some((*key, *value))
+        });
+        self.selector
+            .iter()
+            .copied()
+            .chain(equalities)
+            .filter_map(|(key, value)| index.sparse(key, value))
+            .min_by_key(|ids| ids.len())
+    }
+
+    /// A partial index result is a superset. Recheck the original OR branches on its IDs.
+    pub(super) fn narrow(&self, index: &OfferingIndex, count: usize) -> MatchResult {
+        let mut base = BitSet::new();
+        base.get_mut().grow(count, true);
+        let mut exact = true;
+        for &(key, value) in &self.selector {
+            exact &= index.restrict(&mut base, key, IN, &[value]);
+            if base.is_empty() {
+                return MatchResult::Exact(base);
+            }
+        }
+        if let Some(terms) = &self.required {
+            let mut union = BitSet::with_capacity(count);
+            for term in terms {
+                let mut branch = base.clone();
+                let mut complete = !term.deferred;
+                for (key, op, values) in &term.expressions {
+                    complete &= index.restrict(&mut branch, key, op, values);
+                    if branch.is_empty() {
+                        break;
+                    }
+                }
+                if !branch.is_empty() {
+                    union.union_with(&branch);
+                    exact &= complete;
+                }
+            }
+            base = union;
+        }
+        if exact {
+            MatchResult::Exact(base)
+        } else {
+            MatchResult::NeedsCheck(base)
+        }
     }
 
     fn tolerates(&self, taint: &Taint) -> bool {
-        if !matches!(taint.effect.as_str(), "NoSchedule" | "NoExecute") {
+        if !matches!(taint.effect.as_str(), NO_SCHEDULE | NO_EXECUTE) {
             return true;
         }
         self.tolerations.iter().any(|t| {
@@ -135,7 +223,8 @@ impl<'a> PodConstraints<'a> {
         })
     }
 
-    fn evaluate<'b>(&self, label: impl Fn(&str) -> Option<&'b str>) -> Eligibility {
+    pub(super) fn evaluate(&self, view: PoolView<'_>, id: usize) -> Eligibility {
+        let label = |key: &str| view.label(id, key);
         if self
             .selector
             .iter()
@@ -183,6 +272,18 @@ impl<'a> PodConstraints<'a> {
 }
 
 impl<'a> Term<'a> {
+    fn restrict_pool(&mut self, view: PoolView<'_>) -> bool {
+        let mut viable = true;
+        self.expressions.retain(|(key, op, values)| {
+            let Some(actual) = view.pool_label(key) else {
+                return true;
+            };
+            viable &= requirements::matches(op, values, Some(actual));
+            false
+        });
+        viable
+    }
+
     fn from_selector(term: &'a NodeSelectorTerm) -> Option<Self> {
         // Keep unknowns on their own OR branch. Their actual values are rechecked per pod.
         let mut deferred = term
@@ -196,7 +297,7 @@ impl<'a> Term<'a> {
             }
             let values = r.values.iter().flatten().map(String::as_str);
             let values = match r.operator.as_str() {
-                "In" | "NotIn" => sorted_unique(values),
+                IN | NOT_IN => sorted_unique(values),
                 _ => values.collect(),
             };
             Some((r.key.as_str(), r.operator.as_str(), values))

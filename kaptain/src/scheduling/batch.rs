@@ -18,12 +18,11 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
+use bit_set::BitSet;
 use k8s_openapi::api::core::v1::PodSpec;
 
-use super::constraints::PodConstraints;
-use super::{Eligibility, PoolView};
-
-const CHECKS_PER_YIELD: usize = 1_024;
+use super::constraints::{MatchResult, PodConstraints};
+use super::{CHECKS_PER_YIELD, Eligibility, OfferingIndex, PoolView};
 
 pub(crate) struct BatchMatches<'a> {
     pools: &'a [PoolView<'a>],
@@ -37,6 +36,7 @@ pub(crate) struct MatchStats {
     pub(crate) cache_bytes: usize,
     pub(crate) hits: usize,
     pub(crate) fallbacks: usize,
+    /// Individual candidate evaluations after index filtering, excluding bitmap operations.
     pub(crate) checks: usize,
 }
 
@@ -45,12 +45,13 @@ pub(crate) struct PodMatches {
     /// Upper bound for every candidate after accounting for this pod's dynamic constraints.
     pub(crate) eligibility: Eligibility,
     /// Sparse (pool index, static matches) pairs. IDs refer to the pool's offering order.
-    pub(crate) pools: Arc<[(usize, PoolMatch)]>,
+    pub(super) pools: Arc<[(usize, PoolMatch)]>,
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum PoolMatch {
+pub(super) enum PoolMatch {
     All,
+    Indexed(BitSet),
     Selected {
         matched: Vec<usize>,
         deferred: Vec<usize>,
@@ -114,36 +115,15 @@ impl PodMatches {
         let mut results = Vec::new();
         for (index, &pool) in pools.iter().enumerate() {
             tokio::task::consume_budget().await;
-            let count = pool.indices.len();
-            if count == 0 {
-                continue;
-            }
-            let Some(scan) = constraints.scan(pool) else {
-                continue;
-            };
-            if constraints.unrestricted() {
-                results.push((index, PoolMatch::All));
-                eligibility = Eligibility::Matched;
-                continue;
-            }
-            let mut matched = Vec::new();
-            let mut deferred = Vec::new();
-            for (id, state) in scan {
-                stats.checks += 1;
-                if stats.checks.is_multiple_of(CHECKS_PER_YIELD) {
-                    tokio::task::yield_now().await;
-                }
+            if let Some(result) = PoolMatch::select(pool, constraints, stats).await {
+                let state = match &result {
+                    PoolMatch::Selected { matched, .. } if matched.is_empty() => {
+                        Eligibility::Deferred
+                    }
+                    _ => Eligibility::Matched,
+                };
                 eligibility = eligibility.max(state);
-                match state {
-                    Eligibility::Matched => matched.push(id),
-                    Eligibility::Deferred => deferred.push(id),
-                    Eligibility::Rejected => {}
-                }
-            }
-            if matched.len() == count {
-                results.push((index, PoolMatch::All));
-            } else if !matched.is_empty() || !deferred.is_empty() {
-                results.push((index, PoolMatch::Selected { matched, deferred }));
+                results.push((index, result));
             }
         }
         Self {
@@ -155,10 +135,71 @@ impl PodMatches {
     fn heap_bytes(&self) -> usize {
         let mut total = size_of_val(self.pools.as_ref()) + 2 * size_of::<usize>();
         for (_, pool) in self.pools.iter() {
-            if let PoolMatch::Selected { matched, deferred } = pool {
-                total += (matched.capacity() + deferred.capacity()) * size_of::<usize>();
-            }
+            total += match pool {
+                PoolMatch::All => 0,
+                PoolMatch::Indexed(mask) => mask.capacity() / u8::BITS as usize,
+                PoolMatch::Selected { matched, deferred } => {
+                    (matched.capacity() + deferred.capacity()) * size_of::<usize>()
+                }
+            };
         }
         total
+    }
+}
+
+impl PoolMatch {
+    async fn select(
+        pool: PoolView<'_>,
+        constraints: &PodConstraints<'_>,
+        stats: &mut MatchStats,
+    ) -> Option<Self> {
+        let count = pool.indices.len();
+        if count == 0 {
+            return None;
+        }
+        let constraints = constraints.for_pool(pool)?;
+        if constraints.unrestricted() {
+            return Some(Self::All);
+        }
+        let index = pool.index.get_or_init(|| OfferingIndex::build(pool)).await;
+        if let Some(ids) = constraints.shortest_list(index) {
+            return Self::check_ids(pool, &constraints, ids.iter().copied(), stats).await;
+        }
+        match constraints.narrow(index, count) {
+            MatchResult::Exact(mask) if mask.is_empty() => None,
+            MatchResult::Exact(mask) if mask.len() == count => Some(Self::All),
+            MatchResult::Exact(mask) => Some(Self::Indexed(mask)),
+            MatchResult::NeedsCheck(mask) => {
+                Self::check_ids(pool, &constraints, mask.iter(), stats).await
+            }
+        }
+    }
+
+    async fn check_ids(
+        pool: PoolView<'_>,
+        constraints: &PodConstraints<'_>,
+        ids: impl Iterator<Item = usize>,
+        stats: &mut MatchStats,
+    ) -> Option<Self> {
+        let mut matched = Vec::new();
+        let mut deferred = Vec::new();
+        for id in ids {
+            stats.checks += 1;
+            if stats.checks.is_multiple_of(CHECKS_PER_YIELD) {
+                tokio::task::yield_now().await;
+            }
+            match constraints.evaluate(pool, id) {
+                Eligibility::Matched => matched.push(id),
+                Eligibility::Deferred => deferred.push(id),
+                Eligibility::Rejected => {}
+            }
+        }
+        if matched.len() == pool.indices.len() {
+            Some(Self::All)
+        } else if matched.is_empty() && deferred.is_empty() {
+            None
+        } else {
+            Some(Self::Selected { matched, deferred })
+        }
     }
 }

@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use k8s_openapi::api::core::v1::PodSpec;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kaptain_api::v1alpha1::node_pool::{PoolLimits, RequirementOperator};
 
 use super::*;
 use crate::labels::{ARCH_AMD64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_TYPE};
 use crate::providers::instance_type::{Capacity, HourlyPrice, RESOURCE_CPU, ResourceList};
+use crate::scheduling::{BatchMatches, Eligibility};
 
 fn pool() -> NodePool {
     serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap()
@@ -210,4 +212,31 @@ fn invalid_limits_and_reserved_labels_are_reported() {
         filter(&pool, &[]),
         Err(PoolError::ReservedLabel(_))
     ));
+}
+
+#[tokio::test]
+async fn offering_index_follows_the_filtered_pool_snapshot() {
+    let pool = Arc::new(pool());
+    let types = machines();
+    let spec = PodSpec {
+        node_selector: Some([(LABEL_INSTANCE_TYPE.into(), "m6a.large".into())].into()),
+        ..Default::default()
+    };
+    let first = PoolCandidates::resolve(pool.clone(), types.clone(), None);
+    let result = BatchMatches::new(&[first.view()], 0).match_pod(&spec).await;
+    assert_eq!(result.eligibility, Eligibility::Rejected);
+    let cached = PoolCandidates::resolve(pool.clone(), types.clone(), Some(first));
+    assert!(cached.index.initialized());
+
+    let mut replacement = types[0].clone();
+    replacement.name = "m6a.large".into();
+    replacement
+        .labels
+        .insert(LABEL_INSTANCE_TYPE.into(), replacement.name.clone());
+    let refreshed = PoolCandidates::resolve(pool, Arc::from([replacement]), Some(cached));
+    assert_eq!(refreshed.offerings().len(), 1);
+    let result = BatchMatches::new(&[refreshed.view()], 0)
+        .match_pod(&spec)
+        .await;
+    assert_eq!(result.eligibility, Eligibility::Matched);
 }

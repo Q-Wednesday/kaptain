@@ -18,18 +18,26 @@ use std::cmp::Ordering;
 
 use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 
+// Kubernetes node selector operators. Gte and Lte are specific to NodePool requirements.
+pub(super) const IN: &str = "In";
+pub(super) const NOT_IN: &str = "NotIn";
+pub(super) const EXISTS: &str = "Exists";
+pub(super) const DOES_NOT_EXIST: &str = "DoesNotExist";
+const GT: &str = "Gt";
+const LT: &str = "Lt";
+
 pub(crate) fn satisfies(req: &Requirement, value: Option<&str>) -> bool {
     compare(&req.operator, &req.values, value)
 }
 
 pub(super) fn matches(operator: &str, values: &[&str], value: Option<&str>) -> bool {
     let operator = match operator {
-        "In" => RequirementOperator::In,
-        "NotIn" => RequirementOperator::NotIn,
-        "Exists" => RequirementOperator::Exists,
-        "DoesNotExist" => RequirementOperator::DoesNotExist,
-        "Gt" => RequirementOperator::Gt,
-        "Lt" => RequirementOperator::Lt,
+        IN => RequirementOperator::In,
+        NOT_IN => RequirementOperator::NotIn,
+        EXISTS => RequirementOperator::Exists,
+        DOES_NOT_EXIST => RequirementOperator::DoesNotExist,
+        GT => RequirementOperator::Gt,
+        LT => RequirementOperator::Lt,
         _ => return false,
     };
     compare(&operator, values, value)

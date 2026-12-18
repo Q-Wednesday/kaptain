@@ -16,14 +16,20 @@
 
 mod batch;
 mod constraints;
+mod index;
 pub(crate) mod requirements;
 
 use k8s_openapi::api::core::v1::PodSpec;
 use kaptain_api::v1alpha1::NodePool;
+use tokio::sync::OnceCell;
 
 pub(crate) use self::batch::BatchMatches;
-use crate::labels::LABEL_HOSTNAME;
+pub(crate) use self::index::OfferingIndex;
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{InstanceType, Offering};
+
+const CHECKS_PER_YIELD: usize = 1_024;
+const DO_NOT_SCHEDULE: &str = "DoNotSchedule";
 
 /// AND takes the minimum, OR takes the maximum. A static match still needs a capacity check.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -38,10 +44,40 @@ pub(crate) enum Eligibility {
 pub(crate) struct PoolView<'a> {
     pub(crate) pool: &'a NodePool,
     pub(crate) types: &'a [InstanceType],
+    pub(crate) index: &'a OnceCell<OfferingIndex>,
     pub(crate) indices: &'a [(usize, usize)],
 }
 
 impl<'a> PoolView<'a> {
+    /// Pool filtering has already excluded offerings that conflict with explicit node labels.
+    fn pool_label(self, key: &str) -> Option<&'a str> {
+        if key == LABEL_NODE_POOL {
+            return self.pool.metadata.name.as_deref();
+        }
+        self.pool
+            .spec
+            .node
+            .as_ref()?
+            .labels
+            .get(key)
+            .map(String::as_str)
+    }
+
+    fn label(self, id: usize, key: &str) -> Option<&'a str> {
+        let (machine, offering) = self.indices[id];
+        let machine = &self.types[machine];
+        match key {
+            LABEL_NODE_POOL => self.pool.metadata.name.as_deref(),
+            LABEL_ZONE => Some(&machine.offerings[offering].zone),
+            LABEL_CAPACITY_TYPE => Some(machine.offerings[offering].capacity_type.as_str()),
+            _ => machine
+                .labels
+                .get(key)
+                .or_else(|| self.pool.spec.node.as_ref()?.labels.get(key))
+                .map(String::as_str),
+        }
+    }
+
     pub(crate) fn offerings(
         self,
     ) -> impl ExactSizeIterator<Item = (&'a InstanceType, &'a Offering)> {
@@ -85,7 +121,7 @@ fn needs_cluster_state(spec: &PodSpec) -> bool {
             .topology_spread_constraints
             .iter()
             .flatten()
-            .any(|t| t.when_unsatisfiable == "DoNotSchedule")
+            .any(|t| t.when_unsatisfiable == DO_NOT_SCHEDULE)
         || spec
             .volumes
             .iter()

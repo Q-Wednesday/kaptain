@@ -21,12 +21,13 @@ use std::sync::Arc;
 use kaptain_api::v1alpha1::NodePool;
 use kaptain_api::v1alpha1::node_pool::Requirement;
 use thiserror::Error;
+use tokio::sync::OnceCell;
 
 use self::limits::Limits;
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{CapacityType, InstanceType, Offering};
-use crate::scheduling::PoolView;
 use crate::scheduling::requirements::satisfies;
+use crate::scheduling::{OfferingIndex, PoolView};
 
 #[derive(Debug, Error)]
 enum PoolError {
@@ -44,6 +45,8 @@ pub(crate) struct PoolCandidates {
     types: Arc<[InstanceType]>,
     // Each index pair addresses one actual (machine, offering) in this snapshot.
     matches: Vec<(usize, usize)>,
+    // Initialized on the first constrained query and invalidated with this snapshot.
+    index: OnceCell<OfferingIndex>,
 }
 
 impl PoolCandidates {
@@ -74,6 +77,7 @@ impl PoolCandidates {
             pool,
             types,
             matches,
+            index: OnceCell::new(),
         }
     }
 
@@ -82,6 +86,7 @@ impl PoolCandidates {
             pool: &self.pool,
             types: &self.types,
             indices: &self.matches,
+            index: &self.index,
         }
     }
 
