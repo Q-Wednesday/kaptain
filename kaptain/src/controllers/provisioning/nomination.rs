@@ -22,7 +22,7 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::PowerState;
 use kube::ResourceExt;
-use kube::runtime::reflector::{ObjectRef, Store};
+use kube::runtime::reflector::ObjectRef;
 
 use super::pod;
 use crate::controllers::conditions::{
@@ -33,40 +33,75 @@ const NOMINATED_PODS: &str = "kaptain.sh/nominated-pods";
 const NOMINATION_TIMEOUT_SECONDS: i64 = 15 * 60;
 
 #[derive(Default)]
-pub(super) struct Selection {
-    pub(super) pending: Vec<Arc<Pod>>,
-    pub(super) nominated: Vec<(Arc<Pod>, Arc<NodeInstance>)>,
+pub(super) struct Selection<'a> {
+    pub(super) pending: Vec<&'a Pod>,
+    pub(super) nominated: usize,
+    // Account for pods outside the trigger batch using the very same snapshot.
+    pub(super) pods: &'a [Arc<Pod>],
+    reservations: HashMap<(&'a str, &'a str), Option<&'a str>>,
 }
 
-pub(super) fn select(
-    pods: &Store<Pod>,
-    instances: &Store<NodeInstance>,
+impl Selection<'_> {
+    pub(super) fn reservation(&self, pod: &Pod) -> Option<&str> {
+        if pod.metadata.deletion_timestamp.is_some() {
+            return None;
+        }
+        let key = (
+            pod.metadata.namespace.as_deref()?,
+            pod.metadata.name.as_deref()?,
+        );
+        self.reservations.get(&key).copied().flatten()
+    }
+}
+
+pub(super) fn select<'a>(
+    pods: &'a [Arc<Pod>],
+    instances: &'a [Arc<NodeInstance>],
     batch: Vec<ObjectRef<Pod>>,
     now: Timestamp,
-) -> Selection {
-    let mut nominations = HashMap::new();
-    for instance in instances.state_filter(|instance| in_flight(instance, now)) {
-        for key in nominated_pods(&instance) {
-            // Two different instances claiming the same pod require replanning.
-            let slot = nominations
-                .entry(key)
-                .or_insert_with(|| Some(instance.clone()));
-            if slot
-                .as_ref()
-                .is_some_and(|other| other.metadata.name != instance.metadata.name)
-            {
+) -> Selection<'a> {
+    let mut result = Selection {
+        pods,
+        ..Selection::default()
+    };
+    for instance in instances.iter().filter(|instance| in_flight(instance, now)) {
+        let Some(name) = instance.metadata.name.as_deref() else {
+            continue;
+        };
+        for key in nominated_pods(instance) {
+            // A competing nomination invalidates the reservation for this batch.
+            let slot = result.reservations.entry(key).or_insert(Some(name));
+            if *slot != Some(name) {
                 *slot = None;
             }
         }
     }
 
-    let mut result = Selection::default();
+    let unbound: HashMap<_, _> = pods
+        .iter()
+        .filter_map(|pod| {
+            if pod::node_name(pod).is_some() {
+                return None;
+            }
+            let key = (
+                pod.metadata.namespace.as_deref()?,
+                pod.metadata.name.as_deref()?,
+            );
+            Some((key, pod.as_ref()))
+        })
+        .collect();
     for key in batch {
-        let Some(pod) = pod::pending(pods, &key) else {
+        let Some(ns) = key.namespace.as_deref() else {
             continue;
         };
-        if let Some(instance) = nominations.remove(&key).flatten() {
-            result.nominated.push((pod, instance));
+        let Some(&pod) = unbound.get(&(ns, key.name.as_str())) else {
+            continue;
+        };
+        if !pod::provisionable(pod) {
+            continue;
+        }
+        if result.reservation(pod).is_some() {
+            result.nominated += 1;
         } else {
             result.pending.push(pod);
         }
@@ -74,18 +109,16 @@ pub(super) fn select(
     result
 }
 
-fn nominated_pods(instance: &NodeInstance) -> impl Iterator<Item = ObjectRef<Pod>> {
-    let names = instance
+fn nominated_pods(instance: &NodeInstance) -> impl Iterator<Item = (&str, &str)> {
+    instance
         .annotations()
         .get(NOMINATED_PODS)
-        .map_or("", String::as_str);
-    names.split(',').filter_map(|entry| {
-        let (namespace, name) = entry.trim().split_once('/')?;
-        Some(ObjectRef::new(name).within(namespace))
-    })
+        .into_iter()
+        .flat_map(|names| names.split(','))
+        .filter_map(|entry| entry.trim().split_once('/'))
 }
 
-fn in_flight(instance: &NodeInstance, now: Timestamp) -> bool {
+pub(super) fn in_flight(instance: &NodeInstance, now: Timestamp) -> bool {
     let Some(created) = &instance.metadata.creation_timestamp else {
         return false;
     };
@@ -106,7 +139,11 @@ fn in_flight(instance: &NodeInstance, now: Timestamp) -> bool {
     // Launch and registration can still be pending while their conditions are False.
     ![READY, INITIALIZED, FAILED, RELEASED]
         .into_iter()
-        .any(|kind| {
-            condition_status(&status.conditions, kind, instance.metadata.generation) == STATUS_TRUE
-        })
+        .any(|kind| has_condition(instance, kind))
+}
+
+pub(super) fn has_condition(instance: &NodeInstance, kind: &str) -> bool {
+    instance.status.as_ref().is_some_and(|status| {
+        condition_status(&status.conditions, kind, instance.metadata.generation) == STATUS_TRUE
+    })
 }

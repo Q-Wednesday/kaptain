@@ -26,6 +26,7 @@ use thiserror::Error;
 use super::{CHECKS_PER_YIELD, Eligibility, PoolView};
 use crate::providers::instance_type::{
     Allocatable, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
+    ResourceList,
 };
 
 const RESTART_ALWAYS: &str = "Always";
@@ -34,7 +35,7 @@ const HUGE_PAGES_PREFIX: &str = "hugepages-";
 type Totals<'a> = BTreeMap<&'a str, Amount>;
 
 #[derive(Debug, Error)]
-pub(super) enum ResourceError {
+pub(crate) enum ResourceError {
     #[error("invalid {resource} request: {source}")]
     InvalidQuantity {
         resource: String,
@@ -48,10 +49,33 @@ pub(super) enum ResourceError {
 
 /// Sorted, nonzero requests in the same units as Allocatable.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct Requests<'a>(Vec<(&'a str, i64)>);
+pub(crate) struct ResourceRequests<K>(Vec<(K, i64)>);
+
+pub(crate) type Requests<'a> = ResourceRequests<&'a str>;
+
+impl<K: AsRef<str>> ResourceRequests<K> {
+    pub(crate) fn subtract_from(&self, free: &mut Allocatable) {
+        for (key, request) in &self.0 {
+            if let Some(units) = free.get_mut(key.as_ref()) {
+                *units = units.saturating_sub(*request).max(0);
+            }
+        }
+    }
+}
 
 impl<'a> Requests<'a> {
-    pub(super) fn from_pod(spec: &'a PodSpec) -> Result<Self, ResourceError> {
+    pub(crate) fn from_list(requests: &'a ResourceList) -> Result<Self, ResourceError> {
+        let mut values = Vec::with_capacity(requests.len());
+        for (key, quantity) in requests {
+            let value = units(key, quantity)?;
+            if value > 0 {
+                values.push((key.as_str(), value));
+            }
+        }
+        Ok(Self(values))
+    }
+
+    pub(crate) fn from_pod(spec: &'a PodSpec) -> Result<Self, ResourceError> {
         // Restartable init containers stay alive for later init stages and application containers.
         let mut running = Totals::new();
         let mut peak = Totals::new();
@@ -86,18 +110,7 @@ impl<'a> Requests<'a> {
         let mut values = Vec::with_capacity(running.len());
         for (key, amount) in running {
             // Round once after aggregation, as for kube-scheduler's MilliValue and Value.
-            let mut value = BigDecimal::from(amount);
-            if key == RESOURCE_CPU {
-                value *= 1000;
-            }
-            // Check the bound before expanding a large positive decimal exponent.
-            if value > i64::MAX {
-                return Err(ResourceError::Overflow(key.into()));
-            }
-            let units = value
-                .with_scale_round(0, RoundingMode::Up)
-                .to_i64()
-                .ok_or_else(|| ResourceError::Overflow(key.into()))?;
+            let units = scheduler_units(key, amount)?;
             if units > 0 {
                 values.push((key, units));
             }
@@ -107,6 +120,15 @@ impl<'a> Requests<'a> {
 
     pub(super) fn heap_bytes(&self) -> usize {
         self.0.capacity() * size_of::<(&str, i64)>()
+    }
+
+    pub(crate) fn into_owned(self) -> ResourceRequests<String> {
+        ResourceRequests(
+            self.0
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+        )
     }
 
     pub(super) fn add_to(&self, reserved: &mut Allocatable) {
@@ -145,6 +167,25 @@ pub(super) fn check_fit<'a>(
         }
     }
     state
+}
+
+pub(crate) fn units(key: &str, quantity: &Quantity) -> Result<i64, ResourceError> {
+    scheduler_units(key, parse(key, quantity)?)
+}
+
+fn scheduler_units(key: &str, amount: Amount) -> Result<i64, ResourceError> {
+    let mut value = BigDecimal::from(amount);
+    if key == RESOURCE_CPU {
+        value *= 1000;
+    }
+    // Check the bound before expanding a large positive decimal exponent.
+    if value > i64::MAX {
+        return Err(ResourceError::Overflow(key.into()));
+    }
+    value
+        .with_scale_round(0, RoundingMode::Up)
+        .to_i64()
+        .ok_or_else(|| ResourceError::Overflow(key.into()))
 }
 
 fn parse(key: &str, value: &Quantity) -> Result<Amount, ResourceError> {

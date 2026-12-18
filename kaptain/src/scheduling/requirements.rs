@@ -30,7 +30,7 @@ pub(crate) fn satisfies(req: &Requirement, value: Option<&str>) -> bool {
     compare(&req.operator, &req.values, value)
 }
 
-pub(super) fn matches(operator: &str, values: &[&str], value: Option<&str>) -> bool {
+pub(super) fn matches(operator: &str, values: &[impl AsRef<str>], value: Option<&str>) -> bool {
     let operator = match operator {
         IN => RequirementOperator::In,
         NOT_IN => RequirementOperator::NotIn,

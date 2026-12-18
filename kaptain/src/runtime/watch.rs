@@ -158,7 +158,10 @@ impl<'a, R: Reconciler> ControllerBuilder<'a, R> {
     pub(super) fn new(manager: &'a mut Manager, reconciler: R) -> Self {
         let watch = manager.watch(reconciler.api(), reconciler.watch_config());
         let cache = watch.cache.clone();
-        let controller = Controller::for_shared_stream(watch.applied(), cache.store.clone());
+        let applied = watch
+            .applied()
+            .filter(|obj| std::future::ready(R::should_enqueue(obj)));
+        let controller = Controller::for_shared_stream(applied, cache.store.clone());
         Self {
             manager,
             reconciler,

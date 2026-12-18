@@ -19,7 +19,7 @@ mod constraints;
 mod daemonset;
 mod index;
 pub(crate) mod requirements;
-mod resources;
+pub(crate) mod resources;
 
 use k8s_openapi::api::core::v1::PodSpec;
 use kaptain_api::v1alpha1::NodePool;

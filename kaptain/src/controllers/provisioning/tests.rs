@@ -13,10 +13,12 @@
 // limitations under the License.
 
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::apps::v1::DaemonSet;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
@@ -27,10 +29,12 @@ use kube::runtime::{reflector, watcher};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
 
-use super::{batcher, nomination, pod};
+use super::{Capacity, PodRequests, batcher, nomination, pod};
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };
+use crate::labels::LABEL_NODE_POOL;
+use crate::providers::instance_type::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
 use crate::runtime::SharedStore;
 
 fn unschedulable(name: &str) -> Pod {
@@ -90,12 +94,13 @@ fn only_current_unschedulable_pods_survive_batching() {
         }
         writer.apply_watcher_event(&Event::Apply(pod));
     }
-    let pods: Vec<_> = batch
-        .iter()
-        .filter_map(|key| pod::pending(&store, key))
-        .collect();
-    assert_eq!(pods.len(), 1);
-    assert_eq!(pods[0].metadata.name.as_deref(), Some("pending"));
+    let pods = store.state();
+    let selection = nomination::select(&pods, &[], batch, Timestamp::UNIX_EPOCH);
+    assert_eq!(selection.pending.len(), 1);
+    assert_eq!(
+        selection.pending[0].metadata.name.as_deref(),
+        Some("pending")
+    );
 }
 
 async fn collect_batch(keys: impl IntoIterator<Item = ObjectRef<Pod>>) -> (usize, Duration) {
@@ -161,13 +166,19 @@ async fn pod_watch_recovery_discards_stale_triggers() {
     for _ in 0..3 {
         watch.next().await.unwrap().unwrap();
     }
-    assert!(pod::pending(pods.ready().await.unwrap(), &key).is_some());
+    assert!(
+        pods.ready()
+            .await
+            .unwrap()
+            .get(&key)
+            .is_some_and(|pod| pod::provisionable(&pod))
+    );
     assert!(watch.next().await.unwrap().is_err());
     assert!(pods.ready().await.is_err());
     watch.next().await.unwrap().unwrap();
     assert!(pods.ready().await.is_err());
     watch.next().await.unwrap().unwrap();
-    assert!(pod::pending(pods.ready().await.unwrap(), &key).is_none());
+    assert!(pods.ready().await.unwrap().get(&key).is_none());
 }
 
 #[test]
@@ -181,24 +192,34 @@ fn each_batch_uses_current_nonconflicting_nominations() {
         writer.apply_watcher_event(&Event::Apply(pod));
     }
     let (instances, mut writer) = reflector::store();
-    let select = || nomination::select(&pods, &instances, keys.clone(), Timestamp::UNIX_EPOCH);
+    let pods = pods.state();
+    let select = |instances: &[Arc<NodeInstance>]| {
+        let selection = nomination::select(&pods, instances, keys.clone(), Timestamp::UNIX_EPOCH);
+        (
+            selection
+                .pending
+                .iter()
+                .map(|pod| ObjectRef::from_obj(*pod))
+                .collect::<Vec<_>>(),
+            selection.nominated,
+        )
+    };
     let mut node = in_flight("default/job-1,ci/job-2,ci/job-2");
     writer.apply_watcher_event(&Event::Init);
     writer.apply_watcher_event(&Event::InitApply(node.clone()));
     writer.apply_watcher_event(&Event::InitDone);
-    let batch = select();
-    assert_eq!(batch.pending.len(), 1);
-    assert_eq!(ObjectRef::from_obj(&*batch.pending[0]), keys[2]);
-    assert_eq!(batch.nominated.len(), 2);
+    let (pending, nominated) = select(&instances.state());
+    assert_eq!(pending, keys[2..]);
+    assert_eq!(nominated, 2);
 
     node.metadata.name = Some("other".into());
     writer.apply_watcher_event(&Event::Apply(node.clone()));
-    assert_eq!(select().pending.len(), 3);
+    assert_eq!(select(&instances.state()).0.len(), 3);
     writer.apply_watcher_event(&Event::Delete(node));
-    assert_eq!(select().nominated.len(), 2);
+    assert_eq!(select(&instances.state()).1, 2);
     writer.apply_watcher_event(&Event::Init);
     writer.apply_watcher_event(&Event::InitDone);
-    assert_eq!(select().pending.len(), 3);
+    assert_eq!(select(&instances.state()).0.len(), 3);
 }
 
 #[test]
@@ -212,9 +233,7 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     let mut nominated = |node: &NodeInstance, elapsed| {
         let now = Timestamp::from_second(elapsed).unwrap();
         writer.apply_watcher_event(&Event::Apply(node.clone()));
-        nomination::select(&pods, &instances, vec![key.clone()], now)
-            .nominated
-            .len()
+        nomination::select(&pods.state(), &instances.state(), vec![key.clone()], now).nominated
     };
     assert_eq!(nominated(&node, 0), 1);
     node.status.get_or_insert_default().power_state = Some(PowerState::Unknown);
@@ -243,4 +262,170 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     }
     node.status = None;
     assert_eq!(nominated(&node, 900), 0);
+}
+
+fn worker() -> Arc<Node> {
+    Arc::new(
+        serde_saphyr::from_str(
+            r#"
+metadata:
+  name: registered
+  labels: {kaptain.sh/nodepool: workers}
+spec: {providerID: test://worker}
+status:
+  conditions: [{type: Ready, status: "True"}]
+  allocatable: {cpu: 1800m, memory: 7Gi, pods: "10"}
+"#,
+        )
+        .unwrap(),
+    )
+}
+
+fn job() -> Pod {
+    let mut job = unschedulable("job");
+    job.spec = Some(
+        serde_saphyr::from_str(
+            "containers: [{name: app, resources: {requests: {cpu: 500m, memory: 1Gi}}}]",
+        )
+        .unwrap(),
+    );
+    job
+}
+
+#[tokio::test]
+async fn registration_keeps_daemon_reservation_until_binding() {
+    let now = Timestamp::UNIX_EPOCH;
+    let mut instance = in_flight("default/job,default/job");
+    instance.metadata.labels = Some([(LABEL_NODE_POOL.into(), "workers".into())].into());
+    instance.status = Some(serde_saphyr::from_str(
+        "providerID: test://worker\ncapacity: {cpu: '2', memory: 8Gi}\nallocatable: {cpu: 1900m, memory: 7Gi, pods: '10'}"
+    ).unwrap());
+    instance.spec.requests = serde_saphyr::from_str("{cpu: 600m, memory: 1Gi, pods: '2'}").unwrap();
+    let instances = [Arc::new(instance)];
+    let pods = [Arc::new(job())];
+    let selection = nomination::select(&pods, &instances, vec![], now);
+    let mut cache = PodRequests::default();
+    let before = Capacity::snapshot(&[], &instances, &selection, now, &[], &mut cache).await;
+    let free = &before.in_flight["worker"];
+    assert_eq!(
+        (
+            free[RESOURCE_CPU],
+            free[RESOURCE_MEMORY],
+            free[RESOURCE_PODS]
+        ),
+        (1300, 6 << 30, 8)
+    );
+
+    let ds: DaemonSet = serde_saphyr::from_str(
+        r#"
+metadata: {namespace: system, name: agent}
+spec:
+  selector: {}
+  template:
+    spec:
+      nodeSelector: {kaptain.sh/nodepool: workers}
+      containers: [{name: agent, resources: {requests: {cpu: 100m}}}]
+"#,
+    )
+    .unwrap();
+    let mut other = ds.clone();
+    other.metadata.name = Some("other".into());
+    other
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .spec
+        .as_mut()
+        .unwrap()
+        .node_name = Some("elsewhere".into());
+    let sets = [Arc::new(ds), Arc::new(other)];
+    let agent: Pod = serde_saphyr::from_str(r#"
+metadata:
+  namespace: system
+  name: agent-a
+  ownerReferences: [{apiVersion: apps/v1, kind: DaemonSet, name: agent, controller: true, uid: ignored}]
+spec:
+  nodeName: registered
+  containers: [{name: agent, resources: {requests: {cpu: 150m}}}]
+"#).unwrap();
+    let nodes = [worker()];
+    let with_agent = [pods[0].clone(), Arc::new(agent)];
+    for (snapshot, cpu) in [(pods.as_slice(), 1200), (with_agent.as_slice(), 1150)] {
+        let selection = nomination::select(snapshot, &instances, vec![], now);
+        let capacity =
+            Capacity::snapshot(&nodes, &instances, &selection, now, &sets, &mut cache).await;
+        assert_eq!(capacity.pools, before.pools);
+        assert!(capacity.in_flight.is_empty());
+        let free = &capacity.nodes["registered"];
+        assert_eq!((free[RESOURCE_CPU], free[RESOURCE_PODS]), (cpu, 8));
+    }
+}
+
+#[tokio::test]
+async fn binding_during_a_batch_charges_the_pod_once_and_refreshes_requests() {
+    let now = Timestamp::UNIX_EPOCH;
+    let (pods, mut writer) = reflector::store();
+    let mut job = job();
+    writer.apply_watcher_event(&Event::Apply(job.clone()));
+    let pending = pods.state();
+    let mut failed = job.clone();
+    failed.status.as_mut().unwrap().phase = Some("Failed".into());
+    let mut instance = in_flight("default/job");
+    instance.status.get_or_insert_default().node_name = Some("registered".into());
+    let instances = [Arc::new(instance)];
+    let nodes = [worker()];
+    let mut cache = PodRequests::default();
+
+    job.spec.as_mut().unwrap().node_name = Some("registered".into());
+    writer.apply_watcher_event(&Event::Apply(job.clone()));
+    let bound = pods.state();
+    job.spec.as_mut().unwrap().resources =
+        Some(serde_saphyr::from_str("requests: {cpu: 800m}").unwrap());
+    writer.apply_watcher_event(&Event::Apply(job.clone()));
+    let resized = pods.state();
+    job.status.as_mut().unwrap().phase = Some("Succeeded".into());
+    writer.apply_watcher_event(&Event::Apply(job));
+
+    for (snapshot, expected) in [
+        (pending, (1300, 9)),
+        (vec![Arc::new(failed)], (1800, 10)),
+        (bound.clone(), (1300, 9)),
+        (bound, (1300, 9)),
+        (resized, (1000, 9)),
+        (pods.state(), (1800, 10)),
+    ] {
+        let selection = nomination::select(&snapshot, &instances, vec![], now);
+        let capacity =
+            Capacity::snapshot(&nodes, &instances, &selection, now, &[], &mut cache).await;
+        let free = &capacity.nodes["registered"];
+        assert_eq!((free[RESOURCE_CPU], free[RESOURCE_PODS]), expected);
+    }
+}
+
+#[tokio::test]
+async fn stopped_and_deleting_instances_hold_quota_until_release() {
+    let mut instance = in_flight("");
+    instance.metadata.labels = Some([(LABEL_NODE_POOL.into(), "workers".into())].into());
+    for (state, counted) in [
+        (PowerState::Stopped, true),
+        (PowerState::Terminating, true),
+        (PowerState::Terminated, false),
+    ] {
+        instance.status.get_or_insert_default().power_state = Some(state);
+        if state == PowerState::Terminating {
+            instance.metadata.deletion_timestamp = Some(Time(Timestamp::UNIX_EPOCH));
+        }
+        let snapshot = Capacity::snapshot(
+            &[],
+            &[Arc::new(instance.clone())],
+            &nomination::Selection::default(),
+            Timestamp::UNIX_EPOCH,
+            &[],
+            &mut PodRequests::default(),
+        )
+        .await;
+        assert_eq!(snapshot.pools.contains_key("workers"), counted);
+        assert!(snapshot.in_flight.is_empty());
+    }
 }

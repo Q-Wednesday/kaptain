@@ -16,7 +16,7 @@
 
 mod pool;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client, Resource, ResourceExt};
 use tokio::time::sleep;
 
+pub(super) use self::pool::PoolResources;
 use self::pool::{DaemonSets, PoolCandidates};
 use super::conditions::{READY, STATUS_TRUE, condition_status};
 use super::node_template::NodeTemplate;
@@ -76,8 +77,22 @@ pub(super) fn register(
 }
 
 impl Candidates {
+    pub(super) async fn daemon_sets(&self) -> Option<Vec<Arc<DaemonSet>>> {
+        Some(
+            self.daemon_sets
+                .ready()
+                .await
+                .ok()?
+                .state_filter(|ds| ds.metadata.deletion_timestamp.is_none()),
+        )
+    }
+
     /// Resolve each referenced template once from the same catalog snapshot.
-    pub(super) async fn resolve(&mut self) -> Option<&ResolvedCandidates> {
+    pub(super) async fn resolve(
+        &mut self,
+        usage: &HashMap<String, PoolResources>,
+        daemon_sets: Vec<Arc<DaemonSet>>,
+    ) -> Option<&ResolvedCandidates> {
         let pools = self.pools.ready().await.ok()?;
         let templates = self.templates.ready().await.ok()?;
         let catalog = self.provider.instance_types().await?;
@@ -90,12 +105,7 @@ impl Candidates {
         }
 
         let mut resolved = ResolvedCandidates {
-            daemon_sets: self
-                .daemon_sets
-                .ready()
-                .await
-                .ok()?
-                .state_filter(|ds| ds.metadata.deletion_timestamp.is_none()),
+            daemon_sets,
             ..Default::default()
         };
         let mut daemons = DaemonSets::new(&mut resolved.daemon_sets, &self.cache.daemon_sets);
@@ -119,7 +129,9 @@ impl Candidates {
             for pool in pools {
                 let pool_name = pool.name_any();
                 let cached = self.cache.pools.remove(&pool_name);
-                let mut candidates = PoolCandidates::resolve(pool, entry.types.clone(), cached);
+                let used = usage.get(&pool_name).copied().unwrap_or_default();
+                let mut candidates =
+                    PoolCandidates::resolve(pool, entry.types.clone(), cached, used);
                 candidates.reserve_daemons(&mut daemons).await;
                 resolved.pools.insert(pool_name, candidates);
             }

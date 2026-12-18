@@ -61,6 +61,11 @@ pub(crate) trait Reconciler: Send + Sync + 'static {
         watcher::Config::default()
     }
 
+    /// Filter primary events after updating the shared store, before queueing work.
+    fn should_enqueue(_resource: &Self::Resource) -> bool {
+        true
+    }
+
     fn reconcile(
         &self,
         resource: Arc<Self::Resource>,

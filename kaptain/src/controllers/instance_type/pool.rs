@@ -24,7 +24,7 @@ use kaptain_api::v1alpha1::node_pool::Requirement;
 use thiserror::Error;
 use tokio::sync::OnceCell;
 
-use self::limits::Limits;
+pub(crate) use self::limits::PoolResources;
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{CapacityType, InstanceType, Offering};
 use crate::scheduling::requirements::satisfies;
@@ -79,6 +79,7 @@ impl<'a> DaemonSets<'a> {
 
 pub(crate) struct PoolCandidates {
     pool: Arc<NodePool>,
+    usage: PoolResources,
     types: Arc<[InstanceType]>,
     // Each index pair addresses one actual (machine, offering) in this snapshot.
     matches: Vec<(usize, usize)>,
@@ -92,16 +93,18 @@ impl PoolCandidates {
         pool: Arc<NodePool>,
         types: Arc<[InstanceType]>,
         cached: Option<Self>,
+        usage: PoolResources,
     ) -> Self {
         // The reflector replaces a pool on update. A template or catalog refresh
         // replaces the shared types, including when only Spot prices change.
         if let Some(entry) = cached
             && Arc::ptr_eq(&entry.pool, &pool)
             && Arc::ptr_eq(&entry.types, &types)
+            && entry.usage.equivalent(usage, pool.spec.limits.as_ref())
         {
             return entry;
         }
-        let matches = filter(&pool, &types).unwrap_or_else(|error| {
+        let matches = filter(&pool, &types, usage).unwrap_or_else(|error| {
             tracing::warn!(pool = pool.metadata.name.as_deref(), %error, "Skipping invalid NodePool");
             Vec::new()
         });
@@ -113,6 +116,7 @@ impl PoolCandidates {
         );
         Self {
             pool,
+            usage,
             types,
             matches,
             index: OnceCell::new(),
@@ -141,7 +145,11 @@ impl PoolCandidates {
     }
 }
 
-fn filter(pool: &NodePool, types: &[InstanceType]) -> Result<Vec<(usize, usize)>, PoolError> {
+fn filter(
+    pool: &NodePool,
+    types: &[InstanceType],
+    usage: PoolResources,
+) -> Result<Vec<(usize, usize)>, PoolError> {
     let spec = &pool.spec;
     let labels = spec.node.as_ref().map(|node| &node.labels);
     // Admission does not revalidate pools stored before a CRD upgrade.
@@ -150,11 +158,11 @@ fn filter(pool: &NodePool, types: &[InstanceType]) -> Result<Vec<(usize, usize)>
     {
         return Err(PoolError::ReservedLabel(key.clone()));
     }
-    let limits = spec.limits.as_ref();
-    if limits.and_then(|l| l.nodes) == Some(0) {
-        return Ok(Vec::new());
-    }
-    let limits = limits.map(Limits::from_pool).transpose()?;
+    let limits = spec
+        .limits
+        .as_ref()
+        .map(|limits| PoolResources::remaining(limits, usage))
+        .transpose()?;
     let (offering_rules, type_rules): (Vec<_>, Vec<_>) = spec
         .requirements
         .iter()

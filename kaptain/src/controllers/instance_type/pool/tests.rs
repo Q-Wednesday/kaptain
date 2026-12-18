@@ -75,8 +75,18 @@ fn pools_share_machines_without_crossing_zones_or_purchase_options() {
     });
 
     let demand = Arc::new(demand);
-    let a = PoolCandidates::resolve(demand.clone(), types.clone(), None);
-    let b = PoolCandidates::resolve(Arc::new(spot.clone()), types.clone(), None);
+    let a = PoolCandidates::resolve(
+        demand.clone(),
+        types.clone(),
+        None,
+        PoolResources::default(),
+    );
+    let b = PoolCandidates::resolve(
+        Arc::new(spot.clone()),
+        types.clone(),
+        None,
+        PoolResources::default(),
+    );
     assert_eq!(
         a.offerings().collect::<Vec<_>>(),
         [(&types[0], &types[0].offerings[1])]
@@ -87,7 +97,12 @@ fn pools_share_machines_without_crossing_zones_or_purchase_options() {
     );
 
     // A refreshed catalog can drop a previously eligible machine.
-    let refreshed = PoolCandidates::resolve(demand, Arc::from([types[1].clone()]), Some(a));
+    let refreshed = PoolCandidates::resolve(
+        demand,
+        Arc::from([types[1].clone()]),
+        Some(a),
+        PoolResources::default(),
+    );
     assert_eq!(refreshed.offerings().len(), 0);
 
     // A pool edit must not invent a Spot offering in the On-Demand-only zone.
@@ -98,7 +113,7 @@ fn pools_share_machines_without_crossing_zones_or_purchase_options() {
         .find(|r| r.key == LABEL_ZONE)
         .unwrap();
     zone.values = vec!["us-east-1b".into()];
-    let updated = PoolCandidates::resolve(Arc::new(spot), types, Some(b));
+    let updated = PoolCandidates::resolve(Arc::new(spot), types, Some(b), PoolResources::default());
     assert_eq!(updated.offerings().len(), 0);
 }
 
@@ -127,14 +142,23 @@ fn requirements_use_pool_labels_without_overriding_machine_properties() {
             values: vec![],
         });
     }
-    assert_eq!(filter(&pool, &types).unwrap().len(), 1);
+    assert_eq!(
+        filter(&pool, &types, PoolResources::default())
+            .unwrap()
+            .len(),
+        1
+    );
     pool.spec
         .node
         .as_mut()
         .unwrap()
         .labels
         .insert(LABEL_ARCH.into(), "arm64".into());
-    assert!(filter(&pool, &types).unwrap().is_empty());
+    assert!(
+        filter(&pool, &types, PoolResources::default())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -155,7 +179,9 @@ fn numeric_requirements_distinguish_strict_and_inclusive_bounds() {
             values: vec![bound.into()],
         }];
         assert_eq!(
-            !filter(&pool, &types).unwrap().is_empty(),
+            !filter(&pool, &types, PoolResources::default())
+                .unwrap()
+                .is_empty(),
             fits,
             "{:?}",
             pool.spec.requirements
@@ -181,7 +207,9 @@ fn pool_limits_compare_whole_machine_capacity_across_quantity_units() {
             memory: Some(Quantity(memory.into())),
         });
         assert_eq!(
-            !filter(&pool, &types).unwrap().is_empty(),
+            !filter(&pool, &types, PoolResources::default())
+                .unwrap()
+                .is_empty(),
             fits,
             "{nodes} {cpu} {memory}"
         );
@@ -196,7 +224,7 @@ fn invalid_limits_and_reserved_labels_are_reported() {
         ..Default::default()
     });
     assert!(matches!(
-        filter(&pool, &[]),
+        filter(&pool, &[], PoolResources::default()),
         Err(PoolError::InvalidLimit {
             resource: RESOURCE_CPU,
             ..
@@ -210,23 +238,31 @@ fn invalid_limits_and_reserved_labels_are_reported() {
         .labels
         .insert(LABEL_CAPACITY_TYPE.into(), "spot".into());
     assert!(matches!(
-        filter(&pool, &[]),
+        filter(&pool, &[], PoolResources::default()),
         Err(PoolError::ReservedLabel(_))
     ));
 }
 
 #[tokio::test]
 async fn offering_index_follows_the_filtered_pool_snapshot() {
-    let pool = Arc::new(pool());
+    let mut pool = pool();
+    pool.spec.limits = Some(PoolLimits {
+        nodes: Some(2),
+        ..Default::default()
+    });
+    let pool = Arc::new(pool);
     let types = machines();
     let spec = PodSpec {
         node_selector: Some([(LABEL_INSTANCE_TYPE.into(), "m6a.large".into())].into()),
         ..Default::default()
     };
-    let first = PoolCandidates::resolve(pool.clone(), types.clone(), None);
+    let first =
+        PoolCandidates::resolve(pool.clone(), types.clone(), None, PoolResources::default());
     let result = BatchMatches::new(&[first.view()], 0).match_pod(&spec).await;
     assert_eq!(result.eligibility, Eligibility::Rejected);
-    let cached = PoolCandidates::resolve(pool.clone(), types.clone(), Some(first));
+    let mut usage = PoolResources::default();
+    usage.charge(None, None);
+    let cached = PoolCandidates::resolve(pool.clone(), types.clone(), Some(first), usage);
     assert!(cached.index.initialized());
 
     let mut replacement = types[0].clone();
@@ -234,7 +270,7 @@ async fn offering_index_follows_the_filtered_pool_snapshot() {
     replacement
         .labels
         .insert(LABEL_INSTANCE_TYPE.into(), replacement.name.clone());
-    let refreshed = PoolCandidates::resolve(pool, Arc::from([replacement]), Some(cached));
+    let refreshed = PoolCandidates::resolve(pool, Arc::from([replacement]), Some(cached), usage);
     assert_eq!(refreshed.offerings().len(), 1);
     let result = BatchMatches::new(&[refreshed.view()], 0)
         .match_pod(&spec)
@@ -261,7 +297,12 @@ async fn daemon_overhead_distinguishes_offerings_of_one_machine() {
     let mut machine = machines()[0].clone();
     machine.offerings[0].capacity_type = CapacityType::OnDemand;
     machine.allocatable = [(RESOURCE_CPU.into(), 1000), (RESOURCE_PODS.into(), 4)].into();
-    let mut candidates = PoolCandidates::resolve(Arc::new(pool), Arc::from([machine]), None);
+    let mut candidates = PoolCandidates::resolve(
+        Arc::new(pool),
+        Arc::from([machine]),
+        None,
+        PoolResources::default(),
+    );
     let common = daemon("containers: [{name: agent, resources: {requests: {cpu: 100m}}}]");
     let zonal = |cpu: &str| {
         daemon(&format!(
@@ -321,7 +362,8 @@ async fn daemon_changes_refresh_pod_slots_on_a_cached_tainted_pool() {
         Some(serde_saphyr::from_str("taints: [{key: ci, effect: NoSchedule}]").unwrap());
     let pool = Arc::new(pool);
     let types = machines();
-    let mut candidates = PoolCandidates::resolve(pool.clone(), types.clone(), None);
+    let mut candidates =
+        PoolCandidates::resolve(pool.clone(), types.clone(), None, PoolResources::default());
     let spec = "containers: []\ntolerations: [{key: ci, operator: Exists}]";
     let pod = serde_saphyr::from_str(spec).unwrap();
     let mut previous = Vec::new();
@@ -338,7 +380,12 @@ async fn daemon_changes_refresh_pod_slots_on_a_cached_tainted_pool() {
         (vec![pending], true, Eligibility::Deferred),
         (vec![], true, Eligibility::Matched),
     ] {
-        candidates = PoolCandidates::resolve(pool.clone(), types.clone(), Some(candidates));
+        candidates = PoolCandidates::resolve(
+            pool.clone(),
+            types.clone(),
+            Some(candidates),
+            PoolResources::default(),
+        );
         let mut daemons = DaemonSets::new(&mut sets, &previous);
         assert_eq!(daemons.changed, changed);
         candidates.reserve_daemons(&mut daemons).await;
@@ -347,5 +394,31 @@ async fn daemon_changes_refresh_pod_slots_on_a_cached_tainted_pool() {
             .await;
         assert_eq!(result.eligibility, expected);
         previous = sets;
+    }
+}
+
+#[test]
+fn pool_quota_tracks_whole_machines_and_recovers_with_the_cached_catalog() {
+    let mut pool = pool();
+    pool.spec.limits = Some(serde_saphyr::from_str("{nodes: 2, cpu: '4', memory: 15Gi}").unwrap());
+    let pool = Arc::new(pool);
+    let types = machines();
+    let mut cached = None;
+    for (capacity, count, allowed) in [
+        ("{cpu: '2', memory: 7680Mi}", 1, true),
+        ("{cpu: 2001m, memory: 7Gi}", 1, false),
+        ("{cpu: '1', memory: 7681Mi}", 1, false),
+        ("{cpu: '1', memory: 1Gi}", 2, false),
+        ("{}", 1, false),
+        ("{}", 0, true),
+    ] {
+        let mut usage = PoolResources::default();
+        let capacity = serde_saphyr::from_str(capacity).unwrap();
+        for _ in 0..count {
+            usage.charge(Some(&capacity), None);
+        }
+        let candidates = PoolCandidates::resolve(pool.clone(), types.clone(), cached, usage);
+        assert_eq!(candidates.offerings().len() > 0, allowed);
+        cached = Some(candidates);
     }
 }
