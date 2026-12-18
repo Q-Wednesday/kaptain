@@ -16,16 +16,16 @@
 
 mod limits;
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use kaptain_api::v1alpha1::NodePool;
-use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
+use kaptain_api::v1alpha1::node_pool::Requirement;
 use thiserror::Error;
 
 use self::limits::Limits;
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{CapacityType, InstanceType, Offering};
+use crate::scheduling::requirements::satisfies;
 
 #[derive(Debug, Error)]
 enum PoolError {
@@ -74,6 +74,10 @@ impl PoolCandidates {
             types,
             matches,
         }
+    }
+
+    pub(crate) fn node_pool(&self) -> &NodePool {
+        &self.pool
     }
 
     pub(crate) fn offerings(&self) -> impl ExactSizeIterator<Item = (&InstanceType, &Offering)> {
@@ -151,26 +155,6 @@ fn matches_machine(pool: &NodePool, machine: &InstanceType, rules: &[&Requiremen
         let value = actual(&r.key).or_else(|| labels?.get(&r.key).map(String::as_str));
         satisfies(r, value)
     })
-}
-
-fn satisfies(req: &Requirement, value: Option<&str>) -> bool {
-    let numeric_order = || {
-        let [limit] = req.values.as_slice() else {
-            return None;
-        };
-        let actual = value?.parse::<i64>().ok()?;
-        Some(actual.cmp(&limit.parse().ok()?))
-    };
-    match req.operator {
-        RequirementOperator::In => value.is_some_and(|v| req.values.iter().any(|s| s == v)),
-        RequirementOperator::NotIn => value.is_none_or(|v| req.values.iter().all(|s| s != v)),
-        RequirementOperator::Exists => value.is_some(),
-        RequirementOperator::DoesNotExist => value.is_none(),
-        RequirementOperator::Gt => numeric_order().is_some_and(Ordering::is_gt),
-        RequirementOperator::Gte => numeric_order().is_some_and(Ordering::is_ge),
-        RequirementOperator::Lt => numeric_order().is_some_and(Ordering::is_lt),
-        RequirementOperator::Lte => numeric_order().is_some_and(Ordering::is_le),
-    }
 }
 
 #[cfg(test)]

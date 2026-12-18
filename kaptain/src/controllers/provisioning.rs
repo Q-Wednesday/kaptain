@@ -18,6 +18,9 @@ mod batcher;
 mod nomination;
 mod pod;
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
@@ -25,10 +28,12 @@ use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client};
 use tokio::sync::mpsc;
 
-use super::instance_type::Candidates;
+use super::instance_type::{Candidates, ResolvedCandidates};
 use crate::runtime::{Manager, SharedStore};
+use crate::scheduling::{Eligibility, PodConstraints};
 
 const TRIGGER_BUFFER: usize = 128;
+const CHECKS_PER_YIELD: usize = 1_024;
 
 pub(super) fn register(manager: &mut Manager, kube_client: Client, candidates: Candidates) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
@@ -65,6 +70,9 @@ async fn run(
                 );
                 continue;
             };
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                report_matches(&selection.pending, resolved).await;
+            }
             let mut pools = 0;
             let mut offerings = 0;
             for pool in resolved.pools.values() {
@@ -83,6 +91,43 @@ async fn run(
             "Provisioning batch ready"
         );
     }
+}
+
+// Until packing consumes the full candidate sets, stop at the first conclusive match.
+async fn report_matches(pods: &[Arc<Pod>], resolved: &ResolvedCandidates) {
+    let start = Instant::now();
+    let (mut matched, mut deferred, mut rejected, mut checks) = (0usize, 0usize, 0usize, 0usize);
+    for spec in pods.iter().filter_map(|pod| pod.spec.as_ref()) {
+        let constraints = PodConstraints::new(spec);
+        let mut best = Eligibility::Rejected;
+        'pools: for pool in resolved.pools.values() {
+            // Taints can reject a pool without checking any offerings.
+            tokio::task::consume_budget().await;
+            for (_, result) in constraints.scan(pool.node_pool(), pool.offerings()) {
+                checks += 1;
+                if checks.is_multiple_of(CHECKS_PER_YIELD) {
+                    tokio::task::yield_now().await;
+                }
+                best = best.max(result);
+                if best == constraints.best_possible {
+                    break 'pools;
+                }
+            }
+        }
+        match best {
+            Eligibility::Matched => matched += 1,
+            Eligibility::Deferred => deferred += 1,
+            Eligibility::Rejected => rejected += 1,
+        }
+    }
+    tracing::debug!(
+        matched,
+        deferred,
+        rejected,
+        checks,
+        elapsed_us = start.elapsed().as_micros(),
+        "Evaluated pod placement constraints"
+    );
 }
 
 #[cfg(test)]

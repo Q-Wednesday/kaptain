@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kaptain_api::v1alpha1::node_pool::PoolLimits;
+use kaptain_api::v1alpha1::node_pool::{PoolLimits, RequirementOperator};
 
 use super::*;
 use crate::labels::{ARCH_AMD64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_TYPE};
