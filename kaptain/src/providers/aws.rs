@@ -15,6 +15,7 @@
 //! Shared AWS clients using the SDK's refreshable default credentials chain.
 
 mod ami;
+mod disk;
 mod instance_profile;
 mod instance_type;
 mod security_group;
@@ -29,6 +30,7 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 
 pub(crate) use ami::AMIResolutionError;
+pub(crate) use disk::validate_disks;
 pub(crate) use instance_profile::{InstanceProfileError, profile_name};
 pub(crate) use instance_type::DiscoveryError;
 pub(crate) use security_group::SecurityGroupResolutionError;

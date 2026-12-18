@@ -32,7 +32,6 @@ spec:
                 enum:
                 - AL2023
                 - Bottlerocket
-                - Custom
                 type: string
               amiSelectorTerms:
                 items:

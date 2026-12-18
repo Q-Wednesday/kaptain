@@ -26,6 +26,8 @@ pub(crate) const FAILED: &str = "Failed";
 pub(crate) const RELEASED: &str = "Released";
 pub(crate) const SUBNETS_READY: &str = "SubnetsReady";
 pub(crate) const SECURITY_GROUPS_READY: &str = "SecurityGroupsReady";
+pub(crate) const BLOCK_DEVICE_MAPPINGS_READY: &str = "BlockDeviceMappingsReady";
+pub(crate) const INVALID_BLOCK_DEVICE_MAPPING: &str = "InvalidBlockDeviceMapping";
 pub(crate) const AMIS_READY: &str = "AMIsReady";
 pub(crate) const INSTANCE_PROFILE_READY: &str = "InstanceProfileReady";
 
