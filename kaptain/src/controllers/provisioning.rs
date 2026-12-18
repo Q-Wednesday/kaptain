@@ -115,6 +115,8 @@ async fn report_matches(pods: &[Arc<Pod>], resolved: &ResolvedCandidates) {
         cache_bytes = stats.cache_bytes,
         cache_fallbacks = stats.fallbacks,
         checks = stats.checks,
+        fit_scans = stats.fit_scans,
+        invalid_requests = stats.invalid_requests,
         elapsed_us = start.elapsed().as_micros(),
         "Evaluated pod placement constraints"
     );

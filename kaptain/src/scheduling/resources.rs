@@ -1,0 +1,212 @@
+// Copyright 2026 The Kaptain Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Effective Pod requests and the offerings that can fit them on an empty node.
+
+use std::collections::BTreeMap;
+
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
+use bit_set::BitSet;
+use k8s_openapi::api::core::v1::{Container, PodSpec};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_quantity::Quantity as Amount;
+use thiserror::Error;
+
+use super::{CHECKS_PER_YIELD, Eligibility, PoolView};
+use crate::providers::instance_type::{
+    Allocatable, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
+};
+
+const RESTART_ALWAYS: &str = "Always";
+const HUGE_PAGES_PREFIX: &str = "hugepages-";
+
+type Totals<'a> = BTreeMap<&'a str, Amount>;
+
+#[derive(Debug, Error)]
+pub(super) enum ResourceError {
+    #[error("invalid {resource} request: {source}")]
+    InvalidQuantity {
+        resource: String,
+        source: k8s_quantity::QuantityParseError,
+    },
+    #[error("negative {0} request")]
+    Negative(String),
+    #[error("{0} request exceeds the scheduler's numeric range")]
+    Overflow(String),
+}
+
+/// Sorted, nonzero requests in the same units as Allocatable.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct Requests<'a>(Vec<(&'a str, i64)>);
+
+impl<'a> Requests<'a> {
+    pub(super) fn from_pod(spec: &'a PodSpec) -> Result<Self, ResourceError> {
+        // Restartable init containers stay alive for later init stages and application containers.
+        let mut running = Totals::new();
+        let mut peak = Totals::new();
+        for init in spec.init_containers.iter().flatten() {
+            if init.restart_policy.as_deref() == Some(RESTART_ALWAYS) {
+                add_container(&mut running, init)?;
+            } else {
+                let mut stage = running.clone();
+                add_container(&mut stage, init)?;
+                take_max(&mut peak, stage);
+            }
+        }
+        for container in &spec.containers {
+            add_container(&mut running, container)?;
+        }
+        take_max(&mut running, peak);
+
+        // Pod-level requests replace container totals per supported resource, before overhead.
+        if let Some(requests) = spec.resources.as_ref().and_then(|r| r.requests.as_ref()) {
+            for (key, value) in requests {
+                if matches!(key.as_str(), RESOURCE_CPU | RESOURCE_MEMORY)
+                    || key.starts_with(HUGE_PAGES_PREFIX)
+                {
+                    running.insert(key, parse(key, value)?);
+                }
+            }
+        }
+        for (key, value) in spec.overhead.iter().flatten() {
+            add(&mut running, key, value)?;
+        }
+        running.insert(RESOURCE_PODS, Amount::from(1));
+        let mut values = Vec::with_capacity(running.len());
+        for (key, amount) in running {
+            // Round once after aggregation, as for kube-scheduler's MilliValue and Value.
+            let mut value = BigDecimal::from(amount);
+            if key == RESOURCE_CPU {
+                value *= 1000;
+            }
+            // Check the bound before expanding a large positive decimal exponent.
+            if value > i64::MAX {
+                return Err(ResourceError::Overflow(key.into()));
+            }
+            let units = value
+                .with_scale_round(0, RoundingMode::Up)
+                .to_i64()
+                .ok_or_else(|| ResourceError::Overflow(key.into()))?;
+            if units > 0 {
+                values.push((key, units));
+            }
+        }
+        Ok(Self(values))
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<(&str, i64)>()
+    }
+
+    pub(super) fn fits(&self, available: &Allocatable) -> Eligibility {
+        let mut state = Eligibility::Matched;
+        for &(key, request) in &self.0 {
+            match available.get(key) {
+                Some(&units) if units >= request => {}
+                // A template may size the kubelet disk from the final set of pods.
+                None if key == RESOURCE_EPHEMERAL_STORAGE => state = Eligibility::Deferred,
+                _ => return Eligibility::Rejected,
+            }
+        }
+        state
+    }
+}
+
+fn parse(key: &str, value: &Quantity) -> Result<Amount, ResourceError> {
+    let amount = Amount::try_from(value).map_err(|source| ResourceError::InvalidQuantity {
+        resource: key.into(),
+        source,
+    })?;
+    if amount < Amount::default() {
+        return Err(ResourceError::Negative(key.into()));
+    }
+    Ok(amount)
+}
+
+fn add<'a>(totals: &mut Totals<'a>, key: &'a str, value: &Quantity) -> Result<(), ResourceError> {
+    let total = totals.entry(key).or_default();
+    *total = std::mem::take(total)
+        .checked_add(parse(key, value)?)
+        .ok_or_else(|| ResourceError::Overflow(key.into()))?;
+    Ok(())
+}
+
+fn add_container<'a>(
+    totals: &mut Totals<'a>,
+    container: &'a Container,
+) -> Result<(), ResourceError> {
+    let Some(resources) = &container.resources else {
+        return Ok(());
+    };
+    for (key, value) in resources.requests.iter().flatten() {
+        add(totals, key, value)?;
+    }
+    // API defaulting copies a limit only if the corresponding request is absent.
+    for (key, value) in resources.limits.iter().flatten() {
+        if resources
+            .requests
+            .as_ref()
+            .is_none_or(|r| !r.contains_key(key))
+        {
+            add(totals, key, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn take_max<'a>(totals: &mut Totals<'a>, stage: Totals<'a>) {
+    for (key, value) in stage {
+        let total = totals.entry(key).or_default();
+        if value > *total {
+            *total = value;
+        }
+    }
+}
+
+/// IDs are local to a pool. Deferred IDs are a subset of the possible IDs.
+pub(super) struct Fit {
+    pub(super) possible: BitSet,
+    pub(super) deferred: BitSet,
+}
+
+impl Fit {
+    pub(super) async fn for_pool(pool: PoolView<'_>, requests: &Requests<'_>) -> Self {
+        let mut possible = BitSet::with_capacity(pool.indices.len());
+        let mut deferred = BitSet::new();
+        let mut start = 0;
+        // Pool filtering keeps all zones and purchase options of a machine together.
+        for group in pool.indices.chunk_by(|a, b| a.0 == b.0) {
+            let end = start + group.len();
+            let state = requests.fits(&pool.types[group[0].0].allocatable);
+            if state != Eligibility::Rejected {
+                possible.extend(start..end);
+            }
+            if state == Eligibility::Deferred {
+                deferred.extend(start..end);
+            }
+            if start / CHECKS_PER_YIELD != end / CHECKS_PER_YIELD {
+                tokio::task::yield_now().await;
+            }
+            start = end;
+        }
+        Self { possible, deferred }
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        (self.possible.capacity() + self.deferred.capacity()) / u8::BITS as usize
+    }
+}
+
+#[cfg(test)]
+mod tests;

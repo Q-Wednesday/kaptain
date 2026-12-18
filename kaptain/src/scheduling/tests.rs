@@ -21,7 +21,10 @@ use crate::labels::{
     ARCH_AMD64, ARCH_ARM64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY,
     LABEL_INSTANCE_TYPE,
 };
-use crate::providers::instance_type::{Capacity, CapacityType};
+use crate::providers::instance_type::{
+    Capacity, CapacityType, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_NVIDIA_GPU,
+    RESOURCE_PODS,
+};
 
 fn machine(arch: &str, zone: &str, capacity_type: CapacityType) -> InstanceType {
     InstanceType {
@@ -32,7 +35,7 @@ fn machine(arch: &str, zone: &str, capacity_type: CapacityType) -> InstanceType 
         ]
         .into(),
         capacity: Capacity::new(2, 7680),
-        allocatable: Default::default(),
+        allocatable: [(RESOURCE_CPU.into(), 1930), (RESOURCE_PODS.into(), 29)].into(),
         offerings: vec![Offering {
             zone: zone.into(),
             capacity_type,
@@ -186,11 +189,14 @@ affinity:
         &spec
             .replace("amd64, other", "other, amd64, amd64")
             .replace("key: ci", "key: ci, operator: Equal")
-            .replace("cpu: \"1\"", "cpu: \"4\""),
+            .replace("cpu: \"1\"", "cpu: \"1500m\""),
     )
     .unwrap();
+    let larger: PodSpec =
+        serde_saphyr::from_str(&spec.replace("cpu: \"1\"", "cpu: \"2\"")).unwrap();
     let pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
-    let machines = machines();
+    let mut machines = machines();
+    machines[0].allocatable.insert(RESOURCE_CPU.into(), 2000);
     let index = OnceCell::new();
     let pools = [view(&pool, &machines, &index)];
     let mut batch = BatchMatches::new(&pools, usize::MAX);
@@ -209,7 +215,12 @@ affinity:
             }
         )]
     );
-    assert_eq!((batch.stats().hits, batch.stats().checks), (1, 2));
+    // Only the branch that still depends on the node hostname fits the larger pod.
+    assert_eq!(
+        batch.match_pod(&larger).await.eligibility,
+        Eligibility::Deferred
+    );
+    assert_eq!((batch.stats().hits, batch.stats().checks), (2, 2));
 }
 
 #[tokio::test]
@@ -374,6 +385,10 @@ async fn indexed_ids_agree_with_direct_matching_across_word_boundaries() {
             1,
         ),
         (
+            "{key: node.kubernetes.io/instance-type, operator: In, values: [type-0, type-65]}",
+            0,
+        ),
+        (
             "{key: kaptain.sh/instance-family, operator: In, values: [t3]}, {key: kaptain.sh/instance-cpu, operator: Gt, values: ['1']}",
             43,
         ),
@@ -405,6 +420,89 @@ affinity:
             }
             other => panic!("unexpected matches for {expressions}: {other:?}"),
         }
+        if expected.len() <= 2 {
+            assert_eq!(batch.stats().fit_scans, 0, "{expressions}");
+        }
         assert_eq!(batch.stats().checks, checks, "{expressions}");
     }
+}
+
+#[tokio::test]
+async fn capacity_masks_are_shared_across_constraints_without_mixing_request_sizes() {
+    let pod = |cpu: &str, arch: &str| -> PodSpec {
+        serde_saphyr::from_str(&format!(
+            r#"
+containers:
+- name: app
+  resources:
+    requests:
+      cpu: "{cpu}"
+nodeSelector:
+  kubernetes.io/arch: {arch}
+"#
+        ))
+        .unwrap()
+    };
+    let small = pod("1930m", ARCH_AMD64);
+    let large = pod("2", ARCH_AMD64);
+    let other = pod("2000m", ARCH_ARM64);
+    let pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
+    let mut types = machines();
+    types[1].allocatable.insert(RESOURCE_CPU.into(), 3930);
+    types[2].allocatable.insert(RESOURCE_CPU.into(), 3930);
+    types[2].allocatable.insert(RESOURCE_PODS.into(), 0);
+    let index = OnceCell::new();
+    let pools = [view(&pool, &types, &index)];
+    let mut batch = BatchMatches::new(&pools, usize::MAX);
+    for (spec, expected) in [(&small, vec![0, 1]), (&large, vec![1])] {
+        let result = batch.match_pod(spec).await;
+        let [(0, PoolMatch::Indexed(mask))] = result.pools.as_ref() else {
+            panic!("expected an intersection of architecture and capacity");
+        };
+        assert_eq!(mask.iter().collect::<Vec<_>>(), expected);
+    }
+    assert_eq!(
+        batch.match_pod(&other).await.eligibility,
+        Eligibility::Rejected
+    );
+    assert_eq!((batch.cached_groups(), batch.stats().fit_scans), (2, 2));
+    let mut uncached = BatchMatches::new(&pools, 0);
+    assert_eq!(
+        uncached.match_pod(&large).await.pools,
+        batch.match_pod(&large).await.pools
+    );
+    assert_eq!(uncached.stats().cache_bytes, 0);
+}
+
+#[tokio::test]
+async fn unknown_storage_defers_only_otherwise_viable_offerings() {
+    let spec: PodSpec = serde_saphyr::from_str(
+        r#"
+containers:
+- name: worker
+  resources: {requests: {ephemeral-storage: 10Gi}, limits: {nvidia.com/gpu: "1"}}
+"#,
+    )
+    .unwrap();
+    let pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
+    let mut types = machines();
+    types[0].allocatable.insert(RESOURCE_NVIDIA_GPU.into(), 1);
+    types[1].allocatable.insert(RESOURCE_NVIDIA_GPU.into(), 1);
+    types[1]
+        .allocatable
+        .insert(RESOURCE_EPHEMERAL_STORAGE.into(), 9 << 30);
+    let index = OnceCell::new();
+    let pools = [view(&pool, &types, &index)];
+    let result = BatchMatches::new(&pools, 0).match_pod(&spec).await;
+    assert_eq!(result.eligibility, Eligibility::Deferred);
+    assert_eq!(
+        &*result.pools,
+        &[(
+            0,
+            PoolMatch::Selected {
+                matched: vec![],
+                deferred: vec![0]
+            }
+        )]
+    );
 }

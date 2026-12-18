@@ -241,7 +241,7 @@ fn configured_vm_overhead_is_applied_before_kubelet_reservations() {
         entry.types[0].capacity.resources[RESOURCE_MEMORY].0,
         "7761Mi"
     );
-    assert_eq!(entry.types[0].allocatable[RESOURCE_MEMORY].0, "7087Mi");
+    assert_eq!(entry.types[0].allocatable[RESOURCE_MEMORY], 7087 << 20);
 }
 
 #[test]
@@ -263,15 +263,15 @@ fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() 
     assert_eq!(machine.offerings[0].zone, "us-east-1b");
     assert_eq!(machine.capacity.resources[RESOURCE_PODS].0, "58");
     assert_eq!(machine.capacity.resources[RESOURCE_MEMORY].0, "7577Mi");
-    assert_eq!(machine.allocatable[RESOURCE_CPU].0, "1930m");
-    assert_eq!(machine.allocatable[RESOURCE_MEMORY].0, "6903Mi");
+    assert_eq!(machine.allocatable[RESOURCE_CPU], 1930);
+    assert_eq!(machine.allocatable[RESOURCE_MEMORY], 6903 << 20);
     assert_eq!(
         machine.capacity.resources[RESOURCE_EPHEMERAL_STORAGE].0,
         "40Gi"
     );
     assert_eq!(
-        machine.allocatable[RESOURCE_EPHEMERAL_STORAGE].0,
-        (35_i64 << 30).to_string()
+        machine.allocatable[RESOURCE_EPHEMERAL_STORAGE],
+        35_i64 << 30
     );
 
     // The same machine must fit with the same resources as an explicit maximum-size disk.
@@ -290,8 +290,8 @@ fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() 
     template.spec.ami_family = AMIFamily::Bottlerocket;
     template.spec.kubelet.as_mut().unwrap().max_pods = Some(20);
     assert_eq!(
-        resolve(&template)[0].allocatable[RESOURCE_MEMORY].0,
-        "7002Mi"
+        resolve(&template)[0].allocatable[RESOURCE_MEMORY],
+        7002 << 20
     );
     template.spec.kubelet = None;
     assert_eq!(

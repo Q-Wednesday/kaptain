@@ -27,6 +27,9 @@ pub(crate) const RESOURCE_AMD_GPU: &str = "amd.com/gpu";
 
 pub(crate) type ResourceList = BTreeMap<String, Quantity>;
 
+/// Scheduler units: CPU in millicores, memory and storage in bytes, other resources in units.
+pub(crate) type Allocatable = BTreeMap<String, i64>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InstanceType {
     pub name: String,
@@ -34,7 +37,7 @@ pub(crate) struct InstanceType {
     pub labels: BTreeMap<String, String>,
     pub capacity: Capacity,
     /// Capacity after system reservations, before DaemonSet and workload requests.
-    pub allocatable: ResourceList,
+    pub allocatable: Allocatable,
     pub offerings: Vec<Offering>,
 }
 
