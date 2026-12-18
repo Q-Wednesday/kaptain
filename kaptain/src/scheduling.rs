@@ -16,6 +16,7 @@
 
 mod batch;
 mod constraints;
+mod daemonset;
 mod index;
 pub(crate) mod requirements;
 mod resources;
@@ -25,6 +26,7 @@ use kaptain_api::v1alpha1::NodePool;
 use tokio::sync::OnceCell;
 
 pub(crate) use self::batch::BatchMatches;
+pub(crate) use self::daemonset::{DaemonOverhead, DaemonPod};
 pub(crate) use self::index::OfferingIndex;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{InstanceType, Offering};
@@ -46,6 +48,7 @@ pub(crate) struct PoolView<'a> {
     pub(crate) pool: &'a NodePool,
     pub(crate) types: &'a [InstanceType],
     pub(crate) index: &'a OnceCell<OfferingIndex>,
+    pub(crate) overhead: Option<&'a DaemonOverhead>,
     pub(crate) indices: &'a [(usize, usize)],
 }
 

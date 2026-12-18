@@ -20,13 +20,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use k8s_openapi::api::apps::v1::DaemonSet;
 use kaptain_api::v1alpha1::node_pool::PoolLifecycle;
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodePool};
 use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client, Resource, ResourceExt};
 use tokio::time::sleep;
 
-use self::pool::PoolCandidates;
+use self::pool::{DaemonSets, PoolCandidates};
 use super::conditions::{READY, STATUS_TRUE, condition_status};
 use super::node_template::NodeTemplate;
 use crate::providers::aws::{AWSProvider, DiscoveryError, ResolvedTemplate};
@@ -37,12 +38,14 @@ const INSTANCE_TYPE_INTERVAL: Duration = Duration::from_hours(12);
 pub(super) struct Candidates {
     provider: Arc<AWSProvider>,
     pools: SharedStore<NodePool>,
+    daemon_sets: SharedStore<DaemonSet>,
     templates: SharedStore<AWSNodeTemplate>,
     cache: ResolvedCandidates,
 }
 
 #[derive(Default)]
 pub(super) struct ResolvedCandidates {
+    daemon_sets: Vec<Arc<DaemonSet>>,
     pub(super) templates: BTreeMap<String, ResolvedTemplate>,
     pub(super) pools: BTreeMap<String, PoolCandidates>,
 }
@@ -65,7 +68,8 @@ pub(super) fn register(
     ));
     Candidates {
         provider,
-        pools: manager.store(&Api::all(kube_client)),
+        pools: manager.store(&Api::all(kube_client.clone())),
+        daemon_sets: manager.store(&Api::all(kube_client)),
         templates: manager.store(template_api),
         cache: ResolvedCandidates::default(),
     }
@@ -85,7 +89,16 @@ impl Candidates {
                 .push(pool);
         }
 
-        let mut resolved = ResolvedCandidates::default();
+        let mut resolved = ResolvedCandidates {
+            daemon_sets: self
+                .daemon_sets
+                .ready()
+                .await
+                .ok()?
+                .state_filter(|ds| ds.metadata.deletion_timestamp.is_none()),
+            ..Default::default()
+        };
+        let mut daemons = DaemonSets::new(&mut resolved.daemon_sets, &self.cache.daemon_sets);
         for (name, pools) in by_template {
             let Some(template) = templates.get(&ObjectRef::new(&name)) else {
                 continue;
@@ -106,7 +119,8 @@ impl Candidates {
             for pool in pools {
                 let pool_name = pool.name_any();
                 let cached = self.cache.pools.remove(&pool_name);
-                let candidates = PoolCandidates::resolve(pool, entry.types.clone(), cached);
+                let mut candidates = PoolCandidates::resolve(pool, entry.types.clone(), cached);
+                candidates.reserve_daemons(&mut daemons).await;
                 resolved.pools.insert(pool_name, candidates);
             }
             resolved.templates.insert(name, entry);
