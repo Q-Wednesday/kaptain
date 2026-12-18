@@ -66,7 +66,7 @@ async fn run(
         } else {
             let Some(resolved) = candidates.resolve().await else {
                 tracing::debug!(
-                    "Deferring provisioning until instance type and template caches are ready"
+                    "Deferring provisioning until candidate and DaemonSet caches are ready"
                 );
                 continue;
             };

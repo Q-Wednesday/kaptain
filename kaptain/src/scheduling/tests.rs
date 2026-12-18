@@ -62,6 +62,7 @@ fn view<'a>(
         pool,
         types,
         index,
+        overhead: None,
         indices: &[(0, 0), (1, 0), (2, 0), (3, 0)][..types.len()],
     }
 }
@@ -360,6 +361,7 @@ async fn indexed_ids_agree_with_direct_matching_across_word_boundaries() {
         types: &types,
         indices: &pairs,
         index: &index,
+        overhead: None,
     };
     let pools = [view];
     for (expressions, checks) in [

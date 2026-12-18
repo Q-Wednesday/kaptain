@@ -18,6 +18,7 @@ mod limits;
 
 use std::sync::Arc;
 
+use k8s_openapi::api::apps::v1::DaemonSet;
 use kaptain_api::v1alpha1::NodePool;
 use kaptain_api::v1alpha1::node_pool::Requirement;
 use thiserror::Error;
@@ -27,7 +28,7 @@ use self::limits::Limits;
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{CapacityType, InstanceType, Offering};
 use crate::scheduling::requirements::satisfies;
-use crate::scheduling::{OfferingIndex, PoolView};
+use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, PoolView};
 
 #[derive(Debug, Error)]
 enum PoolError {
@@ -40,6 +41,42 @@ enum PoolError {
     ReservedLabel(String),
 }
 
+/// Parse templates only if a pool needs new overhead, then reuse them for the batch.
+pub(super) struct DaemonSets<'a> {
+    changed: bool,
+    sets: &'a [Arc<DaemonSet>],
+    pods: Option<Vec<DaemonPod<'a>>>,
+}
+
+impl<'a> DaemonSets<'a> {
+    pub(super) fn new(sets: &'a mut [Arc<DaemonSet>], previous: &[Arc<DaemonSet>]) -> Self {
+        // Reflector order can change on relist. Status updates do not affect placement.
+        sets.sort_unstable_by(|a, b| {
+            (&a.metadata.namespace, &a.metadata.name)
+                .cmp(&(&b.metadata.namespace, &b.metadata.name))
+        });
+        let changed = sets.len() != previous.len()
+            || sets
+                .iter()
+                .zip(previous)
+                .any(|(a, b)| !Arc::ptr_eq(a, b) && a.spec != b.spec);
+        Self {
+            changed,
+            sets,
+            pods: None,
+        }
+    }
+
+    fn pods(&mut self) -> &[DaemonPod<'a>] {
+        self.pods.get_or_insert_with(|| {
+            self.sets
+                .iter()
+                .filter_map(|ds| DaemonPod::new(ds))
+                .collect()
+        })
+    }
+}
+
 pub(crate) struct PoolCandidates {
     pool: Arc<NodePool>,
     types: Arc<[InstanceType]>,
@@ -47,6 +84,7 @@ pub(crate) struct PoolCandidates {
     matches: Vec<(usize, usize)>,
     // Initialized on the first constrained query and invalidated with this snapshot.
     index: OnceCell<OfferingIndex>,
+    overhead: Option<DaemonOverhead>,
 }
 
 impl PoolCandidates {
@@ -78,6 +116,13 @@ impl PoolCandidates {
             types,
             matches,
             index: OnceCell::new(),
+            overhead: None,
+        }
+    }
+
+    pub(super) async fn reserve_daemons(&mut self, daemons: &mut DaemonSets<'_>) {
+        if daemons.changed || self.overhead.is_none() {
+            self.overhead = Some(DaemonOverhead::for_pool(self.view(), daemons.pods()).await);
         }
     }
 
@@ -87,6 +132,7 @@ impl PoolCandidates {
             types: &self.types,
             indices: &self.matches,
             index: &self.index,
+            overhead: self.overhead.as_ref(),
         }
     }
 

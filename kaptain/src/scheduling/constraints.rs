@@ -27,6 +27,14 @@ const NO_SCHEDULE: &str = "NoSchedule";
 const NO_EXECUTE: &str = "NoExecute";
 const EQUAL: &str = "Equal";
 
+const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
+const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
+const TAINT_DISK_PRESSURE: &str = "node.kubernetes.io/disk-pressure";
+const TAINT_MEMORY_PRESSURE: &str = "node.kubernetes.io/memory-pressure";
+const TAINT_PID_PRESSURE: &str = "node.kubernetes.io/pid-pressure";
+const TAINT_UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
+const TAINT_NETWORK_UNAVAILABLE: &str = "node.kubernetes.io/network-unavailable";
+
 pub(super) enum MatchResult {
     Exact(BitSet),
     NeedsCheck(BitSet),
@@ -100,6 +108,33 @@ impl<'a> PodConstraints<'a> {
             required,
             tolerations,
         }
+    }
+
+    /// The DaemonSet controller injects these tolerations when creating each pod.
+    pub(super) fn for_daemon(spec: &'a PodSpec) -> Self {
+        let mut constraints = Self::new(spec);
+        for (key, effect) in [
+            (TAINT_NOT_READY, NO_EXECUTE),
+            (TAINT_UNREACHABLE, NO_EXECUTE),
+            (TAINT_DISK_PRESSURE, NO_SCHEDULE),
+            (TAINT_MEMORY_PRESSURE, NO_SCHEDULE),
+            (TAINT_PID_PRESSURE, NO_SCHEDULE),
+            (TAINT_UNSCHEDULABLE, NO_SCHEDULE),
+        ] {
+            constraints.tolerations.push(Toleration {
+                key,
+                effect,
+                value: None,
+            });
+        }
+        if spec.host_network == Some(true) {
+            constraints.tolerations.push(Toleration {
+                key: TAINT_NETWORK_UNAVAILABLE,
+                effect: NO_SCHEDULE,
+                value: None,
+            });
+        }
+        constraints
     }
 
     pub(super) fn unrestricted(&self) -> bool {

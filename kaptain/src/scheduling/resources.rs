@@ -109,18 +109,42 @@ impl<'a> Requests<'a> {
         self.0.capacity() * size_of::<(&str, i64)>()
     }
 
-    pub(super) fn fits(&self, available: &Allocatable) -> Eligibility {
-        let mut state = Eligibility::Matched;
+    pub(super) fn add_to(&self, reserved: &mut Allocatable) {
         for &(key, request) in &self.0 {
-            match available.get(key) {
-                Some(&units) if units >= request => {}
-                // A template may size the kubelet disk from the final set of pods.
-                None if key == RESOURCE_EPHEMERAL_STORAGE => state = Eligibility::Deferred,
-                _ => return Eligibility::Rejected,
-            }
+            let units = reserved.entry(key.into()).or_default();
+            *units = units.saturating_add(request);
         }
-        state
     }
+
+    pub(super) fn fits(&self, pool: PoolView<'_>, id: usize) -> Eligibility {
+        let available = &pool.types[pool.indices[id].0].allocatable;
+        let (reserved, state) = match pool.overhead.and_then(|o| o.get(id)) {
+            Some((reserved, state)) => (Some(reserved), state),
+            None => (None, Eligibility::Matched),
+        };
+        state.min(check_fit(available, reserved, self.0.iter().copied()))
+    }
+}
+
+pub(super) fn check_fit<'a>(
+    available: &Allocatable,
+    reserved: Option<&Allocatable>,
+    requests: impl Iterator<Item = (&'a str, i64)>,
+) -> Eligibility {
+    let mut state = Eligibility::Matched;
+    for (key, request) in requests {
+        let used = reserved
+            .and_then(|r| r.get(key))
+            .copied()
+            .unwrap_or_default();
+        match available.get(key) {
+            Some(&units) if units.saturating_sub(used) >= request => {}
+            // A template may size the kubelet disk from the final set of pods.
+            None if key == RESOURCE_EPHEMERAL_STORAGE => state = Eligibility::Deferred,
+            _ => return Eligibility::Rejected,
+        }
+    }
+    state
 }
 
 fn parse(key: &str, value: &Quantity) -> Result<Amount, ResourceError> {
@@ -184,21 +208,24 @@ impl Fit {
     pub(super) async fn for_pool(pool: PoolView<'_>, requests: &Requests<'_>) -> Self {
         let mut possible = BitSet::with_capacity(pool.indices.len());
         let mut deferred = BitSet::new();
-        let mut start = 0;
-        // Pool filtering keeps all zones and purchase options of a machine together.
-        for group in pool.indices.chunk_by(|a, b| a.0 == b.0) {
-            let end = start + group.len();
-            let state = requests.fits(&pool.types[group[0].0].allocatable);
-            if state != Eligibility::Rejected {
-                possible.extend(start..end);
-            }
-            if state == Eligibility::Deferred {
-                deferred.extend(start..end);
-            }
-            if start / CHECKS_PER_YIELD != end / CHECKS_PER_YIELD {
+        // Zones of one machine may run different DaemonSets. Reuse only identical fits.
+        let mut previous = None;
+        let mut state = Eligibility::Rejected;
+        for (id, &(machine, _)) in pool.indices.iter().enumerate() {
+            if id > 0 && id.is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
-            start = end;
+            let key = (machine, pool.overhead.and_then(|o| o.profile(id)));
+            if previous != Some(key) {
+                state = requests.fits(pool, id);
+                previous = Some(key);
+            }
+            if state != Eligibility::Rejected {
+                possible.insert(id);
+            }
+            if state == Eligibility::Deferred {
+                deferred.insert(id);
+            }
         }
         Self { possible, deferred }
     }

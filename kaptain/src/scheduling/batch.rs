@@ -195,8 +195,7 @@ impl PoolMatch {
             if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
-            let machine = &pool.types[pool.indices[id].0];
-            match requests.fits(&machine.allocatable) {
+            match requests.fits(pool, id) {
                 Eligibility::Rejected => {}
                 Eligibility::Matched if i < matched.len() => accepted.push(id),
                 _ => pending.push(id),
@@ -233,7 +232,7 @@ impl PoolMatch {
             .then_some(Self::Selected { matched, deferred })
     }
 
-    async fn select(
+    pub(super) async fn select(
         pool: PoolView<'_>,
         constraints: &PodConstraints<'_>,
         stats: &mut MatchStats,

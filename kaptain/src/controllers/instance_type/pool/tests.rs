@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use k8s_openapi::api::core::v1::PodSpec;
+use k8s_openapi::api::apps::v1::DaemonSetSpec;
+use k8s_openapi::api::core::v1::{PodSpec, PodTemplateSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kaptain_api::v1alpha1::node_pool::{PoolLimits, RequirementOperator};
 
@@ -239,4 +240,112 @@ async fn offering_index_follows_the_filtered_pool_snapshot() {
         .match_pod(&spec)
         .await;
     assert_eq!(result.eligibility, Eligibility::Matched);
+}
+
+fn daemon(spec: &str) -> Arc<DaemonSet> {
+    Arc::new(DaemonSet {
+        spec: Some(DaemonSetSpec {
+            template: PodTemplateSpec {
+                spec: Some(serde_saphyr::from_str(spec).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn daemon_overhead_distinguishes_offerings_of_one_machine() {
+    let pool = pool();
+    let mut machine = machines()[0].clone();
+    machine.offerings[0].capacity_type = CapacityType::OnDemand;
+    machine.allocatable = [(RESOURCE_CPU.into(), 1000), (RESOURCE_PODS.into(), 4)].into();
+    let mut candidates = PoolCandidates::resolve(Arc::new(pool), Arc::from([machine]), None);
+    let common = daemon("containers: [{name: agent, resources: {requests: {cpu: 100m}}}]");
+    let zonal = |cpu: &str| {
+        daemon(&format!(
+            r#"
+nodeSelector: {{topology.kubernetes.io/zone: us-east-1a}}
+containers:
+- name: agent
+  resources:
+    requests:
+      cpu: {cpu}
+"#,
+        ))
+    };
+    let mut sets = [zonal("150m"), common, zonal("250m")];
+    candidates
+        .reserve_daemons(&mut DaemonSets::new(&mut sets, &[]))
+        .await;
+
+    let any: PodSpec =
+        serde_saphyr::from_str("containers: [{name: app, resources: {requests: {cpu: 600m}}}]")
+            .unwrap();
+    let zonal = PodSpec {
+        node_selector: Some(
+            [
+                (LABEL_ZONE.into(), "us-east-1a".into()),
+                (LABEL_INSTANCE_TYPE.into(), "m6i.large".into()),
+            ]
+            .into(),
+        ),
+        ..any.clone()
+    };
+    let exact = PodSpec {
+        resources: Some(serde_saphyr::from_str("requests: {cpu: 500m}").unwrap()),
+        ..zonal.clone()
+    };
+    let pools = [candidates.view()];
+    let mut batch = BatchMatches::new(&pools, usize::MAX);
+    // The dense scan can use 1b. The instance type index narrows the next two checks to 1a.
+    assert_eq!(
+        batch.match_pod(&any).await.eligibility,
+        Eligibility::Matched
+    );
+    assert_eq!(
+        batch.match_pod(&zonal).await.eligibility,
+        Eligibility::Rejected
+    );
+    assert_eq!(
+        batch.match_pod(&exact).await.eligibility,
+        Eligibility::Matched
+    );
+}
+
+#[tokio::test]
+async fn daemon_changes_refresh_pod_slots_on_a_cached_tainted_pool() {
+    let mut pool = pool();
+    pool.spec.node =
+        Some(serde_saphyr::from_str("taints: [{key: ci, effect: NoSchedule}]").unwrap());
+    let pool = Arc::new(pool);
+    let types = machines();
+    let mut candidates = PoolCandidates::resolve(pool.clone(), types.clone(), None);
+    let spec = "containers: []\ntolerations: [{key: ci, operator: Exists}]";
+    let pod = serde_saphyr::from_str(spec).unwrap();
+    let mut previous = Vec::new();
+    let tolerated = daemon(spec);
+    let mut status_only = tolerated.clone();
+    Arc::make_mut(&mut status_only).status = Some(Default::default());
+    let pending = daemon(&format!(
+        "{spec}\nnodeSelector: {{kubernetes.io/hostname: worker}}"
+    ));
+    for (mut sets, changed, expected) in [
+        (vec![daemon("containers: []")], true, Eligibility::Matched),
+        (vec![tolerated], true, Eligibility::Rejected),
+        (vec![status_only], false, Eligibility::Rejected),
+        (vec![pending], true, Eligibility::Deferred),
+        (vec![], true, Eligibility::Matched),
+    ] {
+        candidates = PoolCandidates::resolve(pool.clone(), types.clone(), Some(candidates));
+        let mut daemons = DaemonSets::new(&mut sets, &previous);
+        assert_eq!(daemons.changed, changed);
+        candidates.reserve_daemons(&mut daemons).await;
+        let result = BatchMatches::new(&[candidates.view()], 0)
+            .match_pod(&pod)
+            .await;
+        assert_eq!(result.eligibility, expected);
+        previous = sets;
+    }
 }
