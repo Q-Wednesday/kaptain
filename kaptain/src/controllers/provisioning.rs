@@ -30,10 +30,10 @@ use tokio::sync::mpsc;
 
 use super::instance_type::{Candidates, ResolvedCandidates};
 use crate::runtime::{Manager, SharedStore};
-use crate::scheduling::{Eligibility, PodConstraints};
+use crate::scheduling::{BatchMatches, Eligibility};
 
 const TRIGGER_BUFFER: usize = 128;
-const CHECKS_PER_YIELD: usize = 1_024;
+const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn register(manager: &mut Manager, kube_client: Client, candidates: Candidates) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
@@ -93,38 +93,28 @@ async fn run(
     }
 }
 
-// Until packing consumes the full candidate sets, stop at the first conclusive match.
 async fn report_matches(pods: &[Arc<Pod>], resolved: &ResolvedCandidates) {
     let start = Instant::now();
-    let (mut matched, mut deferred, mut rejected, mut checks) = (0usize, 0usize, 0usize, 0usize);
+    let pools: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
+    let mut batch = BatchMatches::new(&pools, MATCH_CACHE_BYTES);
+    let (mut matched, mut deferred, mut rejected) = (0usize, 0usize, 0usize);
     for spec in pods.iter().filter_map(|pod| pod.spec.as_ref()) {
-        let constraints = PodConstraints::new(spec);
-        let mut best = Eligibility::Rejected;
-        'pools: for pool in resolved.pools.values() {
-            // Taints can reject a pool without checking any offerings.
-            tokio::task::consume_budget().await;
-            for (_, result) in constraints.scan(pool.node_pool(), pool.offerings()) {
-                checks += 1;
-                if checks.is_multiple_of(CHECKS_PER_YIELD) {
-                    tokio::task::yield_now().await;
-                }
-                best = best.max(result);
-                if best == constraints.best_possible {
-                    break 'pools;
-                }
-            }
-        }
-        match best {
+        match batch.match_pod(spec).await.eligibility {
             Eligibility::Matched => matched += 1,
             Eligibility::Deferred => deferred += 1,
             Eligibility::Rejected => rejected += 1,
         }
     }
+    let stats = batch.stats();
     tracing::debug!(
         matched,
         deferred,
         rejected,
-        checks,
+        cached_groups = batch.cached_groups(),
+        cache_hits = stats.hits,
+        cache_bytes = stats.cache_bytes,
+        cache_fallbacks = stats.fallbacks,
+        checks = stats.checks,
         elapsed_us = start.elapsed().as_micros(),
         "Evaluated pod placement constraints"
     );

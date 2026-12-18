@@ -25,6 +25,7 @@ use thiserror::Error;
 use self::limits::Limits;
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{CapacityType, InstanceType, Offering};
+use crate::scheduling::PoolView;
 use crate::scheduling::requirements::satisfies;
 
 #[derive(Debug, Error)]
@@ -76,15 +77,16 @@ impl PoolCandidates {
         }
     }
 
-    pub(crate) fn node_pool(&self) -> &NodePool {
-        &self.pool
+    pub(crate) fn view(&self) -> PoolView<'_> {
+        PoolView {
+            pool: &self.pool,
+            types: &self.types,
+            indices: &self.matches,
+        }
     }
 
     pub(crate) fn offerings(&self) -> impl ExactSizeIterator<Item = (&InstanceType, &Offering)> {
-        self.matches.iter().map(|&(machine, offering)| {
-            let instance = &self.types[machine];
-            (instance, &instance.offerings[offering])
-        })
+        self.view().offerings()
     }
 }
 

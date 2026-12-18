@@ -16,15 +16,14 @@
 
 use std::cmp::Ordering;
 
-use k8s_openapi::api::core::v1::NodeSelectorRequirement;
 use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 
 pub(crate) fn satisfies(req: &Requirement, value: Option<&str>) -> bool {
     compare(&req.operator, &req.values, value)
 }
 
-pub(super) fn matches(req: &NodeSelectorRequirement, value: Option<&str>) -> bool {
-    let operator = match req.operator.as_str() {
+pub(super) fn matches(operator: &str, values: &[&str], value: Option<&str>) -> bool {
+    let operator = match operator {
         "In" => RequirementOperator::In,
         "NotIn" => RequirementOperator::NotIn,
         "Exists" => RequirementOperator::Exists,
@@ -33,20 +32,24 @@ pub(super) fn matches(req: &NodeSelectorRequirement, value: Option<&str>) -> boo
         "Lt" => RequirementOperator::Lt,
         _ => return false,
     };
-    compare(&operator, req.values.as_deref().unwrap_or_default(), value)
+    compare(&operator, values, value)
 }
 
-fn compare(operator: &RequirementOperator, values: &[String], value: Option<&str>) -> bool {
+fn compare(
+    operator: &RequirementOperator,
+    values: &[impl AsRef<str>],
+    value: Option<&str>,
+) -> bool {
     let numeric_order = || {
         let [limit] = values else {
             return None;
         };
         let actual = value?.parse::<i64>().ok()?;
-        Some(actual.cmp(&limit.parse().ok()?))
+        Some(actual.cmp(&limit.as_ref().parse().ok()?))
     };
     match operator {
-        RequirementOperator::In => value.is_some_and(|v| values.iter().any(|s| s == v)),
-        RequirementOperator::NotIn => value.is_none_or(|v| values.iter().all(|s| s != v)),
+        RequirementOperator::In => value.is_some_and(|v| values.iter().any(|s| s.as_ref() == v)),
+        RequirementOperator::NotIn => value.is_none_or(|v| values.iter().all(|s| s.as_ref() != v)),
         RequirementOperator::Exists => value.is_some(),
         RequirementOperator::DoesNotExist => value.is_none(),
         RequirementOperator::Gt => numeric_order().is_some_and(Ordering::is_gt),

@@ -14,12 +14,15 @@
 
 //! Evaluate hard pod constraints against a snapshot of new-node offerings.
 
+mod batch;
+mod constraints;
 pub(crate) mod requirements;
 
-use k8s_openapi::api::core::v1::{NodeSelector, NodeSelectorTerm, PodSpec, Taint, Toleration};
+use k8s_openapi::api::core::v1::PodSpec;
 use kaptain_api::v1alpha1::NodePool;
 
-use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_NODE_POOL, LABEL_ZONE};
+pub(crate) use self::batch::BatchMatches;
+use crate::labels::LABEL_HOSTNAME;
 use crate::providers::instance_type::{InstanceType, Offering};
 
 /// AND takes the minimum, OR takes the maximum. A static match still needs a capacity check.
@@ -30,130 +33,33 @@ pub(crate) enum Eligibility {
     Matched,
 }
 
-pub(crate) struct PodConstraints<'a> {
-    spec: &'a PodSpec,
-    required: Option<&'a NodeSelector>,
-    pub(crate) best_possible: Eligibility,
+/// Borrow one pool's filtered snapshot. The order of the index pairs defines its offering IDs.
+#[derive(Clone, Copy)]
+pub(crate) struct PoolView<'a> {
+    pub(crate) pool: &'a NodePool,
+    pub(crate) types: &'a [InstanceType],
+    pub(crate) indices: &'a [(usize, usize)],
 }
 
-impl<'a> PodConstraints<'a> {
-    pub(crate) fn new(spec: &'a PodSpec) -> Self {
-        let required = spec
-            .affinity
-            .as_ref()
-            .and_then(|a| a.node_affinity.as_ref())
-            .and_then(|n| {
-                n.required_during_scheduling_ignored_during_execution
-                    .as_ref()
-            });
-        let best_possible = if needs_cluster_state(spec) {
-            Eligibility::Deferred
+impl<'a> PoolView<'a> {
+    pub(crate) fn offerings(
+        self,
+    ) -> impl ExactSizeIterator<Item = (&'a InstanceType, &'a Offering)> {
+        self.indices.iter().map(move |&(machine, offering)| {
+            let instance = &self.types[machine];
+            (instance, &instance.offerings[offering])
+        })
+    }
+}
+
+impl Eligibility {
+    fn for_pod(self, spec: &PodSpec) -> Self {
+        if self == Self::Matched && needs_cluster_state(spec) {
+            Self::Deferred
         } else {
-            Eligibility::Matched
-        };
-        Self {
-            spec,
-            required,
-            best_possible,
+            self
         }
     }
-
-    /// IDs are offsets into this pool's offering snapshot. An untolerated taint rejects the pool.
-    pub(crate) fn scan<'b>(
-        &'b self,
-        pool: &'b NodePool,
-        offerings: impl Iterator<Item = (&'b InstanceType, &'b Offering)> + 'b,
-    ) -> impl Iterator<Item = (usize, Eligibility)> + 'b {
-        let node = pool.spec.node.as_ref();
-        let tolerations = self.spec.tolerations.as_deref().unwrap_or_default();
-        let allowed = node.is_none_or(|n| n.taints.iter().all(|t| tolerates(tolerations, t)));
-        allowed
-            .then_some(offerings)
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(move |(id, (machine, offering))| {
-                let label = |key: &str| match key {
-                    LABEL_NODE_POOL => pool.metadata.name.as_deref(),
-                    LABEL_ZONE => Some(offering.zone.as_str()),
-                    LABEL_CAPACITY_TYPE => Some(offering.capacity_type.as_str()),
-                    _ => machine
-                        .labels
-                        .get(key)
-                        .or_else(|| node?.labels.get(key))
-                        .map(String::as_str),
-                };
-                (id, self.evaluate(&label))
-            })
-    }
-
-    fn evaluate<'b>(&self, label: &impl Fn(&str) -> Option<&'b str>) -> Eligibility {
-        if let Some(selector) = &self.spec.node_selector {
-            for (key, expected) in selector {
-                if key != LABEL_HOSTNAME && label(key) != Some(expected.as_str()) {
-                    return Eligibility::Rejected;
-                }
-            }
-        }
-        let Some(required) = self.required else {
-            return self.best_possible;
-        };
-        let mut best = Eligibility::Rejected;
-        for term in &required.node_selector_terms {
-            best = best.max(match_term(term, label));
-            if best >= self.best_possible {
-                return self.best_possible;
-            }
-        }
-        best
-    }
-}
-
-fn match_term<'a>(
-    term: &NodeSelectorTerm,
-    label: &impl Fn(&str) -> Option<&'a str>,
-) -> Eligibility {
-    let expressions = term.match_expressions.as_deref().unwrap_or_default();
-    let fields = term.match_fields.as_deref().unwrap_or_default();
-    if expressions.is_empty() && fields.is_empty() {
-        return Eligibility::Rejected;
-    }
-    // The name and hostname of a future node are unknown until registration.
-    let mut deferred = !fields.is_empty();
-    for req in expressions {
-        if req.key == LABEL_HOSTNAME {
-            deferred = true;
-        } else if !requirements::matches(req, label(&req.key)) {
-            return Eligibility::Rejected;
-        }
-    }
-    if deferred {
-        Eligibility::Deferred
-    } else {
-        Eligibility::Matched
-    }
-}
-
-fn tolerates(tolerations: &[Toleration], taint: &Taint) -> bool {
-    if !matches!(taint.effect.as_str(), "NoSchedule" | "NoExecute") {
-        return true;
-    }
-    tolerations.iter().any(|t| {
-        let effect = t.effect.as_deref().unwrap_or_default();
-        if !effect.is_empty() && effect != taint.effect {
-            return false;
-        }
-        let key = t.key.as_deref().unwrap_or_default();
-        match t.operator.as_deref().unwrap_or_default() {
-            "Exists" => key.is_empty() || key == taint.key,
-            "" | "Equal" => {
-                key == taint.key
-                    && t.value.as_deref().unwrap_or_default()
-                        == taint.value.as_deref().unwrap_or_default()
-            }
-            _ => false,
-        }
-    })
 }
 
 fn needs_cluster_state(spec: &PodSpec) -> bool {
