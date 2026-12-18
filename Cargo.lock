@@ -1971,6 +1971,7 @@ dependencies = [
  "aws-sdk-iam",
  "aws-sdk-ssm",
  "bigdecimal",
+ "bit-set",
  "clap",
  "const_format",
  "futures-util",

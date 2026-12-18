@@ -17,7 +17,10 @@ use std::sync::Arc;
 use super::batch::PoolMatch;
 use super::constraints::PodConstraints;
 use super::*;
-use crate::labels::{ARCH_AMD64, ARCH_ARM64, LABEL_ARCH, LABEL_INSTANCE_CPU};
+use crate::labels::{
+    ARCH_AMD64, ARCH_ARM64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY,
+    LABEL_INSTANCE_TYPE,
+};
 use crate::providers::instance_type::{Capacity, CapacityType};
 
 fn machine(arch: &str, zone: &str, capacity_type: CapacityType) -> InstanceType {
@@ -46,11 +49,16 @@ fn machines() -> [InstanceType; 3] {
     ]
 }
 
-fn view<'a>(pool: &'a NodePool, types: &'a [InstanceType]) -> PoolView<'a> {
+fn view<'a>(
+    pool: &'a NodePool,
+    types: &'a [InstanceType],
+    index: &'a OnceCell<OfferingIndex>,
+) -> PoolView<'a> {
     // Every test machine has one offering.
     PoolView {
         pool,
         types,
+        index,
         indices: &[(0, 0), (1, 0), (2, 0), (3, 0)][..types.len()],
     }
 }
@@ -60,11 +68,14 @@ fn scan(spec: &str, node: &str) -> Vec<(usize, Eligibility)> {
     let mut pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
     pool.spec.node = Some(serde_saphyr::from_str(node).unwrap());
     let machines = machines();
-    PodConstraints::new(&spec)
-        .scan(view(&pool, &machines))
-        .into_iter()
-        .flatten()
-        .map(|(id, state)| (id, state.for_pod(&spec)))
+    let index = OnceCell::new();
+    let pool = view(&pool, &machines, &index);
+    let constraints = PodConstraints::new(&spec);
+    let Some(constraints) = constraints.for_pool(pool) else {
+        return Vec::new();
+    };
+    (0..machines.len())
+        .map(|id| (id, constraints.evaluate(pool, id).for_pod(&spec)))
         .filter(|(_, state)| *state != Eligibility::Rejected)
         .collect()
 }
@@ -180,7 +191,8 @@ affinity:
     .unwrap();
     let pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
     let machines = machines();
-    let pools = [view(&pool, &machines)];
+    let index = OnceCell::new();
+    let pools = [view(&pool, &machines, &index)];
     let mut batch = BatchMatches::new(&pools, usize::MAX);
     let first = batch.match_pod(&with_pvc).await;
     let second = batch.match_pod(&replica).await;
@@ -197,7 +209,7 @@ affinity:
             }
         )]
     );
-    assert_eq!((batch.stats().hits, batch.stats().checks), (1, 3));
+    assert_eq!((batch.stats().hits, batch.stats().checks), (1, 2));
 }
 
 #[tokio::test]
@@ -207,7 +219,11 @@ async fn empty_matches_are_cached_and_unrestricted_pods_still_check_taints() {
     dedicated.spec.node =
         Some(serde_saphyr::from_str("taints: [{key: dedicated, effect: NoSchedule}]").unwrap());
     let machines = machines();
-    let pools = [view(&dedicated, &machines), view(&pool, &machines)];
+    let indices = [OnceCell::new(), OnceCell::new()];
+    let pools = [
+        view(&dedicated, &machines, &indices[0]),
+        view(&pool, &machines, &indices[1]),
+    ];
     let missing: PodSpec = serde_saphyr::from_str(
         "containers: []\nnodeSelector: {topology.kubernetes.io/zone: unknown}",
     )
@@ -222,7 +238,7 @@ async fn empty_matches_are_cached_and_unrestricted_pods_still_check_taints() {
     }
     assert_eq!(&*batch.match_pod(&any).await.pools, &[(1, PoolMatch::All)]);
     let stats = batch.stats();
-    assert_eq!((batch.cached_groups(), stats.hits, stats.checks), (2, 1, 3));
+    assert_eq!((batch.cached_groups(), stats.hits, stats.checks), (2, 1, 0));
 
     let mut uncached = BatchMatches::new(&pools, 0);
     assert_eq!(
@@ -262,15 +278,133 @@ affinity:
     let pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
     let mut machines = Vec::from(machines());
     machines.push(machine(ARCH_ARM64, "us-east-1b", CapacityType::OnDemand));
-    let pools = [view(&pool, &machines)];
+    let index = OnceCell::new();
+    let pools = [view(&pool, &machines, &index)];
     let mut batch = BatchMatches::new(&pools, usize::MAX);
 
     for (spec, matched) in pods.iter().zip([vec![0, 3], vec![1, 2]]) {
-        let expected = PoolMatch::Selected {
-            matched,
-            deferred: vec![],
+        let result = batch.match_pod(spec).await;
+        let [(0, PoolMatch::Indexed(mask))] = result.pools.as_ref() else {
+            panic!("expected one indexed pool");
         };
-        assert_eq!(&*batch.match_pod(spec).await.pools, &[(0, expected)]);
+        assert_eq!(mask.iter().collect::<Vec<_>>(), matched);
     }
     assert_eq!((batch.cached_groups(), batch.stats().hits), (2, 0));
+}
+
+#[tokio::test]
+async fn pool_labels_prune_only_conflicting_affinity_branches_before_indexing() {
+    let pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
+    let machines = machines();
+    let index = OnceCell::new();
+    let pools = [view(&pool, &machines, &index)];
+    let spec = r#"
+containers: []
+nodeSelector: {kaptain.sh/nodepool: general-on-demand}
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - {key: example.com/team, operator: In, values: [build]}
+        - {key: kubernetes.io/arch, operator: In, values: [amd64]}
+      - matchExpressions:
+        - {key: example.com/team, operator: In, values: [platform]}
+"#;
+    let accepted = serde_saphyr::from_str(spec).unwrap();
+    let wrong_pool = serde_saphyr::from_str(&spec.replace("general-on-demand", "gpu")).unwrap();
+    let wrong_team = serde_saphyr::from_str(&spec.replace("platform", "other")).unwrap();
+    let mut batch = BatchMatches::new(&pools, usize::MAX);
+    assert_eq!(
+        &*batch.match_pod(&accepted).await.pools,
+        &[(0, PoolMatch::All)]
+    );
+    for rejected in [&wrong_pool, &wrong_team] {
+        assert_eq!(
+            batch.match_pod(rejected).await.eligibility,
+            Eligibility::Rejected
+        );
+    }
+    assert!(!index.initialized());
+    assert_eq!(batch.stats().checks, 0);
+}
+
+#[tokio::test]
+async fn indexed_ids_agree_with_direct_matching_across_word_boundaries() {
+    let pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
+    let mut types = vec![machine(ARCH_AMD64, "us-east-1a", CapacityType::Spot); 130];
+    for (i, ty) in types.iter_mut().enumerate() {
+        ty.labels
+            .insert(LABEL_INSTANCE_TYPE.into(), format!("type-{i}"));
+        if !i.is_multiple_of(3) {
+            let family = if i.is_multiple_of(2) { "t3" } else { "t3a" };
+            ty.labels
+                .insert(LABEL_INSTANCE_FAMILY.into(), family.into());
+        }
+    }
+    let pairs: Vec<_> = (0..types.len()).rev().map(|i| (i, 0)).collect();
+    let index = OnceCell::new();
+    let view = PoolView {
+        pool: &pool,
+        types: &types,
+        indices: &pairs,
+        index: &index,
+    };
+    let pools = [view];
+    for (expressions, checks) in [
+        (
+            "{key: kaptain.sh/instance-family, operator: In, values: [t3]}",
+            0,
+        ),
+        (
+            "{key: kaptain.sh/instance-family, operator: NotIn, values: [t3, t3a]}",
+            0,
+        ),
+        ("{key: kaptain.sh/instance-family, operator: Exists}", 0),
+        (
+            "{key: kaptain.sh/instance-family, operator: DoesNotExist}",
+            0,
+        ),
+        (
+            "{key: node.kubernetes.io/instance-type, operator: In, values: [type-0, type-65, type-66, type-129]}",
+            0,
+        ),
+        (
+            "{key: node.kubernetes.io/instance-type, operator: In, values: [type-65]}",
+            1,
+        ),
+        (
+            "{key: kaptain.sh/instance-family, operator: In, values: [t3]}, {key: kaptain.sh/instance-cpu, operator: Gt, values: ['1']}",
+            43,
+        ),
+    ] {
+        let spec: PodSpec = serde_saphyr::from_str(&format!(
+            r#"
+containers: []
+nodeSelector: {{kaptain.sh/capacity-type: spot}}
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+      - matchExpressions: [{expressions}]
+"#
+        ))
+        .unwrap();
+        let constraints = PodConstraints::new(&spec);
+        let expected: Vec<_> = (0..pairs.len())
+            .filter(|&id| constraints.evaluate(view, id) == Eligibility::Matched)
+            .collect();
+        let mut batch = BatchMatches::new(&pools, usize::MAX);
+        let result = batch.match_pod(&spec).await;
+        match result.pools.as_ref() {
+            [(0, PoolMatch::Indexed(mask))] => {
+                assert_eq!(mask.iter().collect::<Vec<_>>(), expected, "{expressions}");
+            }
+            [(0, PoolMatch::Selected { matched, deferred })] if deferred.is_empty() => {
+                assert_eq!(matched, &expected, "{expressions}");
+            }
+            other => panic!("unexpected matches for {expressions}: {other:?}"),
+        }
+        assert_eq!(batch.stats().checks, checks, "{expressions}");
+    }
 }
