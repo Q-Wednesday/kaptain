@@ -18,6 +18,7 @@ pub(crate) const LABEL_ARCH: &str = "kubernetes.io/arch";
 pub(crate) const ARCH_AMD64: &str = "amd64";
 pub(crate) const ARCH_ARM64: &str = "arm64";
 pub(crate) const LABEL_OS: &str = "kubernetes.io/os";
+pub(crate) const LABEL_HOSTNAME: &str = "kubernetes.io/hostname";
 pub(crate) const LABEL_REGION: &str = "topology.kubernetes.io/region";
 pub(crate) const LABEL_ZONE: &str = "topology.kubernetes.io/zone";
 pub(crate) const LABEL_CAPACITY_TYPE: &str = "kaptain.sh/capacity-type";
