@@ -56,21 +56,30 @@ async fn run(
         if selection.pending.is_empty() && selection.nominated.is_empty() {
             continue;
         }
-        let templates = if selection.pending.is_empty() {
-            0
+        let (templates, pools, offerings) = if selection.pending.is_empty() {
+            (0, 0, 0)
         } else {
-            let Some(types) = candidates.resolve().await else {
+            let Some(resolved) = candidates.resolve().await else {
                 tracing::debug!(
                     "Deferring provisioning until instance type and template caches are ready"
                 );
                 continue;
             };
-            types.len()
+            let mut pools = 0;
+            let mut offerings = 0;
+            for pool in resolved.pools.values() {
+                let count = pool.offerings().len();
+                pools += usize::from(count > 0);
+                offerings += count;
+            }
+            (resolved.templates.len(), pools, offerings)
         };
         tracing::debug!(
             pods = selection.pending.len(),
             nominated = selection.nominated.len(),
             templates,
+            pools,
+            offerings,
             "Provisioning batch ready"
         );
     }

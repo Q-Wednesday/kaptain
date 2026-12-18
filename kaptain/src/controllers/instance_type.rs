@@ -14,16 +14,19 @@
 
 //! Refresh regional data independently and resolve candidates once per batch.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod pool;
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kaptain_api::v1alpha1::node_pool::PoolLifecycle;
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodePool};
 use kube::runtime::reflector::ObjectRef;
-use kube::{Api, Client, Resource};
+use kube::{Api, Client, Resource, ResourceExt};
 use tokio::time::sleep;
 
+use self::pool::PoolCandidates;
 use super::conditions::{READY, STATUS_TRUE, condition_status};
 use super::node_template::NodeTemplate;
 use crate::providers::aws::{AWSProvider, DiscoveryError, ResolvedTemplate};
@@ -35,7 +38,13 @@ pub(super) struct Candidates {
     provider: Arc<AWSProvider>,
     pools: SharedStore<NodePool>,
     templates: SharedStore<AWSNodeTemplate>,
-    cache: BTreeMap<String, ResolvedTemplate>,
+    cache: ResolvedCandidates,
+}
+
+#[derive(Default)]
+pub(super) struct ResolvedCandidates {
+    pub(super) templates: BTreeMap<String, ResolvedTemplate>,
+    pub(super) pools: BTreeMap<String, PoolCandidates>,
 }
 
 pub(super) fn register(
@@ -58,23 +67,26 @@ pub(super) fn register(
         provider,
         pools: manager.store(&Api::all(kube_client)),
         templates: manager.store(template_api),
-        cache: BTreeMap::new(),
+        cache: ResolvedCandidates::default(),
     }
 }
 
 impl Candidates {
     /// Resolve each referenced template once from the same catalog snapshot.
-    pub(super) async fn resolve(&mut self) -> Option<&BTreeMap<String, ResolvedTemplate>> {
+    pub(super) async fn resolve(&mut self) -> Option<&ResolvedCandidates> {
         let pools = self.pools.ready().await.ok()?;
         let templates = self.templates.ready().await.ok()?;
         let catalog = self.provider.instance_types().await?;
-        let names: BTreeSet<_> = pools
-            .state_filter(active_pool)
-            .into_iter()
-            .map(|pool| pool.spec.template_ref.name.clone())
-            .collect();
-        let mut candidates = BTreeMap::new();
-        for name in names {
+        let mut by_template = BTreeMap::new();
+        for pool in pools.state_filter(active_pool) {
+            by_template
+                .entry(pool.spec.template_ref.name.clone())
+                .or_insert_with(Vec::new)
+                .push(pool);
+        }
+
+        let mut resolved = ResolvedCandidates::default();
+        for (name, pools) in by_template {
             let Some(template) = templates.get(&ObjectRef::new(&name)) else {
                 continue;
             };
@@ -84,17 +96,23 @@ impl Candidates {
             {
                 continue;
             }
-            let entry = match catalog.resolve(&template, self.cache.remove(&name)) {
+            let entry = match catalog.resolve(&template, self.cache.templates.remove(&name)) {
                 Ok(entry) => entry,
                 Err(error) => {
                     tracing::warn!(template = name, %error, "Invalid block device mapping");
                     continue;
                 }
             };
-            candidates.insert(name, entry);
+            for pool in pools {
+                let pool_name = pool.name_any();
+                let cached = self.cache.pools.remove(&pool_name);
+                let candidates = PoolCandidates::resolve(pool, entry.types.clone(), cached);
+                resolved.pools.insert(pool_name, candidates);
+            }
+            resolved.templates.insert(name, entry);
         }
         // Drop entries for deleted, unready or no longer referenced templates.
-        self.cache = candidates;
+        self.cache = resolved;
         Some(&self.cache)
     }
 }

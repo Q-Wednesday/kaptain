@@ -1,0 +1,177 @@
+// Copyright 2026 The Kaptain Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Filter a shared template snapshot without copying machines or rebuilding offerings.
+
+mod limits;
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use kaptain_api::v1alpha1::NodePool;
+use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
+use thiserror::Error;
+
+use self::limits::Limits;
+use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
+use crate::providers::instance_type::{CapacityType, InstanceType, Offering};
+
+#[derive(Debug, Error)]
+enum PoolError {
+    #[error("spec.limits.{resource} is invalid ({source})")]
+    InvalidLimit {
+        resource: &'static str,
+        source: k8s_quantity::QuantityParseError,
+    },
+    #[error("reserved label {0:?} in spec.node.labels")]
+    ReservedLabel(String),
+}
+
+pub(crate) struct PoolCandidates {
+    pool: Arc<NodePool>,
+    types: Arc<[InstanceType]>,
+    // Each index pair addresses one actual (machine, offering) in this snapshot.
+    matches: Vec<(usize, usize)>,
+}
+
+impl PoolCandidates {
+    pub(super) fn resolve(
+        pool: Arc<NodePool>,
+        types: Arc<[InstanceType]>,
+        cached: Option<Self>,
+    ) -> Self {
+        // The reflector replaces a pool on update. A template or catalog refresh
+        // replaces the shared types, including when only Spot prices change.
+        if let Some(entry) = cached
+            && Arc::ptr_eq(&entry.pool, &pool)
+            && Arc::ptr_eq(&entry.types, &types)
+        {
+            return entry;
+        }
+        let matches = filter(&pool, &types).unwrap_or_else(|error| {
+            tracing::warn!(pool = pool.metadata.name.as_deref(), %error, "Skipping invalid NodePool");
+            Vec::new()
+        });
+        tracing::debug!(
+            pool = pool.metadata.name.as_deref(),
+            template = pool.spec.template_ref.name,
+            offerings = matches.len(),
+            "Filtered NodePool candidates"
+        );
+        Self {
+            pool,
+            types,
+            matches,
+        }
+    }
+
+    pub(crate) fn offerings(&self) -> impl ExactSizeIterator<Item = (&InstanceType, &Offering)> {
+        self.matches.iter().map(|&(machine, offering)| {
+            let instance = &self.types[machine];
+            (instance, &instance.offerings[offering])
+        })
+    }
+}
+
+fn filter(pool: &NodePool, types: &[InstanceType]) -> Result<Vec<(usize, usize)>, PoolError> {
+    let spec = &pool.spec;
+    let labels = spec.node.as_ref().map(|node| &node.labels);
+    // Admission does not revalidate pools stored before a CRD upgrade.
+    if let Some(key) =
+        labels.and_then(|labels| labels.keys().find(|k| k.starts_with(KAPTAIN_LABEL_PREFIX)))
+    {
+        return Err(PoolError::ReservedLabel(key.clone()));
+    }
+    let limits = spec.limits.as_ref();
+    if limits.and_then(|l| l.nodes) == Some(0) {
+        return Ok(Vec::new());
+    }
+    let limits = limits.map(Limits::from_pool).transpose()?;
+    let (offering_rules, type_rules): (Vec<_>, Vec<_>) = spec
+        .requirements
+        .iter()
+        .partition(|r| matches!(r.key.as_str(), LABEL_ZONE | LABEL_CAPACITY_TYPE));
+    let default_on_demand = !offering_rules.iter().any(|r| r.key == LABEL_CAPACITY_TYPE);
+    let zone = labels.and_then(|l| l.get(LABEL_ZONE));
+    let mut matches = Vec::new();
+    for (i, machine) in types.iter().enumerate() {
+        if limits
+            .as_ref()
+            .is_some_and(|l| !l.allows(&machine.capacity))
+            || !matches_machine(pool, machine, &type_rules)
+        {
+            continue;
+        }
+        for (j, offering) in machine.offerings.iter().enumerate() {
+            if default_on_demand && offering.capacity_type != CapacityType::OnDemand {
+                continue;
+            }
+            if zone.is_some_and(|v| v != &offering.zone) {
+                continue;
+            }
+            if offering_rules.iter().all(|r| {
+                let value = match r.key.as_str() {
+                    LABEL_ZONE => offering.zone.as_str(),
+                    _ => offering.capacity_type.as_str(),
+                };
+                satisfies(r, Some(value))
+            }) {
+                matches.push((i, j));
+            }
+        }
+    }
+    Ok(matches)
+}
+
+fn matches_machine(pool: &NodePool, machine: &InstanceType, rules: &[&Requirement]) -> bool {
+    let actual = |key: &str| match key {
+        LABEL_NODE_POOL => pool.metadata.name.as_deref(),
+        _ => machine.labels.get(key).map(String::as_str),
+    };
+    let labels = pool.spec.node.as_ref().map(|node| &node.labels);
+    if labels.is_some_and(|labels| {
+        labels
+            .iter()
+            .any(|(key, value)| actual(key).is_some_and(|v| v != value))
+    }) {
+        return false;
+    }
+    rules.iter().all(|r| {
+        let value = actual(&r.key).or_else(|| labels?.get(&r.key).map(String::as_str));
+        satisfies(r, value)
+    })
+}
+
+fn satisfies(req: &Requirement, value: Option<&str>) -> bool {
+    let numeric_order = || {
+        let [limit] = req.values.as_slice() else {
+            return None;
+        };
+        let actual = value?.parse::<i64>().ok()?;
+        Some(actual.cmp(&limit.parse().ok()?))
+    };
+    match req.operator {
+        RequirementOperator::In => value.is_some_and(|v| req.values.iter().any(|s| s == v)),
+        RequirementOperator::NotIn => value.is_none_or(|v| req.values.iter().all(|s| s != v)),
+        RequirementOperator::Exists => value.is_some(),
+        RequirementOperator::DoesNotExist => value.is_none(),
+        RequirementOperator::Gt => numeric_order().is_some_and(Ordering::is_gt),
+        RequirementOperator::Gte => numeric_order().is_some_and(Ordering::is_ge),
+        RequirementOperator::Lt => numeric_order().is_some_and(Ordering::is_lt),
+        RequirementOperator::Lte => numeric_order().is_some_and(Ordering::is_le),
+    }
+}
+
+#[cfg(test)]
+mod tests;

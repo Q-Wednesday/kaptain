@@ -164,6 +164,9 @@ spec:
                     additionalProperties:
                       type: string
                     type: object
+                    x-kubernetes-validations:
+                    - message: kaptain.sh/ labels are reserved. Use spec.requirements for placement constraints
+                      rule: self.all(key, !key.startsWith('kaptain.sh/'))
                   startupTaints:
                     items:
                       description: >-

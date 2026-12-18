@@ -94,6 +94,10 @@ pub struct NodePoolSpec {
 #[serde(rename_all = "camelCase")]
 pub struct NodeProperties {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[x_kube(validation = (
+        "self.all(key, !key.startsWith('kaptain.sh/'))",
+        "kaptain.sh/ labels are reserved. Use spec.requirements for placement constraints"
+    ))]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taints: Vec<Taint>,
