@@ -21,7 +21,8 @@ use kaptain_api::v1alpha1::aws_node_template::AMIFamily;
 use super::InstanceSpec;
 use crate::labels::ARCH_ARM64;
 use crate::providers::instance_type::{
-    RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS, ResourceList,
+    Capacity, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
+    ResourceList,
 };
 
 const GIB: i64 = 1 << 30;
@@ -36,7 +37,7 @@ impl InstanceSpec {
         arch: &str,
         storage_gib: Option<i64>,
         vm_memory_overhead_bps: u16,
-    ) -> Option<(ResourceList, ResourceList)> {
+    ) -> Option<(Capacity, ResourceList)> {
         let eni_pods = self.eni_pods();
         let pods = template
             .kubelet
@@ -63,15 +64,13 @@ impl InstanceSpec {
             return None;
         }
 
-        let mut capacity = ResourceList::from([
-            (RESOURCE_CPU.into(), Quantity(self.vcpus.to_string())),
-            (RESOURCE_MEMORY.into(), Quantity(format!("{memory}Mi"))),
-            (RESOURCE_PODS.into(), Quantity(pods.to_string())),
-        ]);
+        let mut capacity = Capacity::new(self.vcpus, memory);
+        let resources = &mut capacity.resources;
+        resources.insert(RESOURCE_PODS.into(), Quantity(pods.to_string()));
         for (key, count) in &self.gpus {
-            capacity.insert((*key).into(), Quantity(count.to_string()));
+            resources.insert((*key).into(), Quantity(count.to_string()));
         }
-        let mut allocatable = capacity.clone();
+        let mut allocatable = resources.clone();
         let cpu = i64::from(self.vcpus) * 1000 - reserved_cpu(self.vcpus);
         allocatable.insert(RESOURCE_CPU.into(), Quantity(format!("{cpu}m")));
         allocatable.insert(
@@ -81,7 +80,7 @@ impl InstanceSpec {
         if let Some(size) = storage_gib {
             // Reserve 1 GiB for kubelet and 10% for nodefs eviction.
             let available = (size * GIB * 9 / 10 - GIB).max(0);
-            capacity.insert(
+            resources.insert(
                 RESOURCE_EPHEMERAL_STORAGE.into(),
                 Quantity(format!("{size}Gi")),
             );

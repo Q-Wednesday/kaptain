@@ -32,10 +32,31 @@ pub(crate) struct InstanceType {
     pub name: String,
     /// Properties common to all offerings of this instance type.
     pub labels: BTreeMap<String, String>,
-    pub capacity: ResourceList,
+    pub capacity: Capacity,
     /// Capacity after system reservations, before DaemonSet and workload requests.
     pub allocatable: ResourceList,
     pub offerings: Vec<Offering>,
+}
+
+/// Keep whole-machine limits comparable without parsing Kubernetes quantities per pool.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Capacity {
+    pub cpu_cores: i32,
+    pub memory_mib: i64,
+    pub resources: ResourceList,
+}
+
+impl Capacity {
+    pub(crate) fn new(cpu_cores: i32, memory_mib: i64) -> Self {
+        Self {
+            cpu_cores,
+            memory_mib,
+            resources: ResourceList::from([
+                (RESOURCE_CPU.into(), Quantity(cpu_cores.to_string())),
+                (RESOURCE_MEMORY.into(), Quantity(format!("{memory_mib}Mi"))),
+            ]),
+        }
+    }
 }
 
 /// A zone and capacity type the provider can attempt to launch together.
@@ -51,6 +72,15 @@ pub(crate) struct Offering {
 pub(crate) enum CapacityType {
     Spot,
     OnDemand,
+}
+
+impl CapacityType {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::OnDemand => "on-demand",
+        }
+    }
 }
 
 /// Hourly cost in millionths of a US dollar.

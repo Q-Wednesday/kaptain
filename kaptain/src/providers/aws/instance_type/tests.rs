@@ -237,7 +237,10 @@ fn configured_vm_overhead_is_applied_before_kubelet_reservations() {
     spec.zones.insert("test-a".into());
     catalog.types = Arc::new(InstanceTypes::from([(name, spec)]));
     let entry = catalog.resolve(&template(&["test-a"]), None).unwrap();
-    assert_eq!(entry.types[0].capacity[RESOURCE_MEMORY].0, "7761Mi");
+    assert_eq!(
+        entry.types[0].capacity.resources[RESOURCE_MEMORY].0,
+        "7761Mi"
+    );
     assert_eq!(entry.types[0].allocatable[RESOURCE_MEMORY].0, "7087Mi");
 }
 
@@ -258,11 +261,14 @@ fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() 
     assert_eq!(machine.labels[LABEL_REGION], "us-east-1");
     assert_eq!(machine.offerings.len(), 1);
     assert_eq!(machine.offerings[0].zone, "us-east-1b");
-    assert_eq!(machine.capacity[RESOURCE_PODS].0, "58");
-    assert_eq!(machine.capacity[RESOURCE_MEMORY].0, "7577Mi");
+    assert_eq!(machine.capacity.resources[RESOURCE_PODS].0, "58");
+    assert_eq!(machine.capacity.resources[RESOURCE_MEMORY].0, "7577Mi");
     assert_eq!(machine.allocatable[RESOURCE_CPU].0, "1930m");
     assert_eq!(machine.allocatable[RESOURCE_MEMORY].0, "6903Mi");
-    assert_eq!(machine.capacity[RESOURCE_EPHEMERAL_STORAGE].0, "40Gi");
+    assert_eq!(
+        machine.capacity.resources[RESOURCE_EPHEMERAL_STORAGE].0,
+        "40Gi"
+    );
     assert_eq!(
         machine.allocatable[RESOURCE_EPHEMERAL_STORAGE].0,
         (35_i64 << 30).to_string()
@@ -275,7 +281,7 @@ fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() 
     ebs.volume_size_gib = Some(IntOrString::String("$VCPU * 10000".into()));
     let machines = resolve(&capped);
     assert_eq!(
-        machines[0].capacity[RESOURCE_EPHEMERAL_STORAGE].0,
+        machines[0].capacity.resources[RESOURCE_EPHEMERAL_STORAGE].0,
         "16384Gi"
     );
     capped.spec.block_device_mappings[0].ebs.volume_size_gib = Some(IntOrString::Int(16_384));
@@ -288,7 +294,10 @@ fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() 
         "7002Mi"
     );
     template.spec.kubelet = None;
-    assert_eq!(resolve(&template)[0].capacity[RESOURCE_PODS].0, "29");
+    assert_eq!(
+        resolve(&template)[0].capacity.resources[RESOURCE_PODS].0,
+        "29"
+    );
     template.status.as_mut().unwrap().amis[0].requirements[0].values =
         Some(vec![ARCH_ARM64.into()]);
     assert!(resolve(&template).is_empty());

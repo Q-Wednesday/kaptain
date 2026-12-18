@@ -28,7 +28,7 @@ pub(crate) struct ResolvedTemplate {
     version: Option<String>,
     specs: Weak<InstanceTypes>,
     prices: Weak<pricing::SpotPrices>,
-    pub(crate) types: Vec<InstanceType>,
+    pub(crate) types: Arc<[InstanceType]>,
 }
 
 impl InstanceTypeCatalog {
@@ -55,7 +55,7 @@ impl InstanceTypeCatalog {
             version: version.clone(),
             specs,
             prices,
-            types: self.candidates(template, &disks),
+            types: self.candidates(template, &disks).into(),
         };
         let types = &entry.types;
         tracing::debug!(

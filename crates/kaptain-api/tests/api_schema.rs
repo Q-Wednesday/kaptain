@@ -206,6 +206,16 @@ fn reserved_instance_zone_and_count_follow_scope() {
 }
 
 #[test]
+fn pool_reserves_kaptain_labels_only_on_provisioned_nodes() {
+    let crd = NodePool::crd();
+    let mut pool = sample::<NodePool>(POOL);
+    pool["spec"]["node"]["labels"] = json!({"kaptain.sh.example/team": "platform"});
+    assert!(accepts::<NodePoolSpec>(&crd, &pool));
+    pool["spec"]["node"]["labels"]["kaptain.sh/custom"] = json!("value");
+    assert!(!accepts::<NodePoolSpec>(&crd, &pool));
+}
+
+#[test]
 fn pool_accepts_inclusive_integer_bounds() {
     let mut pool = sample::<NodePool>(POOL);
     pool["spec"]["requirements"] = json!([

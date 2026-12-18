@@ -16,11 +16,13 @@ aws-config.workspace = true
 aws-sdk-ec2.workspace = true
 aws-sdk-iam = "1"
 aws-sdk-ssm = "1"
+bigdecimal = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 const_format = "0.2"
 futures-util = "0.3"
 http = "1"
 k8s-openapi.workspace = true
+k8s-quantity = { version = "0.10", features = ["k8s-openapi"] }
 kaptain-api.workspace = true
 kube = { workspace = true, features = ["client", "unstable-runtime", "rustls-tls"] }
 num-bigint = "0.4"
