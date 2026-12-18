@@ -18,7 +18,7 @@ use kaptain_api::v1alpha1::node_pool::{PoolLimits, RequirementOperator};
 
 use super::*;
 use crate::labels::{ARCH_AMD64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_TYPE};
-use crate::providers::instance_type::{Capacity, HourlyPrice, RESOURCE_CPU, ResourceList};
+use crate::providers::instance_type::{Capacity, HourlyPrice, RESOURCE_CPU, RESOURCE_PODS};
 use crate::scheduling::{BatchMatches, Eligibility};
 
 fn pool() -> NodePool {
@@ -35,7 +35,7 @@ fn machines() -> Arc<[InstanceType]> {
         ]
         .into(),
         capacity: Capacity::new(2, 7680),
-        allocatable: ResourceList::new(),
+        allocatable: [(RESOURCE_PODS.into(), 1)].into(),
         offerings: vec![
             Offering {
                 zone: "us-east-1a".into(),

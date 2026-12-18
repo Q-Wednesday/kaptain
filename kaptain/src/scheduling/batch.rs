@@ -12,27 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Share static matches only within one batch and its immutable pool snapshot.
+//! Reuse label matches and resource fits within one batch and its immutable pool snapshot.
 
+mod cache;
+
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use bit_set::BitSet;
 use k8s_openapi::api::core::v1::PodSpec;
 
+use self::cache::{FitCache, Group};
 use super::constraints::{MatchResult, PodConstraints};
+use super::resources::{Fit, Requests};
 use super::{CHECKS_PER_YIELD, Eligibility, OfferingIndex, PoolView};
 
 pub(crate) struct BatchMatches<'a> {
     pools: &'a [PoolView<'a>],
-    cache: HashMap<PodConstraints<'a>, PodMatches>,
-    budget: usize,
+    groups: HashMap<PodConstraints<'a>, Group<'a>>,
+    fits: Vec<FitCache<'a>>,
     stats: MatchStats,
 }
 
 #[derive(Default)]
 pub(crate) struct MatchStats {
+    budget: usize,
+    pub(crate) fit_scans: usize,
+    pub(crate) invalid_requests: usize,
     pub(crate) cache_bytes: usize,
     pub(crate) hits: usize,
     pub(crate) fallbacks: usize,
@@ -44,11 +51,11 @@ pub(crate) struct MatchStats {
 pub(crate) struct PodMatches {
     /// Upper bound for every candidate after accounting for this pod's dynamic constraints.
     pub(crate) eligibility: Eligibility,
-    /// Sparse (pool index, static matches) pairs. IDs refer to the pool's offering order.
+    /// Sparse (pool index, matches) pairs. IDs refer to the pool's offering order.
     pub(super) pools: Arc<[(usize, PoolMatch)]>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum PoolMatch {
     All,
     Indexed(BitSet),
@@ -62,9 +69,12 @@ impl<'a> BatchMatches<'a> {
     pub(crate) fn new(pools: &'a [PoolView<'a>], budget: usize) -> Self {
         Self {
             pools,
-            cache: HashMap::new(),
-            budget,
-            stats: MatchStats::default(),
+            groups: HashMap::new(),
+            fits: (0..pools.len()).map(|_| FitCache::default()).collect(),
+            stats: MatchStats {
+                budget,
+                ..Default::default()
+            },
         }
     }
 
@@ -73,33 +83,25 @@ impl<'a> BatchMatches<'a> {
     }
 
     pub(crate) fn cached_groups(&self) -> usize {
-        self.cache.len()
+        self.groups.len()
     }
 
     pub(crate) async fn match_pod(&mut self, spec: &'a PodSpec) -> PodMatches {
         // Long runs of cache hits must also cooperate with the controller runtime.
         tokio::task::consume_budget().await;
-        let mut result = match self.cache.entry(PodConstraints::new(spec)) {
-            Entry::Occupied(entry) => {
-                self.stats.hits += 1;
-                entry.get().clone()
-            }
-            Entry::Vacant(entry) => {
-                let result = PodMatches::scan(entry.key(), self.pools, &mut self.stats).await;
-                // Budget retained keys and results, including empty results. Borrowed strings
-                // and the shared pool snapshot are already owned by the caller.
-                let bytes = size_of::<(PodConstraints<'_>, PodMatches)>()
-                    + entry.key().heap_bytes()
-                    + result.heap_bytes();
-                if bytes <= self.budget - self.stats.cache_bytes {
-                    self.stats.cache_bytes += bytes;
-                    entry.insert(result.clone());
-                } else {
-                    self.stats.fallbacks += 1;
+        let requests = match Requests::from_pod(spec) {
+            Ok(requests) => requests,
+            Err(error) => {
+                self.stats.invalid_requests += 1;
+                if self.stats.invalid_requests == 1 {
+                    tracing::debug!(%error, "Invalid Pod resource request in batch");
                 }
-                result
+                return PodMatches::from_pools(Vec::new());
             }
         };
+        let mut result = self
+            .match_requests(PodConstraints::new(spec), requests)
+            .await;
         result.eligibility = result.eligibility.for_pod(spec);
         result
     }
@@ -111,25 +113,53 @@ impl PodMatches {
         pools: &[PoolView<'_>],
         stats: &mut MatchStats,
     ) -> Self {
-        let mut eligibility = Eligibility::Rejected;
         let mut results = Vec::new();
         for (index, &pool) in pools.iter().enumerate() {
             tokio::task::consume_budget().await;
             if let Some(result) = PoolMatch::select(pool, constraints, stats).await {
-                let state = match &result {
-                    PoolMatch::Selected { matched, .. } if matched.is_empty() => {
-                        Eligibility::Deferred
-                    }
-                    _ => Eligibility::Matched,
-                };
-                eligibility = eligibility.max(state);
                 results.push((index, result));
             }
         }
+        Self::from_pools(results)
+    }
+
+    fn from_pools(results: Vec<(usize, PoolMatch)>) -> Self {
+        let eligibility = results
+            .iter()
+            .map(|(_, result)| match result {
+                PoolMatch::Selected { matched, .. } if matched.is_empty() => Eligibility::Deferred,
+                _ => Eligibility::Matched,
+            })
+            .max()
+            .unwrap_or(Eligibility::Rejected);
         Self {
             eligibility,
             pools: results.into(),
         }
+    }
+
+    async fn filter<'a>(
+        &self,
+        requests: &Requests<'a>,
+        pools: &[PoolView<'_>],
+        fits: &mut [FitCache<'a>],
+        stats: &mut MatchStats,
+    ) -> Self {
+        let mut filtered = None;
+        for (pos, (index, selection)) in self.pools.iter().enumerate() {
+            let result = selection
+                .fit(pools[*index], requests, &mut fits[*index], stats)
+                .await;
+            // Copy the shared prefix only when an offering actually changes.
+            if filtered.is_none() && matches!(result, Some(Cow::Borrowed(_))) {
+                continue;
+            }
+            let results = filtered.get_or_insert_with(|| self.pools[..pos].to_vec());
+            if let Some(result) = result {
+                results.push((*index, result.into_owned()));
+            }
+        }
+        filtered.map_or_else(|| self.clone(), Self::from_pools)
     }
 
     fn heap_bytes(&self) -> usize {
@@ -148,6 +178,61 @@ impl PodMatches {
 }
 
 impl PoolMatch {
+    async fn fit<'a>(
+        &self,
+        pool: PoolView<'_>,
+        requests: &Requests<'a>,
+        cache: &mut FitCache<'a>,
+        stats: &mut MatchStats,
+    ) -> Option<Cow<'_, Self>> {
+        let Self::Selected { matched, deferred } = self else {
+            return cache.apply(pool, requests, self, stats).await;
+        };
+        // Sparse matches already identify the only offerings worth checking.
+        let mut accepted = Vec::new();
+        let mut pending = Vec::new();
+        for (i, &id) in matched.iter().chain(deferred).enumerate() {
+            if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {
+                tokio::task::yield_now().await;
+            }
+            let machine = &pool.types[pool.indices[id].0];
+            match requests.fits(&machine.allocatable) {
+                Eligibility::Rejected => {}
+                Eligibility::Matched if i < matched.len() => accepted.push(id),
+                _ => pending.push(id),
+            }
+        }
+        if accepted.len() == matched.len() && pending.len() == deferred.len() {
+            return Some(Cow::Borrowed(self));
+        }
+        pending.sort_unstable();
+        Self::selected(accepted, pending).map(Cow::Owned)
+    }
+
+    fn intersect(&self, fit: &Fit, count: usize) -> Option<Cow<'_, Self>> {
+        if fit.possible.len() == count && fit.deferred.is_empty() {
+            return Some(Cow::Borrowed(self));
+        }
+        let mut mask = fit.possible.clone();
+        if let Self::Indexed(labels) = self {
+            mask.intersect_with(labels);
+        }
+        if mask.is_empty() {
+            return None;
+        }
+        if fit.deferred.is_empty() || mask.is_disjoint(&fit.deferred) {
+            return Some(Cow::Owned(Self::Indexed(mask)));
+        }
+        let deferred = mask.intersection(&fit.deferred).collect();
+        mask.difference_with(&fit.deferred);
+        Self::selected(mask.iter().collect(), deferred).map(Cow::Owned)
+    }
+
+    fn selected(matched: Vec<usize>, deferred: Vec<usize>) -> Option<Self> {
+        (!matched.is_empty() || !deferred.is_empty())
+            .then_some(Self::Selected { matched, deferred })
+    }
+
     async fn select(
         pool: PoolView<'_>,
         constraints: &PodConstraints<'_>,
@@ -166,9 +251,16 @@ impl PoolMatch {
             return Self::check_ids(pool, &constraints, ids.iter().copied(), stats).await;
         }
         match constraints.narrow(index, count) {
-            MatchResult::Exact(mask) if mask.is_empty() => None,
-            MatchResult::Exact(mask) if mask.len() == count => Some(Self::All),
-            MatchResult::Exact(mask) => Some(Self::Indexed(mask)),
+            MatchResult::Exact(mask) => match mask.len() {
+                0 => None,
+                n if n == count => Some(Self::All),
+                // A rare label can also yield a short list. Store IDs when they fit
+                // in the space of the bitmap and skip the full capacity scan.
+                n if n <= count / usize::BITS as usize => {
+                    Self::selected(mask.iter().collect(), Vec::new())
+                }
+                _ => Some(Self::Indexed(mask)),
+            },
             MatchResult::NeedsCheck(mask) => {
                 Self::check_ids(pool, &constraints, mask.iter(), stats).await
             }
@@ -196,10 +288,8 @@ impl PoolMatch {
         }
         if matched.len() == pool.indices.len() {
             Some(Self::All)
-        } else if matched.is_empty() && deferred.is_empty() {
-            None
         } else {
-            Some(Self::Selected { matched, deferred })
+            Self::selected(matched, deferred)
         }
     }
 }
