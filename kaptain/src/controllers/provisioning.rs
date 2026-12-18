@@ -25,21 +25,23 @@ use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client};
 use tokio::sync::mpsc;
 
+use super::instance_type::Candidates;
 use crate::runtime::{Manager, SharedStore};
 
 const TRIGGER_BUFFER: usize = 128;
 
-pub(super) fn register(manager: &mut Manager, kube_client: Client) {
+pub(super) fn register(manager: &mut Manager, kube_client: Client, candidates: Candidates) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
     let pod_store = pod::register(manager, kube_client.clone(), tx);
     let node_instance_store = manager.store(&Api::<NodeInstance>::all(kube_client));
-    manager.add(run(rx, pod_store, node_instance_store));
+    manager.add(run(rx, pod_store, node_instance_store, candidates));
 }
 
 async fn run(
     mut rx: mpsc::Receiver<ObjectRef<Pod>>,
     pod_store: SharedStore<Pod>,
     node_instance_store: SharedStore<NodeInstance>,
+    mut candidates: Candidates,
 ) {
     while let Some(batch) = batcher::next(&mut rx).await {
         let Ok(instances) = node_instance_store.ready().await else {
@@ -54,9 +56,21 @@ async fn run(
         if selection.pending.is_empty() && selection.nominated.is_empty() {
             continue;
         }
+        let templates = if selection.pending.is_empty() {
+            0
+        } else {
+            let Some(types) = candidates.resolve().await else {
+                tracing::debug!(
+                    "Deferring provisioning until instance type and template caches are ready"
+                );
+                continue;
+            };
+            types.len()
+        };
         tracing::debug!(
             pods = selection.pending.len(),
             nominated = selection.nominated.len(),
+            templates,
             "Provisioning batch ready"
         );
     }

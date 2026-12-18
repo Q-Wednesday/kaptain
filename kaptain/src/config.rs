@@ -16,7 +16,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
 /// Deployment-wide settings loaded from the mounted ConfigMap.
@@ -24,6 +25,13 @@ use thiserror::Error;
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     pub cloud_provider: CloudProvider,
+    /// VM memory overhead in basis points, configured as a percentage (e.g. "7.5%").
+    #[serde(
+        rename = "vmMemoryOverhead",
+        default = "default_vm_memory_overhead_bps",
+        deserialize_with = "parse_vm_memory_overhead"
+    )]
+    pub vm_memory_overhead_bps: u16,
 }
 
 /// Cloud implementations supported by this binary.
@@ -54,6 +62,25 @@ impl Config {
         })?;
         serde_saphyr::from_str(&contents).map_err(|error| ConfigError::Parse(Box::new(error)))
     }
+}
+
+pub(crate) fn default_vm_memory_overhead_bps() -> u16 {
+    750 // 7.5%
+}
+
+fn parse_vm_memory_overhead<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    let invalid = || D::Error::custom("vmMemoryOverhead must be a percentage from 0% to 99.99%");
+    let value = String::deserialize(deserializer)?;
+    let percent = value.strip_suffix('%').ok_or_else(invalid)?;
+    let (whole, fraction) = percent.split_once('.').unwrap_or((percent, "0"));
+    if !whole.starts_with(|c: char| c.is_ascii_digit()) || !(1..=2).contains(&fraction.len()) {
+        return Err(invalid());
+    }
+    format!("{whole}{fraction:0<2}")
+        .parse::<u16>()
+        .ok()
+        .filter(|&bps| bps < 10_000)
+        .ok_or_else(invalid)
 }
 
 #[cfg(test)]

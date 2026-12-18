@@ -1,2 +1,4 @@
 # Mount this file as /etc/kaptain/config.yaml using the kaptain-config ConfigMap.
 cloudProvider: aws
+# VM memory reserved before kubelet deductions. Defaults to 7.5%. Set to "0%" to disable.
+vmMemoryOverhead: "7.5%"

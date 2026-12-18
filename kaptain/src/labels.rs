@@ -17,3 +17,14 @@
 pub(crate) const LABEL_ARCH: &str = "kubernetes.io/arch";
 pub(crate) const ARCH_AMD64: &str = "amd64";
 pub(crate) const ARCH_ARM64: &str = "arm64";
+pub(crate) const LABEL_OS: &str = "kubernetes.io/os";
+pub(crate) const LABEL_REGION: &str = "topology.kubernetes.io/region";
+pub(crate) const LABEL_INSTANCE_TYPE: &str = "node.kubernetes.io/instance-type";
+pub(crate) const LABEL_INSTANCE_CPU: &str = "kaptain.sh/instance-cpu";
+pub(crate) const LABEL_INSTANCE_MEMORY: &str = "kaptain.sh/instance-memory";
+pub(crate) const LABEL_INSTANCE_GPU_COUNT: &str = "kaptain.sh/instance-gpu-count";
+pub(crate) const LABEL_INSTANCE_GPU_MANUFACTURER: &str = "kaptain.sh/instance-gpu-manufacturer";
+pub(crate) const LABEL_INSTANCE_FAMILY: &str = "kaptain.sh/instance-family";
+pub(crate) const LABEL_INSTANCE_SIZE: &str = "kaptain.sh/instance-size";
+pub(crate) const LABEL_INSTANCE_CATEGORY: &str = "kaptain.sh/instance-category";
+pub(crate) const LABEL_INSTANCE_GENERATION: &str = "kaptain.sh/instance-generation";

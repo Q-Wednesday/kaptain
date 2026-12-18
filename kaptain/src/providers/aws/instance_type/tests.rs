@@ -14,9 +14,42 @@
 
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_sdk_ec2::primitives::DateTime;
-use aws_sdk_ec2::types::{InstanceType, MemoryInfo, ProcessorInfo, SpotPrice, VCpuInfo};
+use aws_sdk_ec2::types::{
+    InstanceType, MemoryInfo, NetworkInfo, ProcessorInfo, SpotPrice, VCpuInfo,
+};
+use k8s_openapi::api::core::v1::NodeSelectorRequirement;
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kaptain_api::v1alpha1::aws_node_template::{AMI, AMIFamily, Subnet, VolumeType};
 
 use super::*;
+use crate::labels::{LABEL_ARCH, LABEL_REGION};
+use crate::providers::instance_type::{
+    RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
+};
+
+fn template(zones: &[&str]) -> AWSNodeTemplate {
+    let mut template: AWSNodeTemplate =
+        serde_saphyr::from_str(sample!("awsnodetemplate.yaml")).unwrap();
+    let status = template.status.get_or_insert_default();
+    status.subnets = zones
+        .iter()
+        .map(|zone| Subnet {
+            id: format!("subnet-{zone}"),
+            zone: (*zone).into(),
+        })
+        .collect();
+    status.amis.push(AMI {
+        id: "ami-test".into(),
+        name: None,
+        requirements: vec![NodeSelectorRequirement {
+            key: LABEL_ARCH.into(),
+            operator: "In".into(),
+            values: Some(vec![ARCH_AMD64.into()]),
+        }],
+    });
+    template
+}
 
 fn instance(name: &str, classes: &[UsageClassType]) -> InstanceTypeInfo {
     InstanceTypeInfo::builder()
@@ -28,6 +61,12 @@ fn instance(name: &str, classes: &[UsageClassType]) -> InstanceTypeInfo {
         )
         .v_cpu_info(VCpuInfo::builder().default_v_cpus(2).build())
         .memory_info(MemoryInfo::builder().size_in_mib(8192).build())
+        .network_info(
+            NetworkInfo::builder()
+                .maximum_network_interfaces(3)
+                .ipv4_addresses_per_interface(10)
+                .build(),
+        )
         .set_supported_usage_classes((!classes.is_empty()).then(|| classes.to_vec()))
         .build()
 }
@@ -79,25 +118,65 @@ async fn prices_only_supported_offerings_and_keeps_the_latest_quote_per_zone() {
         .await
         .unwrap();
     let catalog = provider.instance_types().await.unwrap();
-    assert_eq!(catalog.offerings().count(), 6);
+    let template = template(&["us-east-1a", "us-east-1b"]);
+    let types = catalog.resolve(&template, None).unwrap().types;
+    assert_eq!(types.len(), 2);
+    let offerings: Vec<_> = types.iter().flat_map(|t| &t.offerings).collect();
+    assert_eq!(offerings.len(), 6);
     assert!(
-        catalog
-            .offerings()
-            .filter(|(_, o)| o.capacity_type == CapacityType::OnDemand)
-            .all(|(_, o)| o.price.is_some())
+        offerings
+            .iter()
+            .filter(|o| o.capacity_type == CapacityType::OnDemand)
+            .all(|o| o.price.is_some())
     );
-    let prices: Vec<_> = catalog
-        .offerings()
-        .filter(|(_, o)| o.capacity_type == CapacityType::Spot)
-        .map(|(name, o)| (name, o.zone, o.price))
+    let prices: Vec<_> = offerings
+        .iter()
+        .filter(|o| o.capacity_type == CapacityType::Spot)
+        .map(|o| (o.zone.as_str(), o.price))
         .collect();
     assert_eq!(
         prices,
         [
-            ("m5.large", "us-east-1a".into(), Some(HourlyPrice(25_000))),
-            ("m5.large", "us-east-1b".into(), Some(HourlyPrice(30_000))),
+            ("us-east-1a", Some(HourlyPrice(25_000))),
+            ("us-east-1b", Some(HourlyPrice(30_000))),
         ]
     );
+}
+
+#[test]
+fn cached_candidates_follow_spot_prices_and_template_status() {
+    let (name, mut spec) =
+        InstanceSpec::from_ec2(&instance("m5.large", &[UsageClassType::Spot])).unwrap();
+    spec.zones.insert("test-a".into());
+    let mut catalog = InstanceTypeCatalog {
+        types: Arc::new(InstanceTypes::from([(name, spec)])),
+        ..InstanceTypeCatalog::new("us-east-1")
+    };
+    let mut template = template(&["test-a"]);
+    template.metadata.resource_version = Some("1".into());
+    let first = catalog.resolve(&template, None).unwrap();
+    assert_eq!(first.types[0].offerings[0].price, None);
+
+    let mut prices = pricing::SpotPrices::default();
+    prices.record(
+        SpotPrice::builder()
+            .instance_type(InstanceType::from("m5.large"))
+            .availability_zone("test-a")
+            .timestamp(DateTime::from_secs(1))
+            .spot_price("0.01")
+            .build(),
+    );
+    catalog.spot = Arc::new(prices);
+    let updated = catalog.resolve(&template, Some(first)).unwrap();
+    assert_eq!(
+        updated.types[0].offerings[0].price,
+        Some(HourlyPrice(10_000))
+    );
+
+    template.metadata.resource_version = Some("2".into());
+    template.status.as_mut().unwrap().subnets.clear();
+    let missing = catalog.resolve(&template, Some(updated)).unwrap();
+    assert!(missing.types.is_empty());
 }
 
 #[tokio::test]
@@ -114,16 +193,25 @@ async fn failed_refresh_keeps_the_last_snapshot_until_recovery() {
 
     refresh(zones("test-a")).await.unwrap();
     let first = provider.instance_types().await.unwrap();
-    assert_eq!(first.offerings().next().unwrap().1.price, None);
+    let mut template = template(&["test-a", "test-b"]);
+    template.metadata.resource_version = Some("1".into());
+    let entry = first.resolve(&template, None).unwrap();
+    assert_eq!(entry.types[0].offerings[0].price, None);
+    let previous = entry.types.as_ptr();
 
     assert!(refresh(Zones::new()).await.is_err());
     let cached = provider.instance_types().await.unwrap();
-    assert!(Arc::ptr_eq(&first.types, &cached.types));
+    let entry = cached.resolve(&template, Some(entry)).unwrap();
+    assert_eq!(entry.types.as_ptr(), previous);
 
     refresh(zones("test-b")).await.unwrap();
     let current = provider.instance_types().await.unwrap();
-    assert_eq!(current.offerings().next().unwrap().1.zone, "test-b");
-    assert_eq!(first.offerings().next().unwrap().1.zone, "test-a");
+    let entry = current.resolve(&template, Some(entry)).unwrap();
+    assert_eq!(entry.types[0].offerings[0].zone, "test-b");
+    assert_eq!(
+        first.resolve(&template, None).unwrap().types[0].offerings[0].zone,
+        "test-a"
+    );
 }
 
 #[test]
@@ -136,4 +224,72 @@ fn skips_unrelated_price_tables_and_preserves_usd_units() {
         Some(HourlyPrice(12_345))
     );
     assert!(pricing::on_demand(data, "absent").unwrap().is_empty());
+}
+
+#[test]
+fn configured_vm_overhead_is_applied_before_kubelet_reservations() {
+    let config: crate::Config =
+        serde_saphyr::from_str("cloudProvider: aws\nvmMemoryOverhead: '5.25%'").unwrap();
+    let mut provider = provider().with_vm_memory_overhead(config.vm_memory_overhead_bps);
+    let catalog = provider.instance_types.get_mut();
+    let (name, mut spec) =
+        InstanceSpec::from_ec2(&instance("m5.large", &[UsageClassType::OnDemand])).unwrap();
+    spec.zones.insert("test-a".into());
+    catalog.types = Arc::new(InstanceTypes::from([(name, spec)]));
+    let entry = catalog.resolve(&template(&["test-a"]), None).unwrap();
+    assert_eq!(entry.types[0].capacity[RESOURCE_MEMORY].0, "7761Mi");
+    assert_eq!(entry.types[0].allocatable[RESOURCE_MEMORY].0, "7087Mi");
+}
+
+#[test]
+fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() {
+    let (name, mut spec) =
+        InstanceSpec::from_ec2(&instance("m5.large", &[UsageClassType::OnDemand])).unwrap();
+    spec.zones = BTreeSet::from(["us-east-1a".into(), "us-east-1b".into()]);
+    let catalog = InstanceTypeCatalog {
+        types: Arc::new(InstanceTypes::from([(name, spec)])),
+        ..InstanceTypeCatalog::new("us-east-1")
+    };
+    let mut template = template(&["us-east-1b", "us-east-1b", "us-east-1c"]);
+    let resolve = |t: &AWSNodeTemplate| catalog.resolve(t, None).unwrap().types;
+    let types = resolve(&template);
+    assert_eq!(types.len(), 1);
+    let machine = &types[0];
+    assert_eq!(machine.labels[LABEL_REGION], "us-east-1");
+    assert_eq!(machine.offerings.len(), 1);
+    assert_eq!(machine.offerings[0].zone, "us-east-1b");
+    assert_eq!(machine.capacity[RESOURCE_PODS].0, "58");
+    assert_eq!(machine.capacity[RESOURCE_MEMORY].0, "7577Mi");
+    assert_eq!(machine.allocatable[RESOURCE_CPU].0, "1930m");
+    assert_eq!(machine.allocatable[RESOURCE_MEMORY].0, "6903Mi");
+    assert_eq!(machine.capacity[RESOURCE_EPHEMERAL_STORAGE].0, "40Gi");
+    assert_eq!(
+        machine.allocatable[RESOURCE_EPHEMERAL_STORAGE].0,
+        (35_i64 << 30).to_string()
+    );
+
+    // The same machine must fit with the same resources as an explicit maximum-size disk.
+    let mut capped = template.clone();
+    let ebs = &mut capped.spec.block_device_mappings[0].ebs;
+    ebs.volume_type = Some(VolumeType::Gp2);
+    ebs.volume_size_gib = Some(IntOrString::String("$VCPU * 10000".into()));
+    let machines = resolve(&capped);
+    assert_eq!(
+        machines[0].capacity[RESOURCE_EPHEMERAL_STORAGE].0,
+        "16384Gi"
+    );
+    capped.spec.block_device_mappings[0].ebs.volume_size_gib = Some(IntOrString::Int(16_384));
+    assert_eq!(machines, resolve(&capped));
+
+    template.spec.ami_family = AMIFamily::Bottlerocket;
+    template.spec.kubelet.as_mut().unwrap().max_pods = Some(20);
+    assert_eq!(
+        resolve(&template)[0].allocatable[RESOURCE_MEMORY].0,
+        "7002Mi"
+    );
+    template.spec.kubelet = None;
+    assert_eq!(resolve(&template)[0].capacity[RESOURCE_PODS].0, "29");
+    template.status.as_mut().unwrap().amis[0].requirements[0].values =
+        Some(vec![ARCH_ARM64.into()]);
+    assert!(resolve(&template).is_empty());
 }

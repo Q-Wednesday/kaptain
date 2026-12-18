@@ -27,7 +27,9 @@ use kaptain_api::v1alpha1::aws_node_template::{AMI, AMIFamily};
 use thiserror::Error;
 
 use super::{AWSProvider, filter, sdk_error_message};
-use crate::labels::{ARCH_AMD64, ARCH_ARM64, LABEL_ARCH};
+use crate::labels::{
+    ARCH_AMD64, ARCH_ARM64, LABEL_ARCH, LABEL_INSTANCE_GPU_COUNT, LABEL_INSTANCE_GPU_MANUFACTURER,
+};
 
 #[derive(Debug, Error)]
 pub(crate) enum AMIResolutionError {
@@ -57,6 +59,7 @@ impl AWSProvider {
         E: StdError + Send + Sync + 'static,
     {
         let terms = spec.ami_selector_terms.as_slice();
+        let mut variants = BTreeMap::new();
         let filters = if let [term] = terms
             && let (None, Some(alias)) = (&term.id, &term.alias)
         {
@@ -64,11 +67,16 @@ impl AWSProvider {
             let version = version
                 .await
                 .map_err(|error| AMIResolutionError::ClusterVersion(Box::new(error)))?;
-            let [x86, arm] = alias.paths(&version);
-            let (x86, arm) = tokio::try_join!(self.image_id(x86), self.image_id(arm))?;
-            image_filters([x86, arm])
+            for variant in [Variant::Standard, Variant::Nvidia] {
+                let [x86, arm] = alias.paths(&version, variant);
+                let (x86, arm) = tokio::try_join!(self.image_id(x86), self.image_id(arm))?;
+                for id in [x86, arm].into_iter().flatten() {
+                    variants.insert(id, variant);
+                }
+            }
+            image_filters(variants.keys().cloned())
         } else if !terms.is_empty() && terms.iter().all(|t| t.id.is_some() && t.alias.is_none()) {
-            image_filters(terms.iter().map(|term| term.id.clone()))
+            image_filters(terms.iter().filter_map(|term| term.id.clone()))
         } else {
             return Err(AMIResolutionError::InvalidSelector(
                 "specify a single alias or one or more AMI IDs",
@@ -87,7 +95,8 @@ impl AWSProvider {
         let mut images = BTreeMap::new();
         while let Some(result) = results.next().await {
             let image = result.map_err(|e| AMIResolutionError::DescribeImages(Box::new(e)))?;
-            if let Some(ami) = candidate(image)? {
+            let variant = image.image_id().and_then(|id| variants.get(id)).copied();
+            if let Some(ami) = candidate(image, variant)? {
                 images.insert(ami.id.clone(), ami);
             }
         }
@@ -102,8 +111,8 @@ impl AWSProvider {
 
 // An image-id filter skips absent IDs. Never query EC2 without IDs when
 // neither architecture has a published image.
-fn image_filters(ids: impl IntoIterator<Item = Option<String>>) -> Option<Vec<Filter>> {
-    let mut ids: Vec<_> = ids.into_iter().flatten().collect();
+fn image_filters(ids: impl IntoIterator<Item = String>) -> Option<Vec<Filter>> {
+    let mut ids: Vec<_> = ids.into_iter().collect();
     if ids.is_empty() {
         return None;
     }
@@ -155,6 +164,12 @@ fn parameter_id(
     Ok(Some(id))
 }
 
+#[derive(Clone, Copy)]
+enum Variant {
+    Standard,
+    Nvidia,
+}
+
 enum Alias<'a> {
     AL2023(&'a str),
     Bottlerocket(&'a str),
@@ -200,30 +215,34 @@ impl<'a> Alias<'a> {
         ))
     }
 
-    fn paths(&self, k8s: &str) -> [String; 2] {
-        [ArchitectureValues::X8664, ArchitectureValues::Arm64].map(|arch| self.path(k8s, arch))
-    }
-
-    fn path(&self, k8s: &str, arch: ArchitectureValues) -> String {
-        match self {
+    fn paths(&self, k8s: &str, variant: Variant) -> [String; 2] {
+        [ArchitectureValues::X8664, ArchitectureValues::Arm64].map(|arch| match self {
             Self::AL2023(release) => {
+                let variant = match variant {
+                    Variant::Standard => "standard",
+                    Variant::Nvidia => "nvidia",
+                };
                 let image = if *release == "latest" {
                     "recommended".to_owned()
                 } else {
-                    format!("amazon-eks-node-al2023-{arch}-standard-{k8s}-{release}")
+                    format!("amazon-eks-node-al2023-{arch}-{variant}-{k8s}-{release}")
                 };
                 format!(
-                    "/aws/service/eks/optimized-ami/{k8s}/amazon-linux-2023/{arch}/standard/{image}/image_id"
+                    "/aws/service/eks/optimized-ami/{k8s}/amazon-linux-2023/{arch}/{variant}/{image}/image_id"
                 )
             }
             Self::Bottlerocket(version) => {
-                format!("/aws/service/bottlerocket/aws-k8s-{k8s}/{arch}/{version}/image_id")
+                let suffix = match variant {
+                    Variant::Standard => "",
+                    Variant::Nvidia => "-nvidia",
+                };
+                format!("/aws/service/bottlerocket/aws-k8s-{k8s}{suffix}/{arch}/{version}/image_id")
             }
-        }
+        })
     }
 }
 
-fn candidate(image: Image) -> Result<Option<AMI>, AMIResolutionError> {
+fn candidate(image: Image, variant: Option<Variant>) -> Result<Option<AMI>, AMIResolutionError> {
     let arch = match image.architecture {
         Some(ArchitectureValues::X8664) => ARCH_AMD64,
         Some(ArchitectureValues::Arm64) => ARCH_ARM64,
@@ -241,14 +260,34 @@ fn candidate(image: Image) -> Result<Option<AMI>, AMIResolutionError> {
             .ok_or(AMIResolutionError::InvalidResponse(
                 "EC2 returned an AMI without an ID",
             ))?;
+    let mut requirements = vec![NodeSelectorRequirement {
+        key: LABEL_ARCH.into(),
+        operator: "In".into(),
+        values: Some(vec![arch.into()]),
+    }];
+    // Only SSM aliases identify the installed drivers. Explicit IDs are user-managed.
+    if let Some(variant) = variant {
+        requirements.push(NodeSelectorRequirement {
+            key: LABEL_INSTANCE_GPU_COUNT.into(),
+            operator: match variant {
+                Variant::Standard => "DoesNotExist",
+                Variant::Nvidia => "Exists",
+            }
+            .into(),
+            values: None,
+        });
+        if matches!(variant, Variant::Nvidia) {
+            requirements.push(NodeSelectorRequirement {
+                key: LABEL_INSTANCE_GPU_MANUFACTURER.into(),
+                operator: "In".into(),
+                values: Some(vec!["nvidia".into()]),
+            });
+        }
+    }
     Ok(Some(AMI {
         id,
         name: image.name.filter(|name| !name.is_empty()),
-        requirements: vec![NodeSelectorRequirement {
-            key: LABEL_ARCH.into(),
-            operator: "In".into(),
-            values: Some(vec![arch.into()]),
-        }],
+        requirements,
     }))
 }
 

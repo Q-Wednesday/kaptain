@@ -37,15 +37,22 @@ use crate::{CloudProvider, Config};
 /// Returns an error if cloud initialization or shutdown signal handling fails.
 pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Error>> {
     let mut manager = Manager::default();
-    provisioning::register(&mut manager, kube_client.clone());
-    let template_api = match config.cloud_provider {
+    let (template_api, candidates) = match config.cloud_provider {
         CloudProvider::AWS => {
-            let provider = Arc::new(AWSProvider::load().await?);
+            let provider = Arc::new(
+                AWSProvider::load()
+                    .await?
+                    .with_vm_memory_overhead(config.vm_memory_overhead_bps),
+            );
             tracing::info!(cloud_provider = "aws", "AWS clients initialized");
-            instance_type::register(&mut manager, provider.clone());
-            node_template::aws::register(&mut manager, kube_client.clone(), provider)
+            let template_api =
+                node_template::aws::register(&mut manager, kube_client.clone(), provider.clone());
+            let candidates =
+                instance_type::register(&mut manager, kube_client.clone(), &template_api, provider);
+            (template_api, candidates)
         }
     };
+    provisioning::register(&mut manager, kube_client.clone(), candidates);
     node_pool::register(&mut manager, kube_client, template_api);
     manager.run().await?;
     Ok(())
