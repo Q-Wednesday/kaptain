@@ -14,6 +14,8 @@
 
 use std::sync::Arc;
 
+use k8s_openapi::api::core::v1::Node;
+
 use super::batch::PoolMatch;
 use super::constraints::PodConstraints;
 use super::*;
@@ -136,6 +138,16 @@ affinity:
         scan(spec, "{}"),
         [(0, Eligibility::Deferred), (1, Eligibility::Matched)]
     );
+    // Registration resolves the field and label in the same affinity term.
+    let spec: PodSpec = serde_saphyr::from_str(spec).unwrap();
+    let constraints = PodConstraints::for_daemon(&spec);
+    let mut node: Node = serde_saphyr::from_str(
+        "metadata: {name: worker, labels: {kubernetes.io/arch: amd64, kubernetes.io/hostname: worker}}",
+    ).unwrap();
+    assert!(constraints.matches_node(&spec, &node));
+    node.metadata.name = Some("other".into());
+    assert!(!constraints.matches_node(&spec, &node));
+
     let pvc = r#"
 containers: []
 nodeSelector: {kubernetes.io/arch: arm64}

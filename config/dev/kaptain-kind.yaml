@@ -11,7 +11,7 @@ metadata:
   name: kaptain
 rules:
   - apiGroups: [""]
-    resources: ["pods"]
+    resources: ["nodes", "pods"]
     verbs: ["list", "watch"]
   - apiGroups: [apps]
     resources: ["daemonsets"]

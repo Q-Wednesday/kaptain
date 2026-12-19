@@ -17,10 +17,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::Resource;
+use k8s_openapi::api::apps::v1::DaemonSet;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::runtime::controller::Action;
-use kube::runtime::reflector::{ObjectRef, Store};
-use kube::runtime::watcher;
+use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client, ResourceExt};
 use tokio::sync::mpsc::Sender;
 
@@ -57,8 +58,8 @@ impl Reconciler for Controller {
         &self.pod_api
     }
 
-    fn watch_config(&self) -> watcher::Config {
-        watcher::Config::default().fields("spec.nodeName=")
+    fn should_enqueue(pod: &Pod) -> bool {
+        node_name(pod).is_none()
     }
 
     async fn reconcile(&self, pod: Arc<Pod>) -> Result<Action, kube::Error> {
@@ -77,18 +78,27 @@ impl Reconciler for Controller {
     }
 }
 
-fn provisionable(pod: &Pod) -> bool {
+pub(super) fn node_name(pod: &Pod) -> Option<&str> {
+    pod.spec
+        .as_ref()?
+        .node_name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+}
+
+pub(super) fn provisionable(pod: &Pod) -> bool {
     let (Some(spec), Some(status)) = (&pod.spec, &pod.status) else {
         return false;
     };
     if pod.metadata.deletion_timestamp.is_some()
-        || !matches!(spec.node_name.as_deref(), None | Some(""))
+        || node_name(pod).is_some()
         || !matches!(spec.scheduling_gates.as_deref(), None | Some([]))
         || !matches!(status.nominated_node_name.as_deref(), None | Some(""))
         || !matches!(status.phase.as_deref(), None | Some("Pending"))
         || pod.annotations().contains_key(MIRROR_POD)
         || pod.owner_references().iter().any(|owner| {
-            owner.controller == Some(true) && matches!(owner.kind.as_str(), "DaemonSet" | "Node")
+            owner.controller == Some(true)
+                && matches!(owner.kind.as_str(), DaemonSet::KIND | Node::KIND)
         })
     {
         return false;
@@ -99,9 +109,4 @@ fn provisionable(pod: &Pod) -> bool {
             && condition.status == STATUS_FALSE
             && condition.reason.as_deref() == Some("Unschedulable")
     })
-}
-
-/// Check the current pod at this namespace/name when the batch closes.
-pub(super) fn pending(store: &Store<Pod>, key: &ObjectRef<Pod>) -> Option<Arc<Pod>> {
-    store.get(key).filter(|pod| provisionable(pod))
 }

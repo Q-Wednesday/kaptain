@@ -15,19 +15,20 @@
 //! Collect unschedulable pods into batches for provisioning.
 
 mod batcher;
+mod capacity;
 mod nomination;
 mod pod;
 
-use std::sync::Arc;
 use std::time::Instant;
 
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client};
 use tokio::sync::mpsc;
 
+use self::capacity::{Capacity, PodRequests};
 use super::instance_type::{Candidates, ResolvedCandidates};
 use crate::runtime::{Manager, SharedStore};
 use crate::scheduling::{BatchMatches, Eligibility};
@@ -38,16 +39,19 @@ const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) fn register(manager: &mut Manager, kube_client: Client, candidates: Candidates) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
     let pod_store = pod::register(manager, kube_client.clone(), tx);
+    let nodes = manager.store(&Api::<Node>::all(kube_client.clone()));
     let node_instance_store = manager.store(&Api::<NodeInstance>::all(kube_client));
-    manager.add(run(rx, pod_store, node_instance_store, candidates));
+    manager.add(run(rx, pod_store, nodes, node_instance_store, candidates));
 }
 
 async fn run(
     mut rx: mpsc::Receiver<ObjectRef<Pod>>,
     pod_store: SharedStore<Pod>,
+    node_store: SharedStore<Node>,
     node_instance_store: SharedStore<NodeInstance>,
     mut candidates: Candidates,
 ) {
+    let mut requests = PodRequests::default();
     while let Some(batch) = batcher::next(&mut rx).await {
         let Ok(instances) = node_instance_store.ready().await else {
             tracing::debug!("Deferring provisioning until the NodeInstance cache is synchronized");
@@ -57,17 +61,37 @@ async fn run(
             tracing::debug!("Deferring provisioning until the Pod cache is synchronized");
             continue;
         };
-        let selection = nomination::select(pods, instances, batch, Timestamp::now());
-        if selection.pending.is_empty() && selection.nominated.is_empty() {
+        let Ok(nodes) = node_store.ready().await else {
+            tracing::debug!("Deferring provisioning until the Node cache is synchronized");
+            continue;
+        };
+        // Binding replaces the unbound pod in this snapshot, so it can never be charged twice.
+        let pods = pods.state();
+        let now = Timestamp::now();
+        let instances = instances.state();
+        let selection = nomination::select(&pods, &instances, batch, now);
+        if selection.pending.is_empty() && selection.nominated == 0 {
             continue;
         }
+        let Some(daemon_sets) = candidates.daemon_sets().await else {
+            tracing::debug!("Deferring provisioning until the DaemonSet cache is synchronized");
+            continue;
+        };
+        let nodes = nodes.state();
+        let capacity = Capacity::snapshot(
+            &nodes,
+            &instances,
+            &selection,
+            now,
+            &daemon_sets,
+            &mut requests,
+        )
+        .await;
         let (templates, pools, offerings) = if selection.pending.is_empty() {
             (0, 0, 0)
         } else {
-            let Some(resolved) = candidates.resolve().await else {
-                tracing::debug!(
-                    "Deferring provisioning until candidate and DaemonSet caches are ready"
-                );
+            let Some(resolved) = candidates.resolve(&capacity.pools, daemon_sets).await else {
+                tracing::debug!("Deferring provisioning until candidate caches are ready");
                 continue;
             };
             if tracing::enabled!(tracing::Level::DEBUG) {
@@ -84,7 +108,11 @@ async fn run(
         };
         tracing::debug!(
             pods = selection.pending.len(),
-            nominated = selection.nominated.len(),
+            nominated = selection.nominated,
+            ready_nodes = capacity.nodes.len(),
+            node_free = ?capacity::total_free(&capacity.nodes),
+            in_flight = capacity.in_flight.len(),
+            in_flight_free = ?capacity::total_free(&capacity.in_flight),
             templates,
             pools,
             offerings,
@@ -93,7 +121,7 @@ async fn run(
     }
 }
 
-async fn report_matches(pods: &[Arc<Pod>], resolved: &ResolvedCandidates) {
+async fn report_matches(pods: &[&Pod], resolved: &ResolvedCandidates) {
     let start = Instant::now();
     let pools: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
     let mut batch = BatchMatches::new(&pools, MATCH_CACHE_BYTES);

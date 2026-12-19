@@ -17,12 +17,14 @@
 use std::borrow::Cow;
 
 use bit_set::BitSet;
-use k8s_openapi::api::core::v1::{NodeSelectorTerm, PodSpec, Taint};
+use k8s_openapi::api::core::v1::{Node, NodeSelectorRequirement, NodeSelectorTerm, PodSpec, Taint};
+use kube::ResourceExt;
 
 use super::requirements::{self, EXISTS, IN, NOT_IN};
 use super::{Eligibility, OfferingIndex, PoolView};
 use crate::labels::LABEL_HOSTNAME;
 
+const NODE_NAME_FIELD: &str = "metadata.name";
 const NO_SCHEDULE: &str = "NoSchedule";
 const NO_EXECUTE: &str = "NoExecute";
 const EQUAL: &str = "Equal";
@@ -71,22 +73,8 @@ impl<'a> PodConstraints<'a> {
             .filter(|(k, _)| k.as_str() != LABEL_HOSTNAME)
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let required = spec
-            .affinity
-            .as_ref()
-            .and_then(|a| a.node_affinity.as_ref())
-            .and_then(|a| {
-                a.required_during_scheduling_ignored_during_execution
-                    .as_ref()
-            })
-            .map(|selector| {
-                sorted_unique(
-                    selector
-                        .node_selector_terms
-                        .iter()
-                        .filter_map(Term::from_selector),
-                )
-            });
+        let required = required_terms(spec)
+            .map(|terms| sorted_unique(terms.iter().filter_map(Term::from_selector)));
         let tolerations = sorted_unique(spec.tolerations.iter().flatten().filter_map(|t| {
             let effect = t.effect.as_deref().unwrap_or_default();
             if !matches!(effect, "" | NO_SCHEDULE | NO_EXECUTE) {
@@ -241,6 +229,27 @@ impl<'a> PodConstraints<'a> {
         }
     }
 
+    /// Use the original selectors on a real node. The offering index omits hostname and fields.
+    pub(super) fn matches_node(&self, spec: &PodSpec, node: &Node) -> bool {
+        let name = spec.node_name.as_deref().unwrap_or_default();
+        let labels = node.labels();
+        let taints = node
+            .spec
+            .as_ref()
+            .and_then(|s| s.taints.as_deref())
+            .unwrap_or_default();
+
+        (name.is_empty() || node.metadata.name.as_deref() == Some(name))
+            && spec
+                .node_selector
+                .iter()
+                .flatten()
+                .all(|(k, v)| labels.get(k) == Some(v))
+            && taints.iter().all(|t| self.tolerates(t))
+            && required_terms(spec)
+                .is_none_or(|terms| terms.iter().any(|term| matches_term(term, node)))
+    }
+
     fn tolerates(&self, taint: &Taint) -> bool {
         if !matches!(taint.effect.as_str(), NO_SCHEDULE | NO_EXECUTE) {
             return true;
@@ -304,6 +313,30 @@ impl<'a> PodConstraints<'a> {
         }
         total
     }
+}
+
+fn required_terms(spec: &PodSpec) -> Option<&[NodeSelectorTerm]> {
+    let affinity = spec.affinity.as_ref()?.node_affinity.as_ref()?;
+    let required = affinity
+        .required_during_scheduling_ignored_during_execution
+        .as_ref()?;
+    Some(&required.node_selector_terms)
+}
+
+fn matches_term(term: &NodeSelectorTerm, node: &Node) -> bool {
+    let expressions = term.match_expressions.as_deref().unwrap_or_default();
+    let fields = term.match_fields.as_deref().unwrap_or_default();
+    let matches = |r: &NodeSelectorRequirement, value: Option<&str>| {
+        requirements::matches(&r.operator, r.values.as_deref().unwrap_or_default(), value)
+    };
+
+    !(expressions.is_empty() && fields.is_empty())
+        && expressions
+            .iter()
+            .all(|r| matches(r, node.labels().get(&r.key).map(String::as_str)))
+        && fields
+            .iter()
+            .all(|r| r.key == NODE_NAME_FIELD && matches(r, node.metadata.name.as_deref()))
 }
 
 impl<'a> Term<'a> {
