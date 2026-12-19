@@ -26,6 +26,12 @@ fn pool() -> NodePool {
     serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap()
 }
 
+fn budget(pool: &NodePool) -> PoolBudget {
+    PoolResources::default()
+        .remaining(pool.spec.limits.as_ref())
+        .unwrap()
+}
+
 fn machines() -> Arc<[InstanceType]> {
     let machine = InstanceType {
         name: "m6i.large".into(),
@@ -142,23 +148,14 @@ fn requirements_use_pool_labels_without_overriding_machine_properties() {
             values: vec![],
         });
     }
-    assert_eq!(
-        filter(&pool, &types, PoolResources::default())
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(filter(&pool, &types, budget(&pool)).unwrap().len(), 1);
     pool.spec
         .node
         .as_mut()
         .unwrap()
         .labels
         .insert(LABEL_ARCH.into(), "arm64".into());
-    assert!(
-        filter(&pool, &types, PoolResources::default())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(filter(&pool, &types, budget(&pool)).unwrap().is_empty());
 }
 
 #[test]
@@ -179,9 +176,7 @@ fn numeric_requirements_distinguish_strict_and_inclusive_bounds() {
             values: vec![bound.into()],
         }];
         assert_eq!(
-            !filter(&pool, &types, PoolResources::default())
-                .unwrap()
-                .is_empty(),
+            !filter(&pool, &types, budget(&pool)).unwrap().is_empty(),
             fits,
             "{:?}",
             pool.spec.requirements
@@ -207,9 +202,7 @@ fn pool_limits_compare_whole_machine_capacity_across_quantity_units() {
             memory: Some(Quantity(memory.into())),
         });
         assert_eq!(
-            !filter(&pool, &types, PoolResources::default())
-                .unwrap()
-                .is_empty(),
+            !filter(&pool, &types, budget(&pool)).unwrap().is_empty(),
             fits,
             "{nodes} {cpu} {memory}"
         );
@@ -224,7 +217,7 @@ fn invalid_limits_and_reserved_labels_are_reported() {
         ..Default::default()
     });
     assert!(matches!(
-        filter(&pool, &[], PoolResources::default()),
+        PoolResources::default().remaining(pool.spec.limits.as_ref()),
         Err(PoolError::InvalidLimit {
             resource: RESOURCE_CPU,
             ..
@@ -238,7 +231,7 @@ fn invalid_limits_and_reserved_labels_are_reported() {
         .labels
         .insert(LABEL_CAPACITY_TYPE.into(), "spot".into());
     assert!(matches!(
-        filter(&pool, &[], PoolResources::default()),
+        filter(&pool, &[], PoolBudget::default()),
         Err(PoolError::ReservedLabel(_))
     ));
 }
@@ -264,6 +257,7 @@ async fn offering_index_follows_the_filtered_pool_snapshot() {
     usage.charge(None, None);
     let cached = PoolCandidates::resolve(pool.clone(), types.clone(), Some(first), usage);
     assert!(cached.index.initialized());
+    assert_eq!(cached.view().budget.nodes, 1);
 
     let mut replacement = types[0].clone();
     replacement.name = "m6a.large".into();

@@ -18,6 +18,7 @@ mod batch;
 mod constraints;
 mod daemonset;
 mod index;
+mod packing;
 mod placement;
 pub(crate) mod requirements;
 pub(crate) mod resources;
@@ -29,6 +30,7 @@ use tokio::sync::OnceCell;
 pub(crate) use self::batch::BatchMatches;
 pub(crate) use self::daemonset::{DaemonOverhead, DaemonPod};
 pub(crate) use self::index::OfferingIndex;
+pub(crate) use self::packing::PoolBudget;
 pub(crate) use self::placement::{AntiAffinity, Demand, place};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{InstanceType, Offering};
@@ -48,6 +50,7 @@ pub(crate) enum Eligibility {
 #[derive(Clone, Copy)]
 pub(crate) struct PoolView<'a> {
     pub(crate) pool: &'a NodePool,
+    pub(crate) budget: PoolBudget,
     pub(crate) types: &'a [InstanceType],
     pub(crate) index: &'a OnceCell<OfferingIndex>,
     pub(crate) overhead: Option<&'a DaemonOverhead>,

@@ -14,7 +14,7 @@
 
 //! Required anti-affinity on resident pods also constrains incoming pods.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use k8s_openapi::api::core::v1::{Node, Pod, PodAffinityTerm};
 use kube::ResourceExt;
@@ -24,8 +24,21 @@ use crate::scheduling::Eligibility;
 
 #[derive(Default)]
 pub(crate) struct AntiAffinity {
+    label_keys: HashSet<String>,
     // topology key -> domain value -> resident pod rules
     domains: HashMap<String, HashMap<String, Vec<Rule>>>,
+}
+
+#[derive(Clone, Default, Eq, Hash, PartialEq)]
+pub(in crate::scheduling) struct PodScope<'a> {
+    namespace: Option<&'a str>,
+    labels: Vec<(&'a str, &'a str)>,
+}
+
+impl PodScope<'_> {
+    pub(in crate::scheduling) fn heap_bytes(&self) -> usize {
+        self.labels.capacity() * size_of::<(&str, &str)>()
+    }
 }
 
 struct Rule {
@@ -45,13 +58,21 @@ impl AntiAffinity {
             };
             let mut selector = Selector::try_from(labels.clone());
             if let Ok(selector) = &mut selector {
+                if let Some(keys) = &labels.match_labels {
+                    self.label_keys.extend(keys.keys().cloned());
+                }
+                for expr in labels.match_expressions.iter().flatten() {
+                    self.label_keys.insert(expr.key.clone());
+                }
                 for key in term.match_label_keys.iter().flatten() {
                     if let Some(value) = owner.labels().get(key) {
+                        self.label_keys.insert(key.clone());
                         selector.extend(Expression::Equal(key.clone(), value.clone()));
                     }
                 }
                 for key in term.mismatch_label_keys.iter().flatten() {
                     if let Some(value) = owner.labels().get(key) {
+                        self.label_keys.insert(key.clone());
                         selector.extend(Expression::NotEqual(key.clone(), value.clone()));
                     }
                 }
@@ -77,8 +98,25 @@ impl AntiAffinity {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(in crate::scheduling) fn is_empty(&self) -> bool {
         self.domains.is_empty()
+    }
+
+    // Only labels read by resident selectors can change placement for the same demand.
+    pub(in crate::scheduling) fn scope<'a>(&self, pod: &'a Pod) -> PodScope<'a> {
+        if self.is_empty() {
+            return PodScope::default();
+        }
+        let labels = pod
+            .labels()
+            .iter()
+            .filter(|(key, _)| self.label_keys.contains(*key))
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        PodScope {
+            namespace: pod.metadata.namespace.as_deref(),
+            labels,
+        }
     }
 
     pub(super) fn check(
@@ -87,9 +125,18 @@ impl AntiAffinity {
         labels: &BTreeMap<String, String>,
         launching: bool,
     ) -> Eligibility {
+        self.evaluate(pod, |key| labels.get(key).map(String::as_str), launching)
+    }
+
+    pub(in crate::scheduling) fn evaluate<'a>(
+        &self,
+        pod: &Pod,
+        label: impl Fn(&str) -> Option<&'a str>,
+        launching: bool,
+    ) -> Eligibility {
         let mut state = Eligibility::Matched;
         for (key, domains) in &self.domains {
-            if let Some(value) = labels.get(key) {
+            if let Some(value) = label(key) {
                 for rule in domains.get(value).into_iter().flatten() {
                     state = state.min(rule.check(pod));
                 }

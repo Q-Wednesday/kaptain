@@ -28,7 +28,7 @@ pub(crate) use self::limits::PoolResources;
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{CapacityType, InstanceType, Offering};
 use crate::scheduling::requirements::satisfies;
-use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, PoolView};
+use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, PoolBudget, PoolView};
 
 #[derive(Debug, Error)]
 enum PoolError {
@@ -79,7 +79,7 @@ impl<'a> DaemonSets<'a> {
 
 pub(crate) struct PoolCandidates {
     pool: Arc<NodePool>,
-    usage: PoolResources,
+    budget: PoolBudget,
     types: Arc<[InstanceType]>,
     // Each index pair addresses one actual (machine, offering) in this snapshot.
     matches: Vec<(usize, usize)>,
@@ -97,16 +97,22 @@ impl PoolCandidates {
     ) -> Self {
         // The reflector replaces a pool on update. A template or catalog refresh
         // replaces the shared types, including when only Spot prices change.
-        if let Some(entry) = cached
+        let budget = usage.remaining(pool.spec.limits.as_ref());
+        if let Some(mut entry) = cached
             && Arc::ptr_eq(&entry.pool, &pool)
             && Arc::ptr_eq(&entry.types, &types)
-            && entry.usage.equivalent(usage, pool.spec.limits.as_ref())
+            && let Ok(remaining) = &budget
+            && entry.budget.equivalent(*remaining)
         {
+            // The same offering index can survive a change in the remaining node count.
+            entry.budget = *remaining;
             return entry;
         }
-        let matches = filter(&pool, &types, usage).unwrap_or_else(|error| {
+        let (budget, matches) = budget.and_then(|budget| {
+            filter(&pool, &types, budget).map(|matches| (budget, matches))
+        }).unwrap_or_else(|error| {
             tracing::warn!(pool = pool.metadata.name.as_deref(), %error, "Skipping invalid NodePool");
-            Vec::new()
+            Default::default()
         });
         tracing::debug!(
             pool = pool.metadata.name.as_deref(),
@@ -116,7 +122,7 @@ impl PoolCandidates {
         );
         Self {
             pool,
-            usage,
+            budget,
             types,
             matches,
             index: OnceCell::new(),
@@ -133,6 +139,7 @@ impl PoolCandidates {
     pub(crate) fn view(&self) -> PoolView<'_> {
         PoolView {
             pool: &self.pool,
+            budget: self.budget,
             types: &self.types,
             indices: &self.matches,
             index: &self.index,
@@ -148,7 +155,7 @@ impl PoolCandidates {
 fn filter(
     pool: &NodePool,
     types: &[InstanceType],
-    usage: PoolResources,
+    budget: PoolBudget,
 ) -> Result<Vec<(usize, usize)>, PoolError> {
     let spec = &pool.spec;
     let labels = spec.node.as_ref().map(|node| &node.labels);
@@ -158,11 +165,6 @@ fn filter(
     {
         return Err(PoolError::ReservedLabel(key.clone()));
     }
-    let limits = spec
-        .limits
-        .as_ref()
-        .map(|limits| PoolResources::remaining(limits, usage))
-        .transpose()?;
     let (offering_rules, type_rules): (Vec<_>, Vec<_>) = spec
         .requirements
         .iter()
@@ -171,11 +173,7 @@ fn filter(
     let zone = labels.and_then(|l| l.get(LABEL_ZONE));
     let mut matches = Vec::new();
     for (i, machine) in types.iter().enumerate() {
-        if limits
-            .as_ref()
-            .is_some_and(|l| !l.allows(&machine.capacity))
-            || !matches_machine(pool, machine, &type_rules)
-        {
+        if !budget.allows(&machine.capacity) || !matches_machine(pool, machine, &type_rules) {
             continue;
         }
         for (j, offering) in machine.offerings.iter().enumerate() {
