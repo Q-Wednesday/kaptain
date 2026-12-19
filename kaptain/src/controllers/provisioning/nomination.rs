@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Resolve in-flight NodeInstance nominations from the local cache once per batch.
+//! Resolve in-flight NodeInstance nominations from a single cache snapshot.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use crate::controllers::conditions::{
     FAILED, INITIALIZED, READY, RELEASED, STATUS_TRUE, condition_status,
 };
 
-const NOMINATED_PODS: &str = "kaptain.sh/nominated-pods";
+pub(super) const NOMINATED_PODS: &str = "kaptain.sh/nominated-pods";
 const NOMINATION_TIMEOUT_SECONDS: i64 = 15 * 60;
 
 #[derive(Default)]
@@ -41,16 +41,24 @@ pub(super) struct Selection<'a> {
     reservations: HashMap<(&'a str, &'a str), Option<&'a str>>,
 }
 
+fn pod_key(pod: &Pod) -> Option<(&str, &str)> {
+    Some((
+        pod.metadata.namespace.as_deref()?,
+        pod.metadata.name.as_deref()?,
+    ))
+}
+
 impl Selection<'_> {
+    // Any active nomination blocks creation, even when no single node owns the charge.
+    pub(super) fn has_nomination(&self, pod: &Pod) -> bool {
+        pod_key(pod).is_some_and(|key| self.reservations.contains_key(&key))
+    }
+
     pub(super) fn reservation(&self, pod: &Pod) -> Option<&str> {
         if pod.metadata.deletion_timestamp.is_some() {
             return None;
         }
-        let key = (
-            pod.metadata.namespace.as_deref()?,
-            pod.metadata.name.as_deref()?,
-        );
-        self.reservations.get(&key).copied().flatten()
+        self.reservations.get(&pod_key(pod)?).copied().flatten()
     }
 }
 
@@ -60,34 +68,15 @@ pub(super) fn select<'a>(
     batch: Vec<ObjectRef<Pod>>,
     now: Timestamp,
 ) -> Selection<'a> {
-    let mut result = Selection {
-        pods,
-        ..Selection::default()
-    };
-    for instance in instances.iter().filter(|instance| in_flight(instance, now)) {
-        let Some(name) = instance.metadata.name.as_deref() else {
-            continue;
-        };
-        for key in nominated_pods(instance) {
-            // A competing nomination invalidates the reservation for this batch.
-            let slot = result.reservations.entry(key).or_insert(Some(name));
-            if *slot != Some(name) {
-                *slot = None;
-            }
-        }
-    }
-
+    let mut result = reservations(instances, now);
+    result.pods = pods;
     let unbound: HashMap<_, _> = pods
         .iter()
         .filter_map(|pod| {
             if pod::node_name(pod).is_some() {
                 return None;
             }
-            let key = (
-                pod.metadata.namespace.as_deref()?,
-                pod.metadata.name.as_deref()?,
-            );
-            Some((key, pod.as_ref()))
+            Some((pod_key(pod)?, pod.as_ref()))
         })
         .collect();
     for key in batch {
@@ -100,12 +89,30 @@ pub(super) fn select<'a>(
         if !pod::provisionable(pod) {
             continue;
         }
-        if result.reservation(pod).is_some() {
+        if result.has_nomination(pod) {
             result.nominated += 1;
         } else {
             result.pending.push(pod);
         }
     }
+    result
+}
+
+pub(super) fn reservations(instances: &[Arc<NodeInstance>], now: Timestamp) -> Selection<'_> {
+    let mut result = Selection::default();
+    for instance in instances.iter().filter(|instance| in_flight(instance, now)) {
+        let Some(name) = instance.metadata.name.as_deref() else {
+            continue;
+        };
+        for key in nominated_pods(instance) {
+            // Keep the key on conflicts, but do not charge a registered node arbitrarily.
+            let slot = result.reservations.entry(key).or_insert(Some(name));
+            if *slot != Some(name) {
+                *slot = None;
+            }
+        }
+    }
+
     result
 }
 
@@ -119,11 +126,16 @@ fn nominated_pods(instance: &NodeInstance) -> impl Iterator<Item = (&str, &str)>
 }
 
 pub(super) fn in_flight(instance: &NodeInstance, now: Timestamp) -> bool {
-    let Some(created) = &instance.metadata.creation_timestamp else {
-        return false;
-    };
+    // A local request with an uncertain POST has no server timestamp yet.
+    // Keep its nomination until the watch or a GET resolves the write.
     if instance.metadata.deletion_timestamp.is_some()
-        || now.as_second() - created.0.as_second() >= NOMINATION_TIMEOUT_SECONDS
+        || instance
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .is_some_and(|created| {
+                now.as_second() - created.0.as_second() >= NOMINATION_TIMEOUT_SECONDS
+            })
     {
         return false;
     }

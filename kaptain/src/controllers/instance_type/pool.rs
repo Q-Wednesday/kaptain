@@ -31,7 +31,7 @@ use crate::scheduling::requirements::satisfies;
 use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, PoolBudget, PoolView};
 
 #[derive(Debug, Error)]
-enum PoolError {
+pub(in crate::controllers) enum PoolError {
     #[error("spec.limits.{resource} is invalid ({source})")]
     InvalidLimit {
         resource: &'static str,

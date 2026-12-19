@@ -12,63 +12,78 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Collect unschedulable pods into batches for provisioning.
+//! Plan and submit NodeInstances for batches of unschedulable pods.
 
 mod batcher;
 mod capacity;
+mod node_instance;
 mod nomination;
 mod pod;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client};
 use tokio::sync::mpsc;
 
 use self::capacity::{Capacity, PodRequests};
+use self::node_instance::Pending;
 use super::instance_type::{Candidates, ResolvedCandidates};
 use crate::runtime::{Manager, SharedStore};
-use crate::scheduling::{AntiAffinity, BatchMatches, Demand, place};
+use crate::scheduling::{BatchMatches, Demand, place};
 
 const TRIGGER_BUFFER: usize = 128;
 const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
+struct Provisioner {
+    pods: SharedStore<Pod>,
+    nodes: SharedStore<Node>,
+    pools: SharedStore<NodePool>,
+    instances: SharedStore<NodeInstance>,
+    api: Api<NodeInstance>,
+    pending: HashMap<String, Pending>,
+}
+
 pub(super) fn register(manager: &mut Manager, kube_client: Client, candidates: Candidates) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
-    let pod_store = pod::register(manager, kube_client.clone(), tx);
-    let nodes = manager.store(&Api::<Node>::all(kube_client.clone()));
-    let node_instance_store = manager.store(&Api::<NodeInstance>::all(kube_client));
-    manager.add(run(rx, pod_store, nodes, node_instance_store, candidates));
+    let api = Api::all(kube_client.clone());
+    let provisioner = Provisioner {
+        pods: pod::register(manager, kube_client.clone(), tx),
+        nodes: manager.store(&Api::all(kube_client.clone())),
+        pools: manager.store(&Api::all(kube_client)),
+        instances: manager.store(&api),
+        api,
+        pending: HashMap::new(),
+    };
+    manager.add(run(rx, provisioner, candidates));
 }
 
 async fn run(
     mut rx: mpsc::Receiver<ObjectRef<Pod>>,
-    pod_store: SharedStore<Pod>,
-    node_store: SharedStore<Node>,
-    node_instance_store: SharedStore<NodeInstance>,
+    mut provisioner: Provisioner,
     mut candidates: Candidates,
 ) {
     let mut requests = PodRequests::default();
     while let Some(batch) = batcher::next(&mut rx).await {
-        let Ok(instances) = node_instance_store.ready().await else {
+        let Some(instances) = provisioner.instances().await else {
             tracing::debug!("Deferring provisioning until the NodeInstance cache is synchronized");
             continue;
         };
-        let Ok(pods) = pod_store.ready().await else {
+        let Ok(pods) = provisioner.pods.ready().await else {
             tracing::debug!("Deferring provisioning until the Pod cache is synchronized");
             continue;
         };
-        let Ok(nodes) = node_store.ready().await else {
+        let Ok(nodes) = provisioner.nodes.ready().await else {
             tracing::debug!("Deferring provisioning until the Node cache is synchronized");
             continue;
         };
         // Binding replaces the unbound pod in this snapshot, so it can never be charged twice.
         let pods = pods.state();
         let now = Timestamp::now();
-        let instances = instances.state();
         let selection = nomination::select(&pods, &instances, batch, now);
         if selection.pending.is_empty() && selection.nominated == 0 {
             continue;
@@ -105,7 +120,7 @@ async fn run(
                 tracing::debug!("Deferring provisioning until candidate caches are ready");
                 continue;
             };
-            plan_nodes(placement.unplaced, resolved, &capacity.anti_affinity).await;
+            plan_nodes(placement.unplaced, resolved, &capacity, &mut provisioner).await;
             let mut pools = 0;
             let mut offerings = 0;
             for pool in resolved.pools.values() {
@@ -138,12 +153,13 @@ async fn run(
 async fn plan_nodes(
     pods: Vec<(&Pod, Demand<'_>)>,
     resolved: &ResolvedCandidates,
-    anti_affinity: &AntiAffinity,
+    capacity: &Capacity,
+    provisioner: &mut Provisioner,
 ) {
     let start = Instant::now();
     let pools: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
     let mut batch = BatchMatches::new(&pools, MATCH_CACHE_BYTES);
-    let plan = batch.pack(pods, anti_affinity).await;
+    let plan = batch.pack(pods, &capacity.anti_affinity).await;
     let stats = batch.stats();
     tracing::debug!(
         planned_nodes = plan.nodes.len(),
@@ -160,6 +176,7 @@ async fn plan_nodes(
         elapsed_us = start.elapsed().as_micros(),
         "Planned new nodes for pending pods"
     );
+    provisioner.submit(&plan.nodes, &pools).await;
 }
 
 #[cfg(test)]

@@ -20,9 +20,11 @@ use std::sync::{Arc, Weak};
 use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Node, Pod, PodSpec};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::PowerState;
+use kaptain_api::v1alpha1::node_pool::RequirementOperator;
 use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 
@@ -30,8 +32,8 @@ use super::nomination::{Selection, has_condition, in_flight};
 use super::pod;
 use crate::controllers::conditions::{FAILED, READY, RELEASED, STATUS_TRUE};
 use crate::controllers::instance_type::PoolResources;
-use crate::labels::LABEL_NODE_POOL;
-use crate::providers::instance_type::{Allocatable, ResourceList};
+use crate::labels::{LABEL_INSTANCE_CPU, LABEL_INSTANCE_MEMORY, LABEL_NODE_POOL};
+use crate::providers::instance_type::{Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
 use crate::scheduling::resources::{Requests, ResourceError, ResourceRequests, units};
 use crate::scheduling::{AntiAffinity, DaemonPod, required_anti_affinity};
 
@@ -75,55 +77,33 @@ impl Capacity {
         cache: &mut PodRequests,
     ) -> Self {
         let mut result = Self::default();
-        let mut by_provider = HashMap::new();
-        let mut by_name = HashMap::new();
-        for node in nodes {
-            let Some(name) = node.metadata.name.as_deref() else {
-                continue;
-            };
-            by_name.insert(name, node.as_ref());
-            if let Some(id) = provider_id(node) {
-                by_provider.insert(id, name);
-            }
-        }
         let mut registered = HashMap::new();
-        for instance in instances {
-            tokio::task::consume_budget().await;
-            let status = instance.status.as_ref();
-            let node = take_node(instance, &mut by_name, &by_provider);
-            if has_condition(instance, RELEASED)
-                || status.is_some_and(|s| s.power_state == Some(PowerState::Terminated))
-            {
-                continue;
-            }
-            result.charge(Some(instance), node);
-            if instance.metadata.deletion_timestamp.is_some()
-                || has_condition(instance, FAILED)
-                || !matches!(
-                    status.and_then(|s| s.power_state),
-                    None | Some(PowerState::Running | PowerState::Starting)
-                )
-            {
-                continue;
+        result.pools = account_machines(nodes, instances, |instance, node| {
+            if let Some(instance) = instance {
+                if instance.metadata.deletion_timestamp.is_some()
+                    || has_condition(instance, FAILED)
+                    || !matches!(
+                        instance.status.as_ref().and_then(|s| s.power_state),
+                        None | Some(PowerState::Running | PowerState::Starting)
+                    )
+                {
+                    return;
+                }
+                if node.is_none() && in_flight(instance, now) {
+                    result.launching(instance);
+                }
             }
             if let Some(node) = node {
                 result.registered(node);
                 if let (Some(id), Some(name)) = (
-                    instance.metadata.name.as_deref(),
+                    instance.and_then(|i| i.metadata.name.as_deref()),
                     node.metadata.name.as_deref(),
                 ) {
                     registered.insert(id, name);
                 }
-            } else if in_flight(instance, now) {
-                result.launching(instance);
             }
-        }
-        // Include nodes that have no NodeInstance. Only labeled nodes charge a pool.
-        for node in by_name.into_values() {
-            result.charge(None, Some(node));
-            result.registered(node);
-        }
-
+        })
+        .await;
         result
             .reserve_pods(nodes, selection, &registered, sets, cache)
             .await;
@@ -215,20 +195,6 @@ impl Capacity {
         }
     }
 
-    fn charge(&mut self, instance: Option<&NodeInstance>, node: Option<&Node>) {
-        let pool = instance
-            .and_then(|i| i.labels().get(LABEL_NODE_POOL))
-            .or_else(|| node?.labels().get(LABEL_NODE_POOL));
-        if let Some(pool) = pool {
-            self.pools.entry(pool.clone()).or_default().charge(
-                instance
-                    .and_then(|i| i.status.as_ref())
-                    .map(|s| &s.capacity),
-                node.and_then(|n| n.status.as_ref()?.capacity.as_ref()),
-            );
-        }
-    }
-
     fn registered(&mut self, node: &Node) {
         let Some(status) = &node.status else { return };
         if node.metadata.deletion_timestamp.is_some()
@@ -278,6 +244,97 @@ impl Capacity {
             }
         }
     }
+}
+
+pub(super) async fn pool_usage(
+    nodes: &[Arc<Node>],
+    instances: &[Arc<NodeInstance>],
+) -> HashMap<String, PoolResources> {
+    account_machines(nodes, instances, |_, _| {}).await
+}
+
+// Pair each registered node with its instance once. Only the scheduling snapshot
+// needs to parse allocatable resources and track registration for nominated pods.
+async fn account_machines<'a>(
+    nodes: &'a [Arc<Node>],
+    instances: &'a [Arc<NodeInstance>],
+    mut visit: impl FnMut(Option<&'a NodeInstance>, Option<&'a Node>),
+) -> HashMap<String, PoolResources> {
+    let mut pools = HashMap::new();
+    let mut by_provider = HashMap::new();
+    let mut by_name = HashMap::new();
+    for node in nodes {
+        let Some(name) = node.metadata.name.as_deref() else {
+            continue;
+        };
+        by_name.insert(name, node.as_ref());
+        if let Some(id) = provider_id(node) {
+            by_provider.insert(id, name);
+        }
+    }
+    for instance in instances {
+        tokio::task::consume_budget().await;
+        let status = instance.status.as_ref();
+        let node = take_node(instance, &mut by_name, &by_provider);
+        if has_condition(instance, RELEASED)
+            || status.is_some_and(|s| s.power_state == Some(PowerState::Terminated))
+        {
+            continue;
+        }
+        charge(&mut pools, Some(instance), node);
+        visit(Some(instance), node);
+    }
+    for node in by_name.into_values() {
+        charge(&mut pools, None, Some(node));
+        visit(None, Some(node));
+    }
+    pools
+}
+
+fn charge(
+    pools: &mut HashMap<String, PoolResources>,
+    instance: Option<&NodeInstance>,
+    node: Option<&Node>,
+) {
+    let pool = instance
+        .and_then(|i| i.labels().get(LABEL_NODE_POOL))
+        .or_else(|| node?.labels().get(LABEL_NODE_POOL));
+    if let Some(pool) = pool {
+        let actual = instance
+            .and_then(|i| i.status.as_ref())
+            .map(|s| &s.capacity);
+        let registered = node.and_then(|n| n.status.as_ref()?.capacity.as_ref());
+        let usage = pools.entry(pool.clone()).or_default();
+        if actual.is_none_or(ResourceList::is_empty) && registered.is_none() {
+            let reserved = instance.map(planned_capacity);
+            usage.charge(reserved.as_ref(), None);
+        } else {
+            usage.charge(actual, registered);
+        }
+    }
+}
+
+// Hard Lte constraints bound every allowed machine. Missing bounds stay unknown.
+fn planned_capacity(instance: &NodeInstance) -> ResourceList {
+    let mut bounds = ResourceList::new();
+    for rule in &instance.spec.requirements {
+        let (RequirementOperator::Lte, [value]) = (&rule.operator, rule.values.as_slice()) else {
+            continue;
+        };
+        let Ok(value) = value.parse::<u64>() else {
+            continue;
+        };
+        match rule.key.as_str() {
+            LABEL_INSTANCE_CPU => {
+                bounds.insert(RESOURCE_CPU.into(), Quantity(value.to_string()));
+            }
+            LABEL_INSTANCE_MEMORY => {
+                bounds.insert(RESOURCE_MEMORY.into(), Quantity(format!("{value}Mi")));
+            }
+            _ => {}
+        }
+    }
+    bounds
 }
 
 fn completed(pod: &Pod) -> bool {

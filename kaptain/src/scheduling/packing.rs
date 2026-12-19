@@ -14,6 +14,7 @@
 
 //! Pack unplaced pods into batch-local node plans. IDs stay paired with their pool snapshot.
 
+mod launch;
 mod quota;
 
 use std::cmp::Reverse;
@@ -38,7 +39,7 @@ pub(crate) struct Plan<'a> {
 }
 
 pub(crate) struct PlannedNode<'a> {
-    pool: usize,
+    pub(crate) pool: usize,
     pub(crate) pods: Vec<&'a Pod>,
     // Workload only. Each remaining offering has its own DaemonSet overhead.
     requests: Requests<'a>,
