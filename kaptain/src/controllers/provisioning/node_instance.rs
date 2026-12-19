@@ -119,8 +119,9 @@ impl Provisioner {
     }
 
     pub(super) async fn submit(&mut self, plans: &[PlannedNode<'_>], pools: &[PoolView<'_>]) {
+        let mut reservations = capacity::ReservationCache::default();
         for window in plans.chunks(MAX_CREATES) {
-            let Some(requests) = self.prepare(window, pools).await else {
+            let Some(requests) = self.prepare(window, pools, &mut reservations).await else {
                 return;
             };
             let api = &self.api;
@@ -144,10 +145,11 @@ impl Provisioner {
         &mut self,
         plans: &[PlannedNode<'_>],
         pools: &[PoolView<'_>],
+        reservations: &mut capacity::ReservationCache,
     ) -> Option<Vec<NodeInstance>> {
         let instances = self.cached_instances().await?;
         let nodes = self.nodes.ready().await.ok()?;
-        let usage = capacity::pool_usage(&nodes.state(), &instances).await;
+        let usage = capacity::pool_usage(&nodes.state(), &instances, reservations).await;
         let nominations = nomination::reservations(&instances, Timestamp::now());
         let names = instances
             .iter()
@@ -218,7 +220,8 @@ fn build(plan: &PlannedNode<'_>, pools: &[PoolView<'_>], existing: &HashSet<&str
     pods.sort_unstable();
     let nominations = pods.join(",");
     let name = instance_name(&pool_name, &nominations, existing);
-    let mut instance = NodeInstance::new(&name, plan.spec(pools));
+    let (spec, planned_capacity) = plan.launch(pools);
+    let mut instance = NodeInstance::new(&name, spec);
     if let Some(node) = &pool.spec.node {
         let mut labels = node.labels.clone();
         for key in [LABEL_INSTANCE_TYPE, LABEL_ZONE, LABEL_CAPACITY_TYPE] {
@@ -229,9 +232,13 @@ fn build(plan: &PlannedNode<'_>, pools: &[PoolView<'_>], existing: &HashSet<&str
     instance
         .labels_mut()
         .insert(LABEL_NODE_POOL.into(), pool_name);
-    instance
-        .annotations_mut()
-        .insert(NOMINATED_PODS.into(), nominations);
+    let annotations = instance.annotations_mut();
+    annotations.insert(NOMINATED_PODS.into(), nominations);
+    if !planned_capacity.is_empty() {
+        let value = serde_json::to_string(planned_capacity)
+            .expect("resource names and quantities serialize as strings");
+        annotations.insert(capacity::PLANNED_CAPACITY.into(), value);
+    }
     instance
         .owner_references_mut()
         .extend(pool.controller_owner_ref(&()));
