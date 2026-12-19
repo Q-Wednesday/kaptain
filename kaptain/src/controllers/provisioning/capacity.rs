@@ -32,8 +32,8 @@ use crate::controllers::conditions::{FAILED, READY, RELEASED, STATUS_TRUE};
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
 use crate::providers::instance_type::{Allocatable, ResourceList};
-use crate::scheduling::DaemonPod;
 use crate::scheduling::resources::{Requests, ResourceError, ResourceRequests, units};
+use crate::scheduling::{AntiAffinity, DaemonPod, required_anti_affinity};
 
 const POD_SUCCEEDED: &str = "Succeeded";
 const POD_FAILED: &str = "Failed";
@@ -62,6 +62,7 @@ pub(super) struct Capacity {
     pub(super) nodes: HashMap<String, Allocatable>,
     pub(super) in_flight: HashMap<String, Allocatable>,
     pub(super) pools: HashMap<String, PoolResources>,
+    pub(super) anti_affinity: AntiAffinity,
 }
 
 impl Capacity {
@@ -140,6 +141,7 @@ impl Capacity {
         // The reflector replaces the Arc on every update. Do not keep deleted pods alive.
         cache.0.retain(|_, (pod, _)| pod.strong_count() > 0);
         let mut running = HashSet::new();
+        let mut topology = None;
         for pod in selection.pods {
             tokio::task::consume_budget().await;
             let name = pod::node_name(pod)
@@ -147,13 +149,27 @@ impl Capacity {
             let Some(name) = name else {
                 continue;
             };
-            let (Some(free), Some(spec)) = (self.nodes.get_mut(name), &pod.spec) else {
-                continue;
-            };
+            let Some(spec) = &pod.spec else { continue };
             // Terminating pods occupy resources until they finish or disappear.
             if completed(pod) {
                 continue;
             }
+            // A cordoned node can still constrain other nodes in its topology domain.
+            let terms = required_anti_affinity(spec);
+            if !terms.is_empty() {
+                let hosts = topology.get_or_insert_with(|| {
+                    nodes
+                        .iter()
+                        .filter_map(|n| Some((n.metadata.name.as_deref()?, n.as_ref())))
+                        .collect::<HashMap<_, _>>()
+                });
+                if let Some(node) = hosts.get(name) {
+                    self.anti_affinity.record(pod, node, terms);
+                }
+            }
+            let Some(free) = self.nodes.get_mut(name) else {
+                continue;
+            };
             if let Some(owner) = pod
                 .owner_references()
                 .iter()

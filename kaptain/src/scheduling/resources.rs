@@ -138,6 +138,10 @@ impl<'a> Requests<'a> {
         }
     }
 
+    pub(super) fn fits_free(&self, free: &Allocatable) -> bool {
+        check_fit(free, None, self.0.iter().copied()) == Eligibility::Matched
+    }
+
     pub(super) fn fits(&self, pool: PoolView<'_>, id: usize) -> Eligibility {
         let available = &pool.types[pool.indices[id].0].allocatable;
         let (reserved, state) = match pool.overhead.and_then(|o| o.get(id)) {

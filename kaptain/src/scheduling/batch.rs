@@ -26,7 +26,7 @@ use k8s_openapi::api::core::v1::PodSpec;
 use self::cache::{FitCache, Group};
 use super::constraints::{MatchResult, PodConstraints};
 use super::resources::{Fit, Requests};
-use super::{CHECKS_PER_YIELD, Eligibility, OfferingIndex, PoolView};
+use super::{CHECKS_PER_YIELD, Demand, Eligibility, OfferingIndex, PoolView};
 
 pub(crate) struct BatchMatches<'a> {
     pools: &'a [PoolView<'a>],
@@ -39,7 +39,6 @@ pub(crate) struct BatchMatches<'a> {
 pub(crate) struct MatchStats {
     budget: usize,
     pub(crate) fit_scans: usize,
-    pub(crate) invalid_requests: usize,
     pub(crate) cache_bytes: usize,
     pub(crate) hits: usize,
     pub(crate) fallbacks: usize,
@@ -86,21 +85,11 @@ impl<'a> BatchMatches<'a> {
         self.groups.len()
     }
 
-    pub(crate) async fn match_pod(&mut self, spec: &'a PodSpec) -> PodMatches {
+    pub(crate) async fn match_demand(&mut self, spec: &PodSpec, demand: Demand<'a>) -> PodMatches {
         // Long runs of cache hits must also cooperate with the controller runtime.
         tokio::task::consume_budget().await;
-        let requests = match Requests::from_pod(spec) {
-            Ok(requests) => requests,
-            Err(error) => {
-                self.stats.invalid_requests += 1;
-                if self.stats.invalid_requests == 1 {
-                    tracing::debug!(%error, "Invalid Pod resource request in batch");
-                }
-                return PodMatches::from_pools(Vec::new());
-            }
-        };
         let mut result = self
-            .match_requests(PodConstraints::new(spec), requests)
+            .match_requests(demand.constraints, demand.requests)
             .await;
         result.eligibility = result.eligibility.for_pod(spec);
         result

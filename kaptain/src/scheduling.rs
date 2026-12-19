@@ -12,22 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Evaluate hard pod constraints against a snapshot of new-node offerings.
+//! Match pending pods against existing capacity and new-node offerings.
 
 mod batch;
 mod constraints;
 mod daemonset;
 mod index;
+mod placement;
 pub(crate) mod requirements;
 pub(crate) mod resources;
 
-use k8s_openapi::api::core::v1::PodSpec;
+use k8s_openapi::api::core::v1::{PodAffinityTerm, PodSpec};
 use kaptain_api::v1alpha1::NodePool;
 use tokio::sync::OnceCell;
 
 pub(crate) use self::batch::BatchMatches;
 pub(crate) use self::daemonset::{DaemonOverhead, DaemonPod};
 pub(crate) use self::index::OfferingIndex;
+pub(crate) use self::placement::{AntiAffinity, Demand, place};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{InstanceType, Offering};
 
@@ -103,6 +105,27 @@ impl Eligibility {
 }
 
 fn needs_cluster_state(spec: &PodSpec) -> bool {
+    needs_hostname(spec) || needs_workload_state(spec)
+}
+
+fn needs_hostname(spec: &PodSpec) -> bool {
+    spec.node_selector
+        .as_ref()
+        .is_some_and(|s| s.contains_key(LABEL_HOSTNAME))
+}
+
+pub(crate) fn required_anti_affinity(spec: &PodSpec) -> &[PodAffinityTerm] {
+    spec.affinity
+        .as_ref()
+        .and_then(|a| a.pod_anti_affinity.as_ref())
+        .and_then(|a| {
+            a.required_during_scheduling_ignored_during_execution
+                .as_deref()
+        })
+        .unwrap_or_default()
+}
+
+fn needs_workload_state(spec: &PodSpec) -> bool {
     let affinity = spec.affinity.as_ref();
     let required = affinity
         .and_then(|a| a.pod_affinity.as_ref())
@@ -110,17 +133,8 @@ fn needs_cluster_state(spec: &PodSpec) -> bool {
             a.required_during_scheduling_ignored_during_execution
                 .as_ref()
         });
-    let anti = affinity
-        .and_then(|a| a.pod_anti_affinity.as_ref())
-        .and_then(|a| {
-            a.required_during_scheduling_ignored_during_execution
-                .as_ref()
-        });
-    spec.node_selector
-        .as_ref()
-        .is_some_and(|s| s.contains_key(LABEL_HOSTNAME))
-        || required.is_some_and(|terms| !terms.is_empty())
-        || anti.is_some_and(|terms| !terms.is_empty())
+    required.is_some_and(|terms| !terms.is_empty())
+        || !required_anti_affinity(spec).is_empty()
         || spec
             .topology_spread_constraints
             .iter()

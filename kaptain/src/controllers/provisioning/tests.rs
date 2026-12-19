@@ -29,7 +29,7 @@ use kube::runtime::{reflector, watcher};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
 
-use super::{Capacity, PodRequests, batcher, nomination, pod};
+use super::{Capacity, PodRequests, batcher, nomination, place, pod};
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };
@@ -428,4 +428,62 @@ async fn stopped_and_deleting_instances_hold_quota_until_release() {
         assert_eq!(snapshot.pools.contains_key("workers"), counted);
         assert!(snapshot.in_flight.is_empty());
     }
+}
+
+#[tokio::test]
+async fn resident_anti_affinity_applies_across_the_domain_even_after_cordon() {
+    let mut cordoned = worker();
+    let node = Arc::make_mut(&mut cordoned);
+    node.metadata.name = Some("cordoned".into());
+    node.spec = Some(serde_saphyr::from_str("unschedulable: true").unwrap());
+    let nodes = [cordoned, worker()];
+    let resident: Pod = serde_saphyr::from_str(
+        r#"
+metadata: {name: resident, namespace: default}
+spec:
+  nodeName: cordoned
+  containers: []
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kaptain.sh/nodepool
+          namespaces: [default]
+          namespaceSelector: {matchLabels: {team: backend}}
+          labelSelector: {matchLabels: {app: web}}
+"#,
+    )
+    .unwrap();
+    let mut web = unschedulable("web");
+    web.metadata.labels = Some([("app".into(), "web".into())].into());
+    let mut other = web.clone();
+    other.metadata.namespace = Some("other".into());
+    let api = unschedulable("api");
+    let pods = [Arc::new(resident)];
+    let now = Timestamp::UNIX_EPOCH;
+    let selection = nomination::select(&pods, &[], vec![], now);
+    let mut capacity = Capacity::snapshot(
+        &nodes,
+        &[],
+        &selection,
+        now,
+        &[],
+        &mut PodRequests::default(),
+    )
+    .await;
+    let result = place(
+        &[&web, &other, &api],
+        &nodes,
+        &[],
+        &mut capacity.nodes,
+        &mut capacity.in_flight,
+        &capacity.anti_affinity,
+        usize::MAX,
+    )
+    .await;
+    assert_eq!(
+        (result.ready, result.deferred, result.unplaced.len()),
+        (1, 1, 1)
+    );
+    assert_eq!(result.unplaced[0].0, &web);
+    assert_eq!(capacity.nodes["registered"][RESOURCE_PODS], 9);
 }
