@@ -51,7 +51,10 @@ impl PoolResources {
         self.memory_bytes = self.memory_bytes.saturating_add(capacity(RESOURCE_MEMORY));
     }
 
-    pub(super) fn remaining(self, limits: Option<&PoolLimits>) -> Result<PoolBudget, PoolError> {
+    pub(in crate::controllers) fn remaining(
+        self,
+        limits: Option<&PoolLimits>,
+    ) -> Result<PoolBudget, PoolError> {
         let cpu = limits.and_then(|l| l.cpu.as_ref());
         let memory = limits.and_then(|l| l.memory.as_ref());
         Ok(PoolBudget {

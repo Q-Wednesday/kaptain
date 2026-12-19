@@ -18,6 +18,9 @@ use kaptain_api::v1alpha1::NodePool;
 use tokio::sync::OnceCell;
 
 use super::*;
+use crate::labels::{
+    LABEL_CAPACITY_TYPE, LABEL_INSTANCE_CPU, LABEL_INSTANCE_MEMORY, LABEL_INSTANCE_TYPE, LABEL_ZONE,
+};
 use crate::providers::instance_type::{
     Capacity, CapacityType, HourlyPrice, InstanceType, Offering, RESOURCE_CPU, RESOURCE_PODS,
 };
@@ -111,6 +114,9 @@ spec:
             .await;
         assert_eq!((plan.nodes.len(), plan.rejected), (1, 2));
         assert_eq!(plan.nodes[0].pods, [&small, &east]);
+        let spec = plan.nodes[0].spec(&pools);
+        assert_eq!(spec.requests[RESOURCE_CPU].0, "2000m");
+        assert_eq!(spec.requests[RESOURCE_PODS].0, "3");
         assert_eq!(plan.nodes[0].options.ids.iter().collect::<Vec<_>>(), [0]);
     }
 }
@@ -130,6 +136,12 @@ async fn narrowing_a_plan_returns_spare_quota_without_charging_another_node() {
         .pack(pods, &AntiAffinity::default())
         .await;
     assert_eq!((plan.nodes.len(), plan.rejected), (2, 1));
+    let mut reduced = PoolBudget {
+        cores: 3,
+        ..view.budget
+    };
+    assert!(plan.nodes[0].try_reserve(&mut reduced));
+    assert!(!plan.nodes[1].try_reserve(&mut reduced));
     assert!(
         plan.nodes
             .iter()
@@ -144,6 +156,37 @@ fn zonal_types() -> [InstanceType; 2] {
         .offerings
         .extend(machine("west", 2, None).offerings);
     types
+}
+
+#[tokio::test]
+async fn launch_constraints_never_recombine_unavailable_offerings() {
+    let pool = pool("a", 0);
+    let mut types = zonal_types();
+    types[0].offerings[1].capacity_type = CapacityType::OnDemand;
+    types[0].offerings[0].price = Some(HourlyPrice(10));
+    let index = OnceCell::new();
+    let mut view = view(&pool, &types, &index);
+    view.indices = &[(0, 0), (0, 1), (1, 0)];
+    view.budget.memory_mib = 8192;
+    let pools = [view];
+    let job = pod(500, "");
+    let plan = BatchMatches::new(&pools, usize::MAX)
+        .pack(vec![demand(&job)], &AntiAffinity::default())
+        .await;
+    let spec = plan.nodes[0].spec(&pools);
+    let values = |key: &str| {
+        &spec
+            .requirements
+            .iter()
+            .find(|r| r.key == key)
+            .unwrap()
+            .values
+    };
+    assert_eq!(values(LABEL_INSTANCE_TYPE).as_slice(), ["type-2", "type-4"]);
+    assert_eq!(values(LABEL_ZONE).as_slice(), ["east"]);
+    assert_eq!(values(LABEL_CAPACITY_TYPE).as_slice(), ["spot"]);
+    assert_eq!(values(LABEL_INSTANCE_CPU).as_slice(), ["4"]);
+    assert_eq!(values(LABEL_INSTANCE_MEMORY).as_slice(), ["8192"]);
 }
 
 #[tokio::test]

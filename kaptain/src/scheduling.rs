@@ -30,7 +30,7 @@ use tokio::sync::OnceCell;
 pub(crate) use self::batch::BatchMatches;
 pub(crate) use self::daemonset::{DaemonOverhead, DaemonPod};
 pub(crate) use self::index::OfferingIndex;
-pub(crate) use self::packing::PoolBudget;
+pub(crate) use self::packing::{PlannedNode, PoolBudget};
 pub(crate) use self::placement::{AntiAffinity, Demand, place};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::instance_type::{InstanceType, Offering};
@@ -72,13 +72,18 @@ impl<'a> PoolView<'a> {
             .map(String::as_str)
     }
 
-    fn label(self, id: usize, key: &str) -> Option<&'a str> {
+    fn offering(self, id: usize) -> (&'a InstanceType, &'a Offering) {
         let (machine, offering) = self.indices[id];
         let machine = &self.types[machine];
+        (machine, &machine.offerings[offering])
+    }
+
+    fn label(self, id: usize, key: &str) -> Option<&'a str> {
+        let (machine, offering) = self.offering(id);
         match key {
             LABEL_NODE_POOL => self.pool.metadata.name.as_deref(),
-            LABEL_ZONE => Some(&machine.offerings[offering].zone),
-            LABEL_CAPACITY_TYPE => Some(machine.offerings[offering].capacity_type.as_str()),
+            LABEL_ZONE => Some(&offering.zone),
+            LABEL_CAPACITY_TYPE => Some(offering.capacity_type.as_str()),
             _ => machine
                 .labels
                 .get(key)
@@ -90,10 +95,7 @@ impl<'a> PoolView<'a> {
     pub(crate) fn offerings(
         self,
     ) -> impl ExactSizeIterator<Item = (&'a InstanceType, &'a Offering)> {
-        self.indices.iter().map(move |&(machine, offering)| {
-            let instance = &self.types[machine];
-            (instance, &instance.offerings[offering])
-        })
+        (0..self.indices.len()).map(move |id| self.offering(id))
     }
 }
 

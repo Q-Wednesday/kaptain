@@ -14,11 +14,12 @@
 
 //! Whole-machine quota for a pool and the real offerings that each plan can still use.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bit_set::BitSet;
 
 use super::PlannedNode;
+use super::launch::LaunchOptions;
 use crate::providers::instance_type::{Capacity, HourlyPrice};
 use crate::scheduling::PoolView;
 
@@ -75,11 +76,22 @@ impl From<&Capacity> for Size {
 
 pub(super) struct Options {
     pub(super) ids: BitSet,
+    pub(super) launch: OnceLock<LaunchOptions>,
     // The maximum covers any provider choice. Each fallback is a real machine size.
     maximum: Size,
     min_cpu: Size,
     min_memory: Size,
     pub(super) price: Option<HourlyPrice>,
+}
+
+impl PlannedNode<'_> {
+    pub(crate) fn try_reserve(&self, budget: &mut PoolBudget) -> bool {
+        if !budget.fits(self.options.maximum) {
+            return false;
+        }
+        budget.reserve(self.options.maximum);
+        true
+    }
 }
 
 impl Options {
@@ -92,8 +104,7 @@ impl Options {
         let mut min_memory = min_cpu;
         let mut price: Option<HourlyPrice> = None;
         for id in ids.iter() {
-            let (machine, offering) = pool.indices[id];
-            let machine = &pool.types[machine];
+            let (machine, offering) = pool.offering(id);
             let size = Size::from(&machine.capacity);
             min_cpu = min_cpu.min(size);
             if (size.memory_mib, size.cores) < (min_memory.memory_mib, min_memory.cores) {
@@ -101,12 +112,13 @@ impl Options {
             }
             maximum.cores = maximum.cores.max(size.cores);
             maximum.memory_mib = maximum.memory_mib.max(size.memory_mib);
-            if let Some(quote) = machine.offerings[offering].price {
+            if let Some(quote) = offering.price {
                 price = Some(price.map_or(quote, |old| old.min(quote)));
             }
         }
         Self {
             ids,
+            launch: OnceLock::new(),
             maximum,
             min_cpu,
             min_memory,

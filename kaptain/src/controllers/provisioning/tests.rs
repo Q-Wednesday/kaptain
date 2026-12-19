@@ -29,10 +29,12 @@ use kube::runtime::{reflector, watcher};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
 
-use super::{Capacity, PodRequests, batcher, nomination, place, pod};
+use super::node_instance::pods_current;
+use super::{Capacity, PodRequests, batcher, capacity, nomination, place, pod};
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };
+use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
 use crate::providers::instance_type::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
 use crate::runtime::SharedStore;
@@ -182,7 +184,7 @@ async fn pod_watch_recovery_discards_stale_triggers() {
 }
 
 #[test]
-fn each_batch_uses_current_nonconflicting_nominations() {
+fn competing_nominations_block_creation_but_have_no_unique_reservation() {
     let (pods, mut writer) = reflector::store();
     let mut keys = Vec::new();
     for (ns, name) in [("default", "job-1"), ("ci", "job-2"), ("ci", "job-1")] {
@@ -214,9 +216,18 @@ fn each_batch_uses_current_nonconflicting_nominations() {
 
     node.metadata.name = Some("other".into());
     writer.apply_watcher_event(&Event::Apply(node.clone()));
-    assert_eq!(select(&instances.state()).0.len(), 3);
+    let job = unschedulable("job-1");
+    let current = instances.state();
+    assert_eq!(select(&current), (keys[2..].to_vec(), 2));
+    assert_eq!(
+        nomination::reservations(&current, Timestamp::UNIX_EPOCH).reservation(&job),
+        None
+    );
     writer.apply_watcher_event(&Event::Delete(node));
-    assert_eq!(select(&instances.state()).1, 2);
+    assert_eq!(
+        nomination::reservations(&instances.state(), Timestamp::UNIX_EPOCH).reservation(&job),
+        Some("worker")
+    );
     writer.apply_watcher_event(&Event::Init);
     writer.apply_watcher_event(&Event::InitDone);
     assert_eq!(select(&instances.state()).0.len(), 3);
@@ -404,6 +415,48 @@ async fn binding_during_a_batch_charges_the_pod_once_and_refreshes_requests() {
 }
 
 #[tokio::test]
+async fn planned_quota_survives_a_restart_until_actual_capacity_is_known() {
+    let mut instance = in_flight("default/job");
+    instance.metadata.labels = Some([(LABEL_NODE_POOL.into(), "workers".into())].into());
+    instance.spec.requirements = serde_saphyr::from_str(
+        r#"
+- { key: kaptain.sh/instance-cpu, operator: Lte, values: ['4'] }
+- { key: kaptain.sh/instance-memory, operator: Lte, values: ['8192'] }
+"#,
+    )
+    .unwrap();
+    for expected in ["{cpu: '4', memory: 8Gi}", "{cpu: '2', memory: 4Gi}"] {
+        let pools = capacity::pool_usage(&[], &[Arc::new(instance.clone())]).await;
+        let mut usage = PoolResources::default();
+        usage.charge(Some(&serde_saphyr::from_str(expected).unwrap()), None);
+        assert_eq!(pools["workers"], usage);
+        instance.status.get_or_insert_default().capacity =
+            serde_saphyr::from_str("{cpu: '2', memory: 4Gi}").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn next_window_counts_new_pool_usage_without_double_charging_registration() {
+    let limits = serde_saphyr::from_str("nodes: 2").unwrap();
+    let mut instance = in_flight("default/job");
+    instance.metadata.labels = Some([(LABEL_NODE_POOL.into(), "workers".into())].into());
+    let mut instances = [Arc::new(instance)];
+    let remaining = |usage: &PoolResources| usage.remaining(Some(&limits)).unwrap().nodes;
+    let first = capacity::pool_usage(&[], &instances).await;
+    assert_eq!(remaining(&first["workers"]), 1);
+    let nodes = [worker()];
+    let next = capacity::pool_usage(&nodes, &instances).await;
+    assert_eq!(remaining(&next["workers"]), 0);
+
+    Arc::make_mut(&mut instances[0])
+        .status
+        .get_or_insert_default()
+        .node_name = Some("registered".into());
+    let registered = capacity::pool_usage(&nodes, &instances).await;
+    assert_eq!(remaining(&registered["workers"]), 1);
+}
+
+#[tokio::test]
 async fn stopped_and_deleting_instances_hold_quota_until_release() {
     let mut instance = in_flight("");
     instance.metadata.labels = Some([(LABEL_NODE_POOL.into(), "workers".into())].into());
@@ -486,4 +539,36 @@ spec:
     );
     assert_eq!(result.unplaced[0].0, &web);
     assert_eq!(capacity.nodes["registered"][RESOURCE_PODS], 9);
+}
+
+#[tokio::test]
+async fn recheck_rejects_changed_requests_binding_and_new_nominations() {
+    let pod = job();
+    let (store, mut writer) = reflector::store();
+    let (store, _observe) = SharedStore::track(store);
+    writer.apply_watcher_event(&Event::Init);
+    writer.apply_watcher_event(&Event::InitApply(pod.clone()));
+    writer.apply_watcher_event(&Event::InitDone);
+    let empty = nomination::Selection::default();
+    assert!(pods_current(&store, &[&pod], &empty).await);
+
+    let mut uncertain = in_flight("default/job");
+    uncertain.metadata.creation_timestamp = None;
+    let mut other = in_flight("default/job");
+    other.metadata.name = Some("other".into());
+    let instances = [Arc::new(uncertain), Arc::new(other)];
+    for snapshot in [&instances[..1], &instances[..]] {
+        let reserved = nomination::reservations(snapshot, Timestamp::UNIX_EPOCH);
+        assert!(!pods_current(&store, &[&pod], &reserved).await);
+    }
+
+    let mut changed = pod.clone();
+    changed.spec.as_mut().unwrap().containers[0].resources =
+        Some(serde_saphyr::from_str("{requests: {cpu: '2'}}").unwrap());
+    writer.apply_watcher_event(&Event::Apply(changed));
+    assert!(!pods_current(&store, &[&pod], &empty).await);
+    let mut bound = pod.clone();
+    bound.spec.as_mut().unwrap().node_name = Some("worker".into());
+    writer.apply_watcher_event(&Event::Apply(bound));
+    assert!(!pods_current(&store, &[&pod], &empty).await);
 }
