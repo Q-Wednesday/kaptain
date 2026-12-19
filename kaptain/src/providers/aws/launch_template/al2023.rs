@@ -39,7 +39,6 @@ pub(super) struct Cluster {
 }
 
 impl LaunchTemplates {
-    #[expect(dead_code, reason = "called during EC2 launch template creation")]
     pub(super) async fn describe_cluster(&self) -> Result<Cluster, LaunchTemplateError> {
         let name = self
             .name

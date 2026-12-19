@@ -40,6 +40,8 @@ pub(crate) use subnet::SubnetResolutionError;
 use self::instance_type::InstanceTypeCatalog;
 use self::launch_template::LaunchTemplates;
 
+const OWNER_TAG: &str = "kaptain.sh/awsnodetemplate-uid";
+
 mod filter {
     pub(super) const VIRTUALIZATION_TYPE: &str = "supported-virtualization-type";
     pub(super) const ARCHITECTURE: &str = "processor-info.supported-architecture";

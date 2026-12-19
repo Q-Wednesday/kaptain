@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::Cell;
+
+use aws_sdk_ec2::types::{BlockDeviceMapping as ImageDevice, EbsBlockDevice, Image};
 use aws_sdk_eks::types::{Certificate, Cluster as EKSCluster, KubernetesNetworkConfigResponse};
-use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use serde_json::json;
 
-use super::super::instance_type::tests::launch_catalog;
+use super::super::disk::AL2023_KUBELET_DEVICE;
+use super::super::instance_type::tests::{launch_catalog, provider};
 use super::*;
 use crate::providers::instance_type::RESOURCE_CPU;
 
@@ -58,9 +61,12 @@ fn instance() -> NodeInstance {
 
 fn template() -> AWSNodeTemplate {
     let mut t: AWSNodeTemplate = serde_saphyr::from_str(sample!("awsnodetemplate.yaml")).unwrap();
+    t.metadata.uid = Some("owner".into());
     t.metadata.generation = Some(4);
     t.spec.kubelet = None;
     t.status = Some(serde_json::from_value(json!({
+        "instanceProfile": "profile",
+        "securityGroups": [{"id":"sg-b","name":"b"},{"id":"sg-a","name":"a"}],
         "amis": [{"id": "ami-test", "requirements": []}],
         "subnets": [{"id":"subnet-b","zone":"us-east-1b"},{"id":"subnet-a","zone":"us-east-1a"}],
         "conditions": [{"type":"Ready","status":"True","observedGeneration":4,
@@ -92,7 +98,7 @@ fn groups_compatible_types_and_preserves_their_pod_limits() {
     let groups = build(&ni, &t, capacity).unwrap();
     assert_eq!(groups.len(), 2);
     for plan in groups {
-        assert_eq!(plan.image_id, "ami-test");
+        assert_eq!(plan.template.image_id, "ami-test");
         let names: Vec<_> = plan
             .overrides
             .iter()
@@ -104,11 +110,11 @@ fn groups_compatible_types_and_preserves_their_pod_limits() {
             _ => panic!("unexpected group {names:?}"),
         };
         assert_eq!(
-            plan.disks[0].ebs.volume_size_gib,
+            plan.template.disks[0].ebs.volume_size_gib,
             Some(IntOrString::Int(size))
         );
         assert_eq!(
-            plan.user_data,
+            plan.template.user_data,
             cluster().user_data(&ni, capacity, pods, None).unwrap()
         );
     }
@@ -161,7 +167,7 @@ fn extra_disks_split_groups_and_snapshot_sizes_stay_unset() {
     t.spec.block_device_mappings.push(extra);
     let groups = build(&ni, &t, CapacityType::OnDemand).unwrap();
     assert_eq!(groups.len(), 3);
-    assert_eq!(groups[0].disks[2].ebs.volume_size_gib, None);
+    assert_eq!(groups[0].template.disks[2].ebs.volume_size_gib, None);
 }
 
 #[test]
@@ -192,4 +198,135 @@ fn al2023_user_data_preserves_node_config_and_script_boundaries() {
     )));
     assert!(render("#cloud-config").is_err());
     assert!(render("#!/bin/sh\n--KAPTAIN--").is_err());
+}
+
+#[test]
+fn cache_key_tracks_template_settings_but_ignores_fleet_overrides() {
+    let mut t = template();
+    let mut ni = instance();
+    let key = |ni: &NodeInstance, t: &AWSNodeTemplate| {
+        let settings = LaunchSettings::new(t, ready_status(ni, t).unwrap(), &cluster()).unwrap();
+        let plans = build(ni, t, CapacityType::OnDemand).unwrap();
+        settings.cache_key(&plans[0].template)
+    };
+    ni.spec.requirements[0].values = vec!["c5.large".into()];
+    let initial = key(&ni, &t);
+    t.status.as_mut().unwrap().security_groups.reverse();
+    ni.metadata.name = Some("another".into());
+    ni.spec.requirements[0].values = vec!["m5.large".into()];
+    assert_eq!(initial, key(&ni, &t));
+    t.spec.tags.insert("team".into(), "ci".into());
+    assert_ne!(initial, key(&ni, &t));
+}
+
+#[test]
+fn ec2_request_combines_shared_settings_and_resolved_disks() {
+    let mut t = template();
+    let mut ni = instance();
+    ni.spec.requirements[0].values = vec!["m5.large".into()];
+    let mut extra = t.spec.block_device_mappings[0].clone();
+    extra.device_name = "/dev/xvdf".into();
+    extra.ebs.volume_size_gib = None;
+    extra.ebs.snapshot_id = Some("snap-123".into());
+    t.spec.block_device_mappings.push(extra);
+    let settings = LaunchSettings::new(&t, ready_status(&ni, &t).unwrap(), &cluster()).unwrap();
+    let plan = build(&ni, &t, CapacityType::OnDemand)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let user_data = plan.template.user_data.clone();
+    let request = plan.template.request(&settings).unwrap();
+    assert_eq!(request.security_group_ids(), ["sg-a", "sg-b"]);
+    assert_eq!(
+        request.iam_instance_profile().unwrap().name(),
+        Some("profile")
+    );
+    assert_eq!(request.user_data(), Some(user_data.as_str()));
+    let disks = request.block_device_mappings();
+    assert_eq!(disks[0].ebs().unwrap().volume_size(), Some(40));
+    assert_eq!(disks[1].ebs().unwrap().volume_size(), None);
+}
+
+#[tokio::test]
+async fn only_groups_large_enough_for_the_ami_survive() {
+    let mut provider = provider();
+    *provider.instance_types.get_mut() = launch_catalog();
+    let cache = &provider.launch_templates;
+    assert!(cache.cluster.set(cluster()).is_ok());
+    let image = Image::builder()
+        .image_id("ami-test")
+        .root_device_name(AL2023_KUBELET_DEVICE)
+        .block_device_mappings(
+            ImageDevice::builder()
+                .device_name(AL2023_KUBELET_DEVICE)
+                .ebs(EbsBlockDevice::builder().volume_size(42).build())
+                .build(),
+        )
+        .build();
+    cache.record_image(&image).await;
+
+    let mut ni = instance();
+    let t = template();
+    let capacity = CapacityType::OnDemand;
+    let settings = LaunchSettings::new(&t, ready_status(&ni, &t).unwrap(), &cluster()).unwrap();
+    // Both groups are cached, but the AMI needs more than the smaller group's 40 GiB.
+    for plan in build(&ni, &t, capacity).unwrap() {
+        let entry = cache
+            .entry(settings.cache_key(&plan.template))
+            .await
+            .unwrap();
+        entry.template.set(template_version(&entry.token)).unwrap();
+    }
+    let groups = provider
+        .ensure_launch_templates(&ni, &t, capacity)
+        .await
+        .unwrap();
+    assert_eq!(groups.len(), 1);
+    let [only] = groups[0].overrides() else {
+        panic!("expected one compatible override")
+    };
+    assert_eq!(only.instance_type().unwrap().as_str(), "m5.xlarge");
+    ni.spec.requirements[0].values = vec!["m5.large".into()];
+    assert!(matches!(
+        provider.ensure_launch_templates(&ni, &t, capacity).await,
+        Err(Invalid(_))
+    ));
+}
+
+fn template_version(id: &str) -> TemplateVersion {
+    TemplateVersion::builder()
+        .launch_template_id(id)
+        .version("1")
+        .build()
+}
+
+#[tokio::test]
+async fn concurrent_creates_share_one_version_until_evicted() {
+    let provider = provider();
+    let templates = &provider.launch_templates;
+    let key = [0; 32];
+    let first = templates.entry(key).await.unwrap();
+    let failed = first
+        .template
+        .get_or_try_init(|| async { Err(Invalid("lost response")) })
+        .await;
+    assert!(failed.is_err());
+
+    let (retry, concurrent) = tokio::try_join!(templates.entry(key), templates.entry(key)).unwrap();
+    assert_eq!(retry.token, first.token);
+    let calls = Cell::new(0);
+    let create = || async {
+        calls.set(calls.get() + 1);
+        tokio::task::yield_now().await;
+        template_version(&retry.token)
+    };
+    let (a, b) = tokio::join!(
+        retry.template.get_or_init(create),
+        concurrent.template.get_or_init(create)
+    );
+    assert_eq!(a, b);
+    assert_eq!(calls.get(), 1);
+
+    provider.invalidate_launch_template(&first.token).await;
+    assert_ne!(templates.entry(key).await.unwrap().token, first.token);
 }
