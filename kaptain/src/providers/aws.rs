@@ -18,6 +18,7 @@ mod ami;
 mod disk;
 mod instance_profile;
 mod instance_type;
+mod launch_template;
 mod security_group;
 mod subnet;
 
@@ -37,6 +38,7 @@ pub(crate) use security_group::SecurityGroupResolutionError;
 pub(crate) use subnet::SubnetResolutionError;
 
 use self::instance_type::InstanceTypeCatalog;
+use self::launch_template::LaunchTemplates;
 
 mod filter {
     pub(super) const VIRTUALIZATION_TYPE: &str = "supported-virtualization-type";
@@ -91,6 +93,7 @@ fn sdk_error_message(error: &(impl std::error::Error + ProvideErrorMetadata)) ->
 pub struct AWSProvider {
     region: String,
     instance_types: RwLock<InstanceTypeCatalog>,
+    launch_templates: LaunchTemplates,
     ec2: aws_sdk_ec2::Client,
     ssm: aws_sdk_ssm::Client,
     iam: aws_sdk_iam::Client,
@@ -116,6 +119,7 @@ impl AWSProvider {
         Ok(Self {
             region: region.to_string(),
             instance_types: RwLock::new(InstanceTypeCatalog::new(region.as_ref())),
+            launch_templates: LaunchTemplates::new(config),
             ec2: aws_sdk_ec2::Client::new(config),
             ssm: aws_sdk_ssm::Client::new(config),
             iam: aws_sdk_iam::Client::new(config),

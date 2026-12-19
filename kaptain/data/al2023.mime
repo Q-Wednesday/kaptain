@@ -1,0 +1,8 @@
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="{boundary}"
+
+--{boundary}
+Content-Type: application/node.eks.aws
+
+{config}
+{script_part}--{boundary}--
