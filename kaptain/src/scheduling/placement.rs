@@ -16,7 +16,7 @@
 
 mod anti_affinity;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod, PodSpec};
@@ -24,6 +24,7 @@ use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
 pub(crate) use self::anti_affinity::AntiAffinity;
+pub(super) use self::anti_affinity::PodScope;
 use super::constraints::PodConstraints;
 use super::resources::{Requests, ResourceError};
 use super::{CHECKS_PER_YIELD, Eligibility, needs_workload_state};
@@ -81,8 +82,7 @@ impl<'a> Placement<'a> {
     }
 }
 
-type PodLabels<'a> = (Option<&'a str>, &'a BTreeMap<String, String>);
-type CursorKey<'a> = (Demand<'a>, Option<PodLabels<'a>>);
+type CursorKey<'a> = (Demand<'a>, PodScope<'a>);
 
 struct CursorCache<'a> {
     positions: HashMap<CursorKey<'a>, usize>,
@@ -98,7 +98,8 @@ impl<'a> CursorCache<'a> {
         }
         let bytes = size_of::<(CursorKey<'_>, usize)>()
             + key.0.constraints.heap_bytes()
-            + key.0.requests.heap_bytes();
+            + key.0.requests.heap_bytes()
+            + key.1.heap_bytes();
         if let Some(left) = self.budget.checked_sub(bytes) {
             self.budget = left;
             self.positions.insert(key.clone(), index);
@@ -131,10 +132,7 @@ pub(crate) async fn place<'a>(
             continue;
         };
         let reusable = !demand.constraints.needs_identity(spec);
-        // Only resident anti-affinity makes incoming labels part of the scan.
-        let scope =
-            (!anti_affinity.is_empty()).then(|| (pod.metadata.namespace.as_deref(), pod.labels()));
-        let key = (demand, scope);
+        let key = (demand, anti_affinity.scope(pod));
         let start = if reusable {
             cursors.positions.get(&key).copied().unwrap_or(0)
         } else {

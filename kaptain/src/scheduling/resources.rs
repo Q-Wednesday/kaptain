@@ -131,6 +131,15 @@ impl<'a> Requests<'a> {
         )
     }
 
+    pub(super) fn combined(&self, other: &Self) -> Option<Self> {
+        let mut sum: BTreeMap<_, _> = self.0.iter().copied().collect();
+        for &(key, value) in &other.0 {
+            let amount = sum.entry(key).or_default();
+            *amount = amount.checked_add(value)?;
+        }
+        Some(Self(sum.into_iter().collect()))
+    }
+
     pub(super) fn add_to(&self, reserved: &mut Allocatable) {
         for &(key, request) in &self.0 {
             let units = reserved.entry(key.into()).or_default();

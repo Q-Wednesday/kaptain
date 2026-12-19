@@ -20,7 +20,8 @@ use k8s_quantity::Quantity as ParsedQuantity;
 use kaptain_api::v1alpha1::node_pool::PoolLimits;
 
 use super::PoolError;
-use crate::providers::instance_type::{Capacity, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
+use crate::providers::instance_type::{RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
+use crate::scheduling::PoolBudget;
 use crate::scheduling::resources::units;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -50,30 +51,17 @@ impl PoolResources {
         self.memory_bytes = self.memory_bytes.saturating_add(capacity(RESOURCE_MEMORY));
     }
 
-    // A node ceiling changes the candidate set only when crossing the ceiling.
-    pub(super) fn equivalent(self, other: Self, limits: Option<&PoolLimits>) -> bool {
-        let Some(limits) = limits else { return true };
-        limits
-            .nodes
-            .is_none_or(|n| (self.nodes < n) == (other.nodes < n))
-            && (limits.cpu.is_none() || self.cpu_millis == other.cpu_millis)
-            && (limits.memory.is_none() || self.memory_bytes == other.memory_bytes)
-    }
-
-    pub(super) fn remaining(limits: &PoolLimits, used: Self) -> Result<Self, PoolError> {
-        Ok(Self {
+    pub(super) fn remaining(self, limits: Option<&PoolLimits>) -> Result<PoolBudget, PoolError> {
+        let cpu = limits.and_then(|l| l.cpu.as_ref());
+        let memory = limits.and_then(|l| l.memory.as_ref());
+        Ok(PoolBudget {
             nodes: limits
-                .nodes
-                .map_or(u32::MAX, |n| n.saturating_sub(used.nodes)),
-            cpu_millis: remaining(limits.cpu.as_ref(), RESOURCE_CPU, used.cpu_millis)?,
-            memory_bytes: remaining(limits.memory.as_ref(), RESOURCE_MEMORY, used.memory_bytes)?,
+                .and_then(|l| l.nodes)
+                .unwrap_or(u32::MAX)
+                .saturating_sub(self.nodes),
+            cores: remaining(cpu, RESOURCE_CPU, self.cpu_millis)? / 1000,
+            memory_mib: remaining(memory, RESOURCE_MEMORY, self.memory_bytes)? >> 20,
         })
-    }
-
-    pub(super) fn allows(&self, capacity: &Capacity) -> bool {
-        self.nodes > 0
-            && i64::from(capacity.cpu_cores) * 1000 <= self.cpu_millis
-            && capacity.memory_mib <= self.memory_bytes >> 20
     }
 }
 

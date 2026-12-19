@@ -30,7 +30,7 @@ use crate::providers::instance_type::{
 
 impl<'a> BatchMatches<'a> {
     pub(crate) async fn match_pod(&mut self, spec: &'a PodSpec) -> PodMatches {
-        self.match_demand(spec, Demand::from_pod(spec).unwrap())
+        self.match_demand(spec, &Demand::from_pod(spec).unwrap())
             .await
     }
 }
@@ -72,6 +72,7 @@ fn view<'a>(
         types,
         index,
         overhead: None,
+        budget: PoolBudget::default(),
         indices: &[(0, 0), (1, 0), (2, 0), (3, 0)][..types.len()],
     }
 }
@@ -381,6 +382,7 @@ async fn indexed_ids_agree_with_direct_matching_across_word_boundaries() {
         indices: &pairs,
         index: &index,
         overhead: None,
+        budget: PoolBudget::default(),
     };
     let pools = [view];
     for (expressions, checks) in [

@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 use self::capacity::{Capacity, PodRequests};
 use super::instance_type::{Candidates, ResolvedCandidates};
 use crate::runtime::{Manager, SharedStore};
-use crate::scheduling::{BatchMatches, Demand, Eligibility, place};
+use crate::scheduling::{AntiAffinity, BatchMatches, Demand, place};
 
 const TRIGGER_BUFFER: usize = 128;
 const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -105,9 +105,7 @@ async fn run(
                 tracing::debug!("Deferring provisioning until candidate caches are ready");
                 continue;
             };
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                report_matches(placement.unplaced, resolved).await;
-            }
+            plan_nodes(placement.unplaced, resolved, &capacity.anti_affinity).await;
             let mut pools = 0;
             let mut offerings = 0;
             for pool in resolved.pools.values() {
@@ -137,32 +135,30 @@ async fn run(
     }
 }
 
-async fn report_matches(pods: Vec<(&Pod, Demand<'_>)>, resolved: &ResolvedCandidates) {
+async fn plan_nodes(
+    pods: Vec<(&Pod, Demand<'_>)>,
+    resolved: &ResolvedCandidates,
+    anti_affinity: &AntiAffinity,
+) {
     let start = Instant::now();
     let pools: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
     let mut batch = BatchMatches::new(&pools, MATCH_CACHE_BYTES);
-    let (mut matched, mut deferred, mut rejected) = (0usize, 0usize, 0usize);
-    for (pod, demand) in pods {
-        let Some(spec) = &pod.spec else { continue };
-        match batch.match_demand(spec, demand).await.eligibility {
-            Eligibility::Matched => matched += 1,
-            Eligibility::Deferred => deferred += 1,
-            Eligibility::Rejected => rejected += 1,
-        }
-    }
+    let plan = batch.pack(pods, anti_affinity).await;
     let stats = batch.stats();
     tracing::debug!(
-        matched,
-        deferred,
-        rejected,
+        planned_nodes = plan.nodes.len(),
+        planned_pods = plan.nodes.iter().map(|node| node.pods.len()).sum::<usize>(),
+        deferred = plan.deferred,
+        rejected = plan.rejected,
         cached_groups = batch.cached_groups(),
         cache_hits = stats.hits,
         cache_bytes = stats.cache_bytes,
         cache_fallbacks = stats.fallbacks,
         checks = stats.checks,
+        plan_attempts = stats.plan_attempts,
         fit_scans = stats.fit_scans,
         elapsed_us = start.elapsed().as_micros(),
-        "Evaluated pod placement constraints"
+        "Planned new nodes for pending pods"
     );
 }
 
