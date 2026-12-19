@@ -48,7 +48,7 @@ fn distinguishes_deferred_disk_sizes_from_invalid_expressions() {
         assert!(parse(expr).is_err(), "{expr}");
     }
 
-    let mut size = |expr: &str| parse(expr).unwrap().kubelet_gib(Some(MACHINE));
+    let mut size = |expr: &str| parse(expr).unwrap().resolve(MACHINE).map(|d| d.kubelet_gib);
     for (expr, expected) in [
         ("max(5, min(80, ($VCPU + $MEMORY_GIB) * 2.05))", 20),
         ("0.29 * 100", 29),
@@ -95,5 +95,24 @@ fn checks_each_ebs_volume_but_only_counts_kubelet_storage() {
 
     spec.block_device_mappings[1].ebs.volume_size_gib = Some(IntOrString::Int(500));
     let disks = Disks::parse(&spec).unwrap();
-    assert_eq!(disks.kubelet_gib(Some(MACHINE)).unwrap(), Some(40));
+    assert_eq!(disks.resolve(MACHINE).unwrap().kubelet_gib, Some(40));
+}
+
+#[test]
+fn al2023_cannot_count_an_unmounted_data_disk_as_kubelet_storage() {
+    let mut spec = template_spec();
+    let disk = &mut spec.block_device_mappings[0];
+    disk.device_name = "/dev/xvdf".into();
+    disk.root_volume = true;
+    assert!(matches!(
+        validate_disks(&spec),
+        Err(DiskError::UnsupportedRoot { .. })
+    ));
+
+    spec.block_device_mappings[0].root_volume = false;
+    let sizes = Disks::parse(&spec).unwrap().resolve(MACHINE).unwrap();
+    assert_eq!(sizes.kubelet_gib, Some(DEFAULT_SIZE_GIB));
+    let devices = sizes.mappings(&spec).unwrap();
+    assert_eq!(devices[0].device_name, AL2023_KUBELET_DEVICE);
+    assert_eq!(devices[1].device_name, "/dev/xvdf");
 }

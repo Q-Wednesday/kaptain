@@ -16,11 +16,10 @@
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 
-pub(crate) const STATUS_TRUE: &str = "True";
-pub(crate) const STATUS_FALSE: &str = "False";
-pub(crate) const STATUS_UNKNOWN: &str = "Unknown";
+pub(crate) use crate::conditions::{
+    READY, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, condition_status,
+};
 
-pub(crate) const READY: &str = "Ready";
 pub(crate) const INITIALIZED: &str = "Initialized";
 pub(crate) const FAILED: &str = "Failed";
 pub(crate) const RELEASED: &str = "Released";
@@ -45,21 +44,6 @@ pub(crate) const TEMPLATE_REF_RESOLVED: &str = "TemplateRefResolved";
 pub(crate) const UNSUPPORTED_KIND: &str = "UnsupportedKind";
 pub(crate) const TEMPLATE_NOT_FOUND: &str = "TemplateNotFound";
 pub(crate) const TEMPLATE_DELETING: &str = "TemplateDeleting";
-
-/// A condition from an earlier specification cannot establish current readiness.
-pub(super) fn condition_status<'a>(
-    conditions: &'a [Condition],
-    kind: &str,
-    generation: Option<i64>,
-) -> &'a str {
-    let Some(generation) = generation else {
-        return STATUS_UNKNOWN;
-    };
-    conditions
-        .iter()
-        .find(|c| c.type_ == kind && c.observed_generation == Some(generation))
-        .map_or(STATUS_UNKNOWN, |c| c.status.as_str())
-}
 
 /// Keep specific failure reasons on the dependent conditions.
 pub(super) fn set_ready(

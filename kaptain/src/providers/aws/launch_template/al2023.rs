@@ -91,7 +91,6 @@ impl Cluster {
         Ok(cluster)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by the launch planner"))]
     pub(super) fn user_data(
         &self,
         instance: &NodeInstance,

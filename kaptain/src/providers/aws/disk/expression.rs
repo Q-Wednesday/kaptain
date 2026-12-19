@@ -24,7 +24,6 @@ const MAX_DEPTH: u8 = 32;
 #[derive(Default)]
 pub(super) struct Expression {
     ops: Vec<Op>,
-    pub(super) uses_machine: bool,
     pub(super) uses_ephemeral: bool,
 }
 
@@ -139,10 +138,8 @@ impl Parser<'_> {
     fn operand(&mut self, depth: u8) -> Option<()> {
         self.input = self.input.trim_start();
         let op = if self.take("$VCPU") {
-            self.output.uses_machine = true;
             Op::Cpu
         } else if self.take("$MEMORY_GIB") {
-            self.output.uses_machine = true;
             Op::Memory
         } else if self.take("$EPHEMERAL_MIN_DISK_GIB") {
             self.output.uses_ephemeral = true;

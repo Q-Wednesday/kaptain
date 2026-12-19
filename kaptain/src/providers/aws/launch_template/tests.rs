@@ -15,12 +15,13 @@
 use aws_sdk_eks::types::{Certificate, Cluster as EKSCluster, KubernetesNetworkConfigResponse};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use kaptain_api::v1alpha1::NodeInstance;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use serde_json::json;
 
+use super::super::instance_type::tests::launch_catalog;
 use super::*;
-use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
-use crate::providers::instance_type::CapacityType;
+use crate::providers::instance_type::RESOURCE_CPU;
 
 fn cluster() -> Cluster {
     let eks = EKSCluster::builder()
@@ -55,14 +56,134 @@ fn instance() -> NodeInstance {
     })).unwrap()
 }
 
+fn template() -> AWSNodeTemplate {
+    let mut t: AWSNodeTemplate = serde_saphyr::from_str(sample!("awsnodetemplate.yaml")).unwrap();
+    t.metadata.generation = Some(4);
+    t.spec.kubelet = None;
+    t.status = Some(serde_json::from_value(json!({
+        "amis": [{"id": "ami-test", "requirements": []}],
+        "subnets": [{"id":"subnet-b","zone":"us-east-1b"},{"id":"subnet-a","zone":"us-east-1a"}],
+        "conditions": [{"type":"Ready","status":"True","observedGeneration":4,
+            "lastTransitionTime":"2026-01-01T00:00:00Z","reason":"Ready","message":""}]
+    })).unwrap());
+    t
+}
+
+fn build(
+    ni: &NodeInstance,
+    t: &AWSNodeTemplate,
+    capacity: CapacityType,
+) -> Result<Vec<Plan>, LaunchTemplateError> {
+    plans(
+        &launch_catalog(),
+        ni,
+        t,
+        ready_status(ni, t)?,
+        &cluster(),
+        capacity,
+    )
+}
+
 #[test]
-fn user_scripts_are_separate_mime_parts() {
+fn groups_compatible_types_and_preserves_their_pod_limits() {
+    let mut t = template();
+    let ni = instance();
+    let capacity = CapacityType::OnDemand;
+    let groups = build(&ni, &t, capacity).unwrap();
+    assert_eq!(groups.len(), 2);
+    for plan in groups {
+        assert_eq!(plan.image_id, "ami-test");
+        let names: Vec<_> = plan
+            .overrides
+            .iter()
+            .map(|o| o.instance_type().unwrap().as_str())
+            .collect();
+        let (size, pods) = match names.as_slice() {
+            ["c5.large", "m5.large"] => (40, 29),
+            ["m5.xlarge"] => (44, 58),
+            _ => panic!("unexpected group {names:?}"),
+        };
+        assert_eq!(
+            plan.disks[0].ebs.volume_size_gib,
+            Some(IntOrString::Int(size))
+        );
+        assert_eq!(
+            plan.user_data,
+            cluster().user_data(&ni, capacity, pods, None).unwrap()
+        );
+    }
+
+    // Different pod limits must still split groups with identical EBS sizes.
+    t.spec.block_device_mappings[0].ebs.volume_size_gib = Some(IntOrString::Int(50));
+    assert_eq!(build(&ni, &t, capacity).unwrap().len(), 2);
+}
+
+#[test]
+fn applies_remaining_requirements_after_catalog_lookup() {
+    let t = template();
+    let mut ni = instance();
+    let mut allowed = ni.spec.requirements[0].clone();
+    allowed.values = vec!["m5.large".into()];
+    ni.spec.requirements.push(allowed);
+    let groups = build(&ni, &t, CapacityType::OnDemand).unwrap();
+    assert_eq!(groups.len(), 1);
+    let [only] = groups[0].overrides.as_slice() else {
+        panic!("expected one matching offering");
+    };
+    assert_eq!(only.instance_type().unwrap().as_str(), "m5.large");
+    assert_eq!(only.subnet_id(), Some("subnet-a"));
+    assert!(build(&ni, &t, CapacityType::Spot).is_err());
+
+    ni.spec
+        .requests
+        .insert(RESOURCE_CPU.into(), Quantity("3".into()));
+    assert!(build(&ni, &t, CapacityType::OnDemand).is_err());
+}
+
+#[test]
+fn rejects_stale_template_readiness() {
+    let mut t = template();
+    t.metadata.generation = Some(5);
+    assert!(ready_status(&instance(), &t).is_err());
+}
+
+#[test]
+fn extra_disks_split_groups_and_snapshot_sizes_stay_unset() {
+    let mut t = template();
+    let ni = instance();
+    let mut extra = t.spec.block_device_mappings[0].clone();
+    extra.device_name = "/dev/xvdf".into();
+    extra.ebs.volume_size_gib = Some(IntOrString::String("$MEMORY_GIB".into()));
+    t.spec.block_device_mappings.push(extra.clone());
+    extra.device_name = "/dev/xvdg".into();
+    extra.ebs.volume_size_gib = None;
+    extra.ebs.snapshot_id = Some("snap-123".into());
+    t.spec.block_device_mappings.push(extra);
+    let groups = build(&ni, &t, CapacityType::OnDemand).unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].disks[2].ebs.volume_size_gib, None);
+}
+
+#[test]
+fn al2023_user_data_preserves_node_config_and_script_boundaries() {
     let render = |script| cluster().user_data(&instance(), CapacityType::Spot, 29, Some(script));
     let decode =
         |script| String::from_utf8(STANDARD.decode(render(script).unwrap()).unwrap()).unwrap();
     let plain = decode("");
     assert!(plain.contains("\r\n\r\n--KAPTAIN\r\nContent-Type: application/node.eks.aws\r\n\r\n{"));
-    assert!(plain.contains("kaptain.sh/capacity-type=spot"));
+    let config: serde_json::Value = plain
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    assert_eq!(config["spec"]["cluster"]["certificateAuthority"], "Q0E=");
+    assert_eq!(config["spec"]["kubelet"]["config"]["maxPods"], 29);
+    assert_eq!(
+        config["spec"]["kubelet"]["flags"],
+        json!([
+            "--node-labels=example.com/team=platform,kaptain.sh/capacity-type=spot,kaptain.sh/nodepool=workers",
+            "--register-with-taints=dedicated=ci:NoSchedule,init=:NoExecute"
+        ])
+    );
     assert!(plain.ends_with("}\r\n--KAPTAIN--\r\n"));
     let script = "#!/bin/bash\necho '{config} {boundary} {script_part}'";
     let mime = decode(script);

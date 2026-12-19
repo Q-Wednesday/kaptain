@@ -25,6 +25,7 @@ macro_rules! sample {
     };
 }
 
+mod conditions;
 mod config;
 mod controllers;
 mod labels;
