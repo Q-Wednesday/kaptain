@@ -32,23 +32,37 @@ pub(crate) struct PoolResources {
 }
 
 impl PoolResources {
-    pub(crate) fn charge(&mut self, instance: Option<&ResourceList>, node: Option<&ResourceList>) {
-        // A request is a lower bound, never a substitute for unknown whole-machine capacity.
-        // Block only the unknown dimension if the pool limits it.
+    pub(in crate::controllers) fn from_machine(
+        name: &str,
+        instance: Option<&ResourceList>,
+        node: Option<&ResourceList>,
+    ) -> Self {
+        // Missing or invalid capacity blocks only the affected dimension if limited.
         let capacity = |key: &str| {
-            instance
-                .and_then(|r| r.get(key))
-                .or_else(|| node?.get(key))
-                .and_then(|q| {
-                    units(key, q)
-                        .inspect_err(|error| tracing::warn!(%error, "Invalid machine capacity"))
-                        .ok()
-                })
-                .unwrap_or(i64::MAX)
+            let Some(quantity) = instance.and_then(|r| r.get(key)).or_else(|| node?.get(key))
+            else {
+                return i64::MAX;
+            };
+            match units(key, quantity) {
+                Ok(value) if value > 0 => return value,
+                Ok(_) => tracing::warn!(machine = name, resource = key, "Zero machine capacity"),
+                Err(error) => {
+                    tracing::warn!(machine = name, resource = key, %error, "Invalid machine capacity")
+                }
+            }
+            i64::MAX
         };
-        self.nodes = self.nodes.saturating_add(1);
-        self.cpu_millis = self.cpu_millis.saturating_add(capacity(RESOURCE_CPU));
-        self.memory_bytes = self.memory_bytes.saturating_add(capacity(RESOURCE_MEMORY));
+        Self {
+            nodes: 1,
+            cpu_millis: capacity(RESOURCE_CPU),
+            memory_bytes: capacity(RESOURCE_MEMORY),
+        }
+    }
+
+    pub(in crate::controllers) fn charge(&mut self, machine: Self) {
+        self.nodes = self.nodes.saturating_add(machine.nodes);
+        self.cpu_millis = self.cpu_millis.saturating_add(machine.cpu_millis);
+        self.memory_bytes = self.memory_bytes.saturating_add(machine.memory_bytes);
     }
 
     pub(in crate::controllers) fn remaining(

@@ -20,11 +20,9 @@ use std::sync::{Arc, Weak};
 use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Node, Pod, PodSpec};
-use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::PowerState;
-use kaptain_api::v1alpha1::node_pool::RequirementOperator;
 use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 
@@ -32,11 +30,12 @@ use super::nomination::{Selection, has_condition, in_flight};
 use super::pod;
 use crate::controllers::conditions::{FAILED, READY, RELEASED, STATUS_TRUE};
 use crate::controllers::instance_type::PoolResources;
-use crate::labels::{LABEL_INSTANCE_CPU, LABEL_INSTANCE_MEMORY, LABEL_NODE_POOL};
-use crate::providers::instance_type::{Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
+use crate::labels::LABEL_NODE_POOL;
+use crate::providers::instance_type::{Allocatable, ResourceList};
 use crate::scheduling::resources::{Requests, ResourceError, ResourceRequests, units};
 use crate::scheduling::{AntiAffinity, DaemonPod, required_anti_affinity};
 
+pub(super) const PLANNED_CAPACITY: &str = "kaptain.sh/planned-capacity";
 const POD_SUCCEEDED: &str = "Succeeded";
 const POD_FAILED: &str = "Failed";
 
@@ -78,7 +77,8 @@ impl Capacity {
     ) -> Self {
         let mut result = Self::default();
         let mut registered = HashMap::new();
-        result.pools = account_machines(nodes, instances, |instance, node| {
+        let mut reservations = ReservationCache::default();
+        result.pools = account_machines(nodes, instances, &mut reservations, |instance, node| {
             if let Some(instance) = instance {
                 if instance.metadata.deletion_timestamp.is_some()
                     || has_condition(instance, FAILED)
@@ -246,11 +246,34 @@ impl Capacity {
     }
 }
 
+// Only the annotation value is reusable. Every window still checks live machine status.
+#[derive(Default)]
+pub(super) struct ReservationCache(HashMap<String, PoolResources>);
+
+impl ReservationCache {
+    fn get(&mut self, name: &str, value: &str) -> PoolResources {
+        if let Some(&machine) = self.0.get(value) {
+            return machine;
+        }
+        let planned = match serde_json::from_str::<ResourceList>(value) {
+            Ok(resources) => Some(resources),
+            Err(error) => {
+                tracing::warn!(instance = name, %error, "Invalid planned capacity annotation");
+                None
+            }
+        };
+        let machine = PoolResources::from_machine(name, planned.as_ref(), None);
+        self.0.insert(value.to_owned(), machine);
+        machine
+    }
+}
+
 pub(super) async fn pool_usage(
     nodes: &[Arc<Node>],
     instances: &[Arc<NodeInstance>],
+    reservations: &mut ReservationCache,
 ) -> HashMap<String, PoolResources> {
-    account_machines(nodes, instances, |_, _| {}).await
+    account_machines(nodes, instances, reservations, |_, _| {}).await
 }
 
 // Pair each registered node with its instance once. Only the scheduling snapshot
@@ -258,6 +281,7 @@ pub(super) async fn pool_usage(
 async fn account_machines<'a>(
     nodes: &'a [Arc<Node>],
     instances: &'a [Arc<NodeInstance>],
+    reservations: &mut ReservationCache,
     mut visit: impl FnMut(Option<&'a NodeInstance>, Option<&'a Node>),
 ) -> HashMap<String, PoolResources> {
     let mut pools = HashMap::new();
@@ -281,11 +305,11 @@ async fn account_machines<'a>(
         {
             continue;
         }
-        charge(&mut pools, Some(instance), node);
+        charge(&mut pools, reservations, Some(instance), node);
         visit(Some(instance), node);
     }
     for node in by_name.into_values() {
-        charge(&mut pools, None, Some(node));
+        charge(&mut pools, reservations, None, Some(node));
         visit(None, Some(node));
     }
     pools
@@ -293,48 +317,33 @@ async fn account_machines<'a>(
 
 fn charge(
     pools: &mut HashMap<String, PoolResources>,
+    reservations: &mut ReservationCache,
     instance: Option<&NodeInstance>,
     node: Option<&Node>,
 ) {
-    let pool = instance
+    let Some(pool) = instance
         .and_then(|i| i.labels().get(LABEL_NODE_POOL))
-        .or_else(|| node?.labels().get(LABEL_NODE_POOL));
-    if let Some(pool) = pool {
-        let actual = instance
-            .and_then(|i| i.status.as_ref())
-            .map(|s| &s.capacity);
-        let registered = node.and_then(|n| n.status.as_ref()?.capacity.as_ref());
-        let usage = pools.entry(pool.clone()).or_default();
-        if actual.is_none_or(ResourceList::is_empty) && registered.is_none() {
-            let reserved = instance.map(planned_capacity);
-            usage.charge(reserved.as_ref(), None);
-        } else {
-            usage.charge(actual, registered);
-        }
-    }
-}
-
-// Hard Lte constraints bound every allowed machine. Missing bounds stay unknown.
-fn planned_capacity(instance: &NodeInstance) -> ResourceList {
-    let mut bounds = ResourceList::new();
-    for rule in &instance.spec.requirements {
-        let (RequirementOperator::Lte, [value]) = (&rule.operator, rule.values.as_slice()) else {
-            continue;
-        };
-        let Ok(value) = value.parse::<u64>() else {
-            continue;
-        };
-        match rule.key.as_str() {
-            LABEL_INSTANCE_CPU => {
-                bounds.insert(RESOURCE_CPU.into(), Quantity(value.to_string()));
-            }
-            LABEL_INSTANCE_MEMORY => {
-                bounds.insert(RESOURCE_MEMORY.into(), Quantity(format!("{value}Mi")));
-            }
-            _ => {}
-        }
-    }
-    bounds
+        .or_else(|| node?.labels().get(LABEL_NODE_POOL))
+    else {
+        return;
+    };
+    let name = instance
+        .and_then(|i| i.metadata.name.as_deref())
+        .or_else(|| node?.metadata.name.as_deref())
+        .unwrap_or_default();
+    let actual = instance
+        .and_then(|i| i.status.as_ref())
+        .map(|s| &s.capacity);
+    let registered = node.and_then(|n| n.status.as_ref()?.capacity.as_ref());
+    let machine = if actual.is_none_or(ResourceList::is_empty)
+        && registered.is_none_or(ResourceList::is_empty)
+        && let Some(value) = instance.and_then(|i| i.annotations().get(PLANNED_CAPACITY))
+    {
+        reservations.get(name, value)
+    } else {
+        PoolResources::from_machine(name, actual, registered)
+    };
+    pools.entry(pool.clone()).or_default().charge(machine);
 }
 
 fn completed(pod: &Pod) -> bool {

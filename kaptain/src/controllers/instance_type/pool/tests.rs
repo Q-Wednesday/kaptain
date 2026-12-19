@@ -253,8 +253,7 @@ async fn offering_index_follows_the_filtered_pool_snapshot() {
         PoolCandidates::resolve(pool.clone(), types.clone(), None, PoolResources::default());
     let result = BatchMatches::new(&[first.view()], 0).match_pod(&spec).await;
     assert_eq!(result.eligibility, Eligibility::Rejected);
-    let mut usage = PoolResources::default();
-    usage.charge(None, None);
+    let usage = PoolResources::from_machine("worker", None, None);
     let cached = PoolCandidates::resolve(pool.clone(), types.clone(), Some(first), usage);
     assert!(cached.index.initialized());
     assert_eq!(cached.view().budget.nodes, 1);
@@ -408,8 +407,9 @@ fn pool_quota_tracks_whole_machines_and_recovers_with_the_cached_catalog() {
     ] {
         let mut usage = PoolResources::default();
         let capacity = serde_saphyr::from_str(capacity).unwrap();
+        let machine = PoolResources::from_machine("worker", Some(&capacity), None);
         for _ in 0..count {
-            usage.charge(Some(&capacity), None);
+            usage.charge(machine);
         }
         let candidates = PoolCandidates::resolve(pool.clone(), types.clone(), cached, usage);
         assert_eq!(candidates.offerings().len() > 0, allowed);
