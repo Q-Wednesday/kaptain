@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Node;
 
-use super::batch::PoolMatch;
+use super::batch::{PodMatches, PoolMatch};
 use super::constraints::PodConstraints;
 use super::*;
 use crate::labels::{
@@ -27,6 +27,13 @@ use crate::providers::instance_type::{
     Capacity, CapacityType, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_NVIDIA_GPU,
     RESOURCE_PODS,
 };
+
+impl<'a> BatchMatches<'a> {
+    pub(crate) async fn match_pod(&mut self, spec: &'a PodSpec) -> PodMatches {
+        self.match_demand(spec, Demand::from_pod(spec).unwrap())
+            .await
+    }
+}
 
 fn machine(arch: &str, zone: &str, capacity_type: CapacityType) -> InstanceType {
     InstanceType {

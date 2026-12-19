@@ -43,26 +43,48 @@ pub(super) fn matches(operator: &str, values: &[impl AsRef<str>], value: Option<
     compare(&operator, values, value)
 }
 
+/// A pod can count on a requirement only if every allowed label satisfies it.
+pub(super) fn guarantees(req: &Requirement, op: &str, values: &[&str]) -> bool {
+    use RequirementOperator::{DoesNotExist, Exists, Gt, Gte, In, Lt, Lte};
+
+    if op == NOT_IN {
+        return values.iter().all(|v| !satisfies(req, Some(v)));
+    }
+    let bound = || numeric_order(values, req.values.first().map(String::as_str));
+    match (&req.operator, op) {
+        (In, _) => {
+            !req.values.is_empty() && req.values.iter().all(|v| matches(op, values, Some(v)))
+        }
+        (DoesNotExist, _) => matches(op, values, None),
+        (Exists | Gt | Gte | Lt | Lte, EXISTS) => true,
+        (Gt, GT) => bound().is_some_and(Ordering::is_ge),
+        (Gte, GT) => bound().is_some_and(Ordering::is_gt),
+        (Lt, LT) => bound().is_some_and(Ordering::is_le),
+        (Lte, LT) => bound().is_some_and(Ordering::is_lt),
+        _ => false,
+    }
+}
+
+fn numeric_order(values: &[impl AsRef<str>], value: Option<&str>) -> Option<Ordering> {
+    let [limit] = values else { return None };
+    let actual = value?.parse::<i64>().ok()?;
+    Some(actual.cmp(&limit.as_ref().parse().ok()?))
+}
+
 fn compare(
     operator: &RequirementOperator,
     values: &[impl AsRef<str>],
     value: Option<&str>,
 ) -> bool {
-    let numeric_order = || {
-        let [limit] = values else {
-            return None;
-        };
-        let actual = value?.parse::<i64>().ok()?;
-        Some(actual.cmp(&limit.as_ref().parse().ok()?))
-    };
+    let order = || numeric_order(values, value);
     match operator {
         RequirementOperator::In => value.is_some_and(|v| values.iter().any(|s| s.as_ref() == v)),
         RequirementOperator::NotIn => value.is_none_or(|v| values.iter().all(|s| s.as_ref() != v)),
         RequirementOperator::Exists => value.is_some(),
         RequirementOperator::DoesNotExist => value.is_none(),
-        RequirementOperator::Gt => numeric_order().is_some_and(Ordering::is_gt),
-        RequirementOperator::Gte => numeric_order().is_some_and(Ordering::is_ge),
-        RequirementOperator::Lt => numeric_order().is_some_and(Ordering::is_lt),
-        RequirementOperator::Lte => numeric_order().is_some_and(Ordering::is_le),
+        RequirementOperator::Gt => order().is_some_and(Ordering::is_gt),
+        RequirementOperator::Gte => order().is_some_and(Ordering::is_ge),
+        RequirementOperator::Lt => order().is_some_and(Ordering::is_lt),
+        RequirementOperator::Lte => order().is_some_and(Ordering::is_le),
     }
 }

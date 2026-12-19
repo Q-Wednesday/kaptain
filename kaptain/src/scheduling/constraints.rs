@@ -18,10 +18,11 @@ use std::borrow::Cow;
 
 use bit_set::BitSet;
 use k8s_openapi::api::core::v1::{Node, NodeSelectorRequirement, NodeSelectorTerm, PodSpec, Taint};
+use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
 use super::requirements::{self, EXISTS, IN, NOT_IN};
-use super::{Eligibility, OfferingIndex, PoolView};
+use super::{Eligibility, OfferingIndex, PoolView, needs_hostname};
 use crate::labels::LABEL_HOSTNAME;
 
 const NODE_NAME_FIELD: &str = "metadata.name";
@@ -248,6 +249,42 @@ impl<'a> PodConstraints<'a> {
             && taints.iter().all(|t| self.tolerates(t))
             && required_terms(spec)
                 .is_none_or(|terms| terms.iter().any(|term| matches_term(term, node)))
+    }
+
+    // Hostnames and fields are omitted from the normalized cache key.
+    pub(super) fn needs_identity(&self, spec: &PodSpec) -> bool {
+        needs_hostname(spec) || self.required.iter().flatten().any(|term| term.deferred)
+    }
+
+    /// The provider may still select any value permitted by the instance.
+    pub(super) fn matches_instance(&self, spec: &PodSpec, instance: &NodeInstance) -> bool {
+        if needs_hostname(spec) || instance.spec.taints.iter().any(|t| !self.tolerates(t)) {
+            return false;
+        }
+        let guaranteed = |key: &str, op: &str, values: &[&str]| {
+            if let Some(value) = instance.labels().get(key) {
+                return requirements::matches(op, values, Some(value));
+            }
+            instance
+                .spec
+                .requirements
+                .iter()
+                .filter(|r| r.key == key)
+                .any(|r| requirements::guarantees(r, op, values))
+        };
+
+        self.selector
+            .iter()
+            .all(|&(key, value)| guaranteed(key, IN, &[value]))
+            && self.required.as_ref().is_none_or(|terms| {
+                terms.iter().any(|term| {
+                    !term.deferred
+                        && term
+                            .expressions
+                            .iter()
+                            .all(|(key, op, values)| guaranteed(key, op, values))
+                })
+            })
     }
 
     fn tolerates(&self, taint: &Taint) -> bool {
