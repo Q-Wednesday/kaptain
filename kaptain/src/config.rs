@@ -25,6 +25,8 @@ use thiserror::Error;
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     pub cloud_provider: CloudProvider,
+    /// EKS cluster to describe when preparing a launch template.
+    pub cluster_name: Option<String>,
     /// VM memory overhead in basis points, configured as a percentage (e.g. "7.5%").
     #[serde(
         rename = "vmMemoryOverhead",

@@ -42,7 +42,8 @@ pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Erro
             let provider = Arc::new(
                 AWSProvider::load()
                     .await?
-                    .with_vm_memory_overhead(config.vm_memory_overhead_bps),
+                    .with_vm_memory_overhead(config.vm_memory_overhead_bps)
+                    .with_cluster_name(config.cluster_name),
             );
             tracing::info!(cloud_provider = "aws", "AWS clients initialized");
             let template_api =

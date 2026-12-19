@@ -307,6 +307,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-eks"
+version = "1.167.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "869c024cfd6c45822bdda7defe0521636f05816f0787a34462b282ba03df1154"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-iam"
 version = "1.144.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1968,8 +1991,10 @@ dependencies = [
  "async-stream",
  "aws-config",
  "aws-sdk-ec2",
+ "aws-sdk-eks",
  "aws-sdk-iam",
  "aws-sdk-ssm",
+ "base64 0.22.1",
  "bigdecimal",
  "bit-set",
  "clap",

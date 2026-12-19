@@ -14,8 +14,10 @@ async-broadcast = "0.7"
 async-stream = "0.3"
 aws-config.workspace = true
 aws-sdk-ec2.workspace = true
+aws-sdk-eks = "1.167"
 aws-sdk-iam = "1"
 aws-sdk-ssm = "1"
+base64 = "0.22"
 bigdecimal = "0.4"
 bit-set = "0.8"
 clap = { version = "4.5", features = ["derive"] }
