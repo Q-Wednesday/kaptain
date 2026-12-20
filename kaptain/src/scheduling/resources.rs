@@ -147,7 +147,7 @@ impl<'a> Requests<'a> {
         }
     }
 
-    pub(super) fn fits_free(&self, free: &Allocatable) -> bool {
+    pub(crate) fn fits_free(&self, free: &Allocatable) -> bool {
         check_fit(free, None, self.0.iter().copied()) == Eligibility::Matched
     }
 

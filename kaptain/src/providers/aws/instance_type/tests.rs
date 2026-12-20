@@ -71,6 +71,31 @@ fn instance(name: &str, classes: &[UsageClassType]) -> InstanceTypeInfo {
         .build()
 }
 
+pub(in crate::providers::aws) fn launch_catalog() -> InstanceTypeCatalog {
+    let types = [
+        ("c5.large", 2, 4096, 3, 10),
+        ("m5.large", 2, 8192, 3, 10),
+        ("m5.xlarge", 4, 16384, 4, 15),
+    ]
+    .map(|(name, vcpus, memory_mib, enis, ips)| {
+        let (name, mut spec) = InstanceSpec::from_ec2(&instance(
+            name,
+            &[UsageClassType::OnDemand, UsageClassType::Spot],
+        ))
+        .unwrap();
+        spec.vcpus = vcpus;
+        spec.memory_mib = memory_mib;
+        spec.max_enis = Some(enis);
+        spec.ipv4_per_eni = Some(ips);
+        spec.zones = BTreeSet::from(["us-east-1a".into(), "us-east-1b".into()]);
+        (name, spec)
+    });
+    InstanceTypeCatalog {
+        types: Arc::new(types.into()),
+        ..InstanceTypeCatalog::new("us-east-1")
+    }
+}
+
 fn provider() -> AWSProvider {
     let config = SdkConfig::builder()
         .behavior_version(BehaviorVersion::latest())

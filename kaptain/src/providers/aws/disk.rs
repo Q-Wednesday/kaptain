@@ -17,24 +17,30 @@
 mod expression;
 
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kaptain_api::v1alpha1::AWSNodeTemplateSpec;
-use kaptain_api::v1alpha1::aws_node_template::{AMIFamily, EBSVolume, VolumeType};
+use kaptain_api::v1alpha1::aws_node_template::{
+    AMIFamily, BlockDeviceMapping, EBSVolume, VolumeType,
+};
 use thiserror::Error;
 
 use self::expression::Expression;
 
 const DEFAULT_SIZE_GIB: i64 = 20;
 const NON_POSITIVE_SIZE: &str = "disk size must be positive";
-const AL2023_KUBELET_DEVICE: &str = "/dev/xvda";
+pub(super) const AL2023_KUBELET_DEVICE: &str = "/dev/xvda";
 const BOTTLEROCKET_KUBELET_DEVICE: &str = "/dev/xvdb";
 
 #[derive(Debug, Error)]
-#[error("spec.blockDeviceMappings[{index}].ebs.volumeSizeGiB: {reason}")]
-pub(crate) struct DiskError {
-    index: usize,
-    reason: &'static str,
+pub(crate) enum DiskError {
+    #[error("spec.blockDeviceMappings[{index}].ebs.volumeSizeGiB: {reason}")]
+    Size { index: usize, reason: &'static str },
+    #[error(
+        "spec.blockDeviceMappings[{index}].rootVolume: AL2023 requires {AL2023_KUBELET_DEVICE} for kubelet storage"
+    )]
+    UnsupportedRoot { index: usize },
 }
 
 pub(crate) fn validate_disks(spec: &AWSNodeTemplateSpec) -> Result<(), DiskError> {
@@ -48,13 +54,19 @@ pub(super) struct DiskInputs {
 }
 
 pub(super) struct Disks {
-    kubelet_size: Option<i64>,
+    kubelet: Option<usize>,
+    fixed: Arc<[Option<i64>]>,
     dynamic: Vec<DynamicVolume>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct DiskSizes {
+    pub(super) kubelet_gib: Option<i64>,
+    sizes: Arc<[Option<i64>]>,
 }
 
 struct DynamicVolume {
     index: usize,
-    kubelet: bool,
     range: RangeInclusive<i64>,
     expression: Expression,
 }
@@ -71,20 +83,25 @@ impl Disks {
             .position(|d| d.root_volume)
             .or_else(|| disks.iter().position(|d| d.device_name == default_device));
         let mut result = Self {
-            kubelet_size: Some(DEFAULT_SIZE_GIB),
+            kubelet,
+            fixed: vec![None; disks.len()].into(),
             dynamic: Vec::new(),
         };
         for (index, mapping) in disks.iter().enumerate() {
+            if mapping.root_volume
+                && matches!(spec.ami_family, AMIFamily::AL2023)
+                && mapping.device_name != AL2023_KUBELET_DEVICE
+            {
+                return Err(DiskError::UnsupportedRoot { index });
+            }
             result
-                .add(index, &mapping.ebs, Some(index) == kubelet)
-                .map_err(|reason| DiskError { index, reason })?;
+                .add(index, &mapping.ebs)
+                .map_err(|reason| DiskError::Size { index, reason })?;
         }
-        // Catch known zero divisors even when other operands depend on the machine.
-        result.kubelet_gib(None)?;
         Ok(result)
     }
 
-    fn add(&mut self, index: usize, ebs: &EBSVolume, kubelet: bool) -> Result<(), &'static str> {
+    fn add(&mut self, index: usize, ebs: &EBSVolume) -> Result<(), &'static str> {
         let range = volume_limits(ebs.volume_type.as_ref().unwrap_or(&VolumeType::Gp3));
         let size = match &ebs.volume_size_gib {
             None => None, // Snapshot size is not known yet.
@@ -92,49 +109,93 @@ impl Disks {
             Some(IntOrString::Int(n)) => Some(i64::from(*n)),
             Some(IntOrString::String(input)) => {
                 let expression = Expression::parse(input).ok_or("invalid expression")?;
-                if expression.uses_ephemeral && !kubelet {
+                if expression.uses_ephemeral && self.kubelet != Some(index) {
                     return Err("$EPHEMERAL_MIN_DISK_GIB requires the kubelet volume");
                 }
-                if expression.uses_machine || expression.uses_ephemeral {
+                // Evaluate once without machine inputs to catch known zero divisors.
+                let value = expression.evaluate_gib(None)?;
+                if value.is_none() {
                     self.dynamic.push(DynamicVolume {
                         index,
-                        kubelet,
                         range,
                         expression,
                     });
                     return Ok(());
                 }
-                expression.evaluate_gib(None)?
+                value
             }
         };
         if size.is_some_and(|gib| !range.contains(&gib)) {
             return Err("disk size outside the EBS volume type range");
         }
-        if kubelet {
-            self.kubelet_size = size;
-        }
+        Arc::make_mut(&mut self.fixed)[index] = size;
         Ok(())
     }
 
-    pub(super) fn kubelet_gib(
-        &self,
-        machine: Option<DiskInputs>,
-    ) -> Result<Option<i64>, DiskError> {
-        let mut size = self.kubelet_size;
+    pub(super) fn resolve(&self, machine: DiskInputs) -> Result<DiskSizes, DiskError> {
+        // Fixed mappings are shared across the catalog. Copy only for dynamic sizes.
+        let mut sizes = self.fixed.clone();
         for volume in &self.dynamic {
-            let gib = volume
+            let size = volume
                 .expression
-                .evaluate_gib(machine)
-                .map_err(|reason| DiskError {
+                .evaluate_gib(Some(machine))
+                .map_err(|reason| DiskError::Size {
                     index: volume.index,
                     reason,
-                })?
-                .map(|requested| volume.clamp(requested));
-            if volume.kubelet {
-                size = gib;
-            }
+                })?;
+            Arc::make_mut(&mut sizes)[volume.index] = size.map(|n| volume.clamp(n));
         }
-        Ok(size)
+        let kubelet_gib = self
+            .kubelet
+            .map_or(Some(DEFAULT_SIZE_GIB), |index| sizes[index]);
+        Ok(DiskSizes { kubelet_gib, sizes })
+    }
+}
+
+impl DiskSizes {
+    /// Use the exact sizes that were used to compute this candidate's capacity.
+    pub(super) fn mappings(
+        &self,
+        spec: &AWSNodeTemplateSpec,
+    ) -> Result<Vec<BlockDeviceMapping>, DiskError> {
+        let mut mappings = spec.block_device_mappings.clone();
+        for (index, (mapping, size)) in mappings
+            .iter_mut()
+            .zip(self.sizes.iter().copied())
+            .enumerate()
+        {
+            if size.is_none() && mapping.ebs.volume_size_gib.is_some() {
+                return Err(DiskError::Size {
+                    index,
+                    reason: "cannot launch with unresolved $EPHEMERAL_MIN_DISK_GIB",
+                });
+            }
+            // All EBS ranges fit in i32. Snapshot-only mappings keep their size unset.
+            mapping.ebs.volume_size_gib = size.map(|n| IntOrString::Int(n as i32));
+            mapping.ebs.volume_type.get_or_insert(VolumeType::Gp3);
+            mapping.root_volume = false; // Only used to select kubelet storage.
+        }
+        if !mappings
+            .iter()
+            .any(|m| m.device_name == AL2023_KUBELET_DEVICE)
+        {
+            mappings.push(BlockDeviceMapping {
+                device_name: AL2023_KUBELET_DEVICE.into(),
+                root_volume: false,
+                ebs: EBSVolume {
+                    volume_type: Some(VolumeType::Gp3),
+                    volume_size_gib: Some(IntOrString::Int(DEFAULT_SIZE_GIB as i32)),
+                    encrypted: Some(true),
+                    delete_on_termination: Some(true),
+                    iops: None,
+                    throughput: None,
+                    kms_key_id: None,
+                    snapshot_id: None,
+                },
+            });
+        }
+        mappings.sort_unstable_by(|a, b| a.device_name.cmp(&b.device_name));
+        Ok(mappings)
     }
 }
 

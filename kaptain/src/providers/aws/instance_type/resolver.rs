@@ -20,8 +20,8 @@ use std::sync::{Arc, Weak};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::aws_node_template::AMIFamily;
 
-use super::{InstanceTypeCatalog, InstanceTypes, labels, pricing};
-use crate::providers::aws::disk::{DiskError, DiskInputs, Disks};
+use super::{InstanceSpec, InstanceTypeCatalog, InstanceTypes, labels, pricing};
+use crate::providers::aws::disk::{DiskError, DiskInputs, DiskSizes, Disks};
 use crate::providers::instance_type::InstanceType;
 
 pub(crate) struct ResolvedTemplate {
@@ -50,12 +50,12 @@ impl InstanceTypeCatalog {
         {
             return Ok(entry);
         }
-        let disks = Disks::parse(&template.spec)?;
+        let machines = self.candidates(template, self.types.iter(), |machine, _, _| machine)?;
         let entry = ResolvedTemplate {
             version: version.clone(),
             specs,
             prices,
-            types: self.candidates(template, &disks).into(),
+            types: machines.into(),
         };
         let types = &entry.types;
         tracing::debug!(
@@ -72,19 +72,37 @@ impl InstanceTypeCatalog {
         Ok(entry)
     }
 
-    fn candidates(&self, template: &AWSNodeTemplate, disks: &Disks) -> Vec<InstanceType> {
+    /// Re-resolve only the allowed types, keeping the AMI and disk sizes for launch.
+    pub(in crate::providers::aws) fn launch_candidates<'t>(
+        &self,
+        template: &'t AWSNodeTemplate,
+        names: &[String],
+    ) -> Result<Vec<(InstanceType, &'t str, DiskSizes)>, DiskError> {
+        let types = names
+            .iter()
+            .filter_map(|name| self.types.get_key_value(name));
+        self.candidates(template, types, |machine, image, sizes| {
+            (machine, image, sizes.clone())
+        })
+    }
+
+    fn candidates<'a, 't, T>(
+        &self,
+        template: &'t AWSNodeTemplate,
+        types: impl Iterator<Item = (&'a String, &'a InstanceSpec)>,
+        select: impl Fn(InstanceType, &'t str, &DiskSizes) -> T,
+    ) -> Result<Vec<T>, DiskError> {
+        let disks = Disks::parse(&template.spec)?;
         let Some(status) = &template.status else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let zones: BTreeSet<_> = status.subnets.iter().map(|s| s.zone.as_str()).collect();
         if zones.is_empty() || status.amis.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let template_name = template.metadata.name.as_deref().unwrap_or_default();
-
         let mut candidates = Vec::new();
         let mut invalid_disks = 0;
-        for (name, spec) in self.types.iter() {
+        for (name, spec) in types {
             // AL2023 does not support first-generation Graviton.
             if matches!(template.spec.ami_family, AMIFamily::AL2023) && name.starts_with("a1.") {
                 continue;
@@ -93,53 +111,71 @@ impl InstanceTypeCatalog {
                 vcpus: spec.vcpus,
                 memory_mib: spec.memory_mib,
             };
-            let Ok(storage) = disks.kubelet_gib(Some(inputs)) else {
+            let Ok(sizes) = disks.resolve(inputs) else {
                 invalid_disks += 1;
                 continue;
             };
             for arch in &spec.architectures {
-                let labels = spec.labels(name, &self.region, arch);
-                if !status.amis.iter().any(|ami| {
-                    ami.requirements
-                        .iter()
-                        .all(|req| labels::matches(&labels, req))
-                }) {
-                    continue;
+                if let Some((machine, image)) =
+                    self.resolve_type(template, &zones, name, spec, arch, sizes.kubelet_gib)
+                {
+                    candidates.push(select(machine, image, &sizes));
                 }
-                let offerings = spec.offerings(name, &zones, &self.spot);
-                if offerings.is_empty() {
-                    continue;
-                }
-                let Some((capacity, allocatable)) =
-                    spec.resources(&template.spec, arch, storage, self.vm_memory_overhead_bps)
-                else {
-                    continue;
-                };
-                tracing::trace!(
-                    template = template_name,
-                    name,
-                    ?labels,
-                    ?capacity,
-                    ?allocatable,
-                    ?offerings,
-                    "Resolved template instance type"
-                );
-                candidates.push(InstanceType {
-                    name: name.clone(),
-                    labels,
-                    capacity,
-                    allocatable,
-                    offerings,
-                });
             }
         }
         if invalid_disks > 0 {
             tracing::warn!(
-                template = template_name,
+                template = template.metadata.name.as_deref().unwrap_or_default(),
                 invalid_disks,
                 "Skipped instance types with invalid EBS volume sizes"
             );
         }
-        candidates
+        Ok(candidates)
+    }
+
+    fn resolve_type<'t>(
+        &self,
+        template: &'t AWSNodeTemplate,
+        zones: &BTreeSet<&str>,
+        name: &str,
+        spec: &InstanceSpec,
+        arch: &str,
+        storage: Option<i64>,
+    ) -> Option<(InstanceType, &'t str)> {
+        let labels = spec.labels(name, &self.region, arch);
+        let ami = template
+            .status
+            .as_ref()?
+            .amis
+            .iter()
+            .filter(|ami| {
+                ami.requirements
+                    .iter()
+                    .all(|req| labels::matches(&labels, req))
+            })
+            .min_by_key(|ami| &ami.id)?;
+        let offerings = spec.offerings(name, zones, &self.spot);
+        if offerings.is_empty() {
+            return None;
+        }
+        let (capacity, allocatable) =
+            spec.resources(&template.spec, arch, storage, self.vm_memory_overhead_bps)?;
+        tracing::trace!(
+            template = template.metadata.name.as_deref().unwrap_or_default(),
+            name,
+            ?labels,
+            ?capacity,
+            ?allocatable,
+            ?offerings,
+            "Resolved template instance type"
+        );
+        let machine = InstanceType {
+            name: name.into(),
+            labels,
+            capacity,
+            allocatable,
+            offerings,
+        };
+        Some((machine, &ami.id))
     }
 }

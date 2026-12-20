@@ -333,4 +333,4 @@ impl InstanceSpec {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
