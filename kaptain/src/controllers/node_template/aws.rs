@@ -14,38 +14,27 @@
 
 //! Resolve AWSNodeTemplate dependencies and publish generation-aware status.
 
-use std::collections::HashSet;
-use std::fmt::Display;
+mod gc;
+mod status;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use http::StatusCode;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::aws_node_template::{AMI, AWSNodeTemplateStatus, SecurityGroup, Subnet};
 use kube::api::PostParams;
 use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
-use kube::runtime::reflector::Store;
 use kube::{Api, Client, ResourceExt};
 use thiserror::Error;
 
+use self::status::template_status;
 use crate::controllers::cluster_version::ClusterVersion;
-use crate::controllers::conditions::{
-    AMI_NOT_FOUND, AMIS_READY, BLOCK_DEVICE_MAPPINGS_READY, INSTANCE_PROFILE_CONFLICT,
-    INSTANCE_PROFILE_READY, INVALID_BLOCK_DEVICE_MAPPING, INVALID_SELECTOR, READY,
-    RESOLUTION_FAILED, ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY,
-    STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, condition_status,
-    set_condition, set_ready,
-};
+use crate::controllers::conditions::{READY, STATUS_TRUE};
 use crate::controllers::defaults::REFRESH_INTERVAL;
-use crate::providers::aws::{
-    AMIResolutionError, AWSProvider, InstanceProfileError, SecurityGroupResolutionError,
-    SubnetResolutionError, profile_name, validate_disks,
-};
-use crate::runtime::{
-    CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler, SharedStore,
-};
+use crate::providers::aws::{AWSProvider, InstanceProfileError};
+use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler};
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
@@ -97,7 +86,7 @@ pub(in crate::controllers) fn register(
     let refresh = controller.clone();
     manager.add(async move { refresh.cluster_version.run_refresh().await });
     manager.add_periodic(PROFILE_GC_INTERVAL, move || {
-        run_profile_sweep(template_store.clone(), controller.clone())
+        gc::run_profile_sweep(template_store.clone(), controller.clone())
     });
     template_api
 }
@@ -249,267 +238,9 @@ async fn finalize(
     let names = profiles.take_retired(uid, &[]);
     if !names.is_empty() {
         let in_use = context.provider.associated_profiles().await?;
-        cleanup_profiles(template, context, names, &in_use).await?;
+        gc::cleanup_profiles(template, context, names, &in_use).await?;
     }
     Ok(Action::await_change())
-}
-
-async fn run_profile_sweep(store: SharedStore<AWSNodeTemplate>, controller: Arc<Controller>) {
-    let Ok(template_store) = store.ready().await else {
-        tracing::warn!("Profile sweep skipped while the template cache is unavailable");
-        return;
-    };
-    if let Err(error) = sweep_profiles(template_store, &controller).await {
-        tracing::warn!(%error, "Profile sweep skipped");
-    }
-}
-
-async fn sweep_profiles(
-    template_store: &Store<AWSNodeTemplate>,
-    context: &Controller,
-) -> Result<(), InstanceProfileError> {
-    let templates = template_store.state();
-    let eligible: Vec<_> = templates
-        .iter()
-        .filter_map(|template| Some((template, protected_profiles(template)?)))
-        .collect();
-    if eligible.is_empty() {
-        return Ok(());
-    }
-
-    let mut profiles = context.provider.list_profiles(None).await?;
-    let mut pending = Vec::new();
-    for (template, (uid, current, reserved)) in eligible {
-        let names = profiles.take_retired(uid, &[current, &reserved]);
-        if !names.is_empty() {
-            pending.push((template, names));
-        }
-    }
-    if pending.is_empty() {
-        return Ok(());
-    }
-
-    // Finish both paginated reads before deleting anything.
-    let in_use = context.provider.associated_profiles().await?;
-    for (template, names) in pending {
-        match cleanup_profiles(template, context, names, &in_use).await {
-            Ok(()) | Err(ReconcileError::ProfileInUse | ReconcileError::Stale) => {}
-            Err(error) => {
-                tracing::warn!(template = %template.name_any(), %error, "Profile cleanup failed")
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Do not retire the previous profile until its replacement has been published.
-fn protected_profiles(template: &AWSNodeTemplate) -> Option<(&str, &str, String)> {
-    let uid = template.metadata.uid.as_deref()?;
-    let status = template.status.as_ref()?;
-    let generation = template.metadata.generation?;
-    if template.metadata.deletion_timestamp.is_some()
-        || !status.conditions.iter().any(|c| {
-            c.type_ == INSTANCE_PROFILE_READY
-                && c.observed_generation == Some(generation)
-                && c.status == STATUS_TRUE
-        })
-    {
-        return None;
-    }
-    // A recovery can create the generation's profile before its status update lands.
-    Some((
-        uid,
-        status.instance_profile.as_deref()?,
-        profile_name(uid, generation),
-    ))
-}
-
-async fn cleanup_profiles(
-    template: &AWSNodeTemplate,
-    context: &Controller,
-    names: Vec<String>,
-    in_use: &HashSet<String>,
-) -> Result<(), ReconcileError> {
-    let uid = template_uid(template)?;
-    // Discard a list that could include profiles created by a newer revision.
-    let current = context
-        .template_api
-        .get_metadata(&template.name_any())
-        .await?;
-    if current.metadata.uid.as_deref() != Some(uid)
-        || current.metadata.resource_version != template.metadata.resource_version
-    {
-        return Err(ReconcileError::Stale);
-    }
-    let mut result = Ok(());
-    for name in names {
-        if !context.provider.release_profile(uid, &name, in_use).await? {
-            result = Err(ReconcileError::ProfileInUse);
-        }
-    }
-    result
-}
-
-fn template_status(
-    template: &AWSNodeTemplate,
-    subnets: Result<Vec<Subnet>, SubnetResolutionError>,
-    security_groups: Result<Vec<SecurityGroup>, SecurityGroupResolutionError>,
-    amis: Result<Vec<AMI>, AMIResolutionError>,
-    profile: Result<String, InstanceProfileError>,
-    now: Time,
-) -> AWSNodeTemplateStatus {
-    let generation = template.metadata.generation.unwrap_or_default();
-    let mut conditions = template
-        .status
-        .as_ref()
-        .map(|status| status.conditions.clone())
-        .unwrap_or_default();
-    let subnets = update_candidates(
-        &mut conditions,
-        SUBNETS_READY,
-        subnets,
-        |error| matches!(error, SubnetResolutionError::InvalidSelector(_)),
-        (
-            SUBNETS_NOT_FOUND,
-            "No subnets match the configured selectors",
-        ),
-        generation,
-        &now,
-    );
-    let security_groups = update_candidates(
-        &mut conditions,
-        SECURITY_GROUPS_READY,
-        security_groups,
-        |error| matches!(error, SecurityGroupResolutionError::InvalidSelector(_)),
-        (
-            SECURITY_GROUPS_NOT_FOUND,
-            "No security groups match the configured selectors",
-        ),
-        generation,
-        &now,
-    );
-    let amis = update_candidates(
-        &mut conditions,
-        AMIS_READY,
-        amis,
-        |error| matches!(error, AMIResolutionError::InvalidSelector(_)),
-        (
-            AMI_NOT_FOUND,
-            "No available AMIs match the configured selectors",
-        ),
-        generation,
-        &now,
-    );
-    let instance_profile = update_profile(&mut conditions, profile, generation, &now);
-    let (state, reason, message) = match validate_disks(&template.spec) {
-        Ok(()) => (STATUS_TRUE, BLOCK_DEVICE_MAPPINGS_READY, String::new()),
-        Err(error) => (
-            STATUS_FALSE,
-            INVALID_BLOCK_DEVICE_MAPPING,
-            error.to_string(),
-        ),
-    };
-    set_condition(
-        &mut conditions,
-        BLOCK_DEVICE_MAPPINGS_READY,
-        state,
-        reason,
-        message,
-        generation,
-        &now,
-    );
-    update_ready(&mut conditions, generation, &now);
-    AWSNodeTemplateStatus {
-        subnets,
-        security_groups,
-        amis,
-        instance_profile,
-        conditions,
-    }
-}
-
-fn update_ready(conditions: &mut Vec<Condition>, generation: i64, now: &Time) {
-    let states = [
-        SUBNETS_READY,
-        SECURITY_GROUPS_READY,
-        AMIS_READY,
-        INSTANCE_PROFILE_READY,
-        BLOCK_DEVICE_MAPPINGS_READY,
-    ]
-    .map(|kind| condition_status(conditions, kind, Some(generation)));
-    let (status, message) = if states.contains(&STATUS_FALSE) {
-        (
-            STATUS_FALSE,
-            "One or more template dependencies are not ready",
-        )
-    } else if states.iter().all(|state| *state == STATUS_TRUE) {
-        (STATUS_TRUE, "")
-    } else {
-        (
-            STATUS_UNKNOWN,
-            "Template dependency resolution is incomplete",
-        )
-    };
-    set_ready(conditions, status, message.to_owned(), generation, now);
-}
-
-fn update_profile(
-    conditions: &mut Vec<Condition>,
-    result: Result<String, InstanceProfileError>,
-    generation: i64,
-    now: &Time,
-) -> Option<String> {
-    use InstanceProfileError as Error;
-
-    let (status, reason) = match &result {
-        Ok(_) => (STATUS_TRUE, INSTANCE_PROFILE_READY),
-        Err(Error::RoleNotFound(_)) => (STATUS_FALSE, ROLE_NOT_FOUND),
-        Err(Error::Conflict(_)) => (STATUS_FALSE, INSTANCE_PROFILE_CONFLICT),
-        Err(Error::Request { .. } | Error::Unconfirmed(_)) => (STATUS_UNKNOWN, RESOLUTION_FAILED),
-    };
-    let message = result
-        .as_ref()
-        .err()
-        .map_or_else(String::new, ToString::to_string);
-    set_condition(
-        conditions,
-        INSTANCE_PROFILE_READY,
-        status,
-        reason,
-        message,
-        generation,
-        now,
-    );
-    result.ok()
-}
-
-fn update_candidates<T, E: Display>(
-    conditions: &mut Vec<Condition>,
-    kind: &str,
-    result: Result<Vec<T>, E>,
-    invalid_selector: impl FnOnce(&E) -> bool,
-    (not_found, message): (&str, &str),
-    generation: i64,
-    now: &Time,
-) -> Vec<T> {
-    let (candidates, state, reason, message) = match result {
-        Ok(items) if !items.is_empty() => (items, STATUS_TRUE, kind, String::new()),
-        Ok(items) => (items, STATUS_FALSE, not_found, message.to_owned()),
-        Err(error) if invalid_selector(&error) => (
-            Vec::new(),
-            STATUS_FALSE,
-            INVALID_SELECTOR,
-            error.to_string(),
-        ),
-        Err(error) => (
-            Vec::new(),
-            STATUS_UNKNOWN,
-            RESOLUTION_FAILED,
-            error.to_string(),
-        ),
-    };
-    set_condition(conditions, kind, state, reason, message, generation, now);
-    candidates
 }
 
 #[cfg(test)]
