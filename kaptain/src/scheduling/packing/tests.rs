@@ -21,11 +21,9 @@ use super::*;
 use crate::labels::{
     LABEL_CAPACITY_TYPE, LABEL_INSTANCE_CPU, LABEL_INSTANCE_MEMORY, LABEL_INSTANCE_TYPE, LABEL_ZONE,
 };
-use crate::providers::instance_type::{
-    Capacity, CapacityType, HourlyPrice, InstanceType, Offering, RESOURCE_CPU, RESOURCE_MEMORY,
-    RESOURCE_PODS,
-};
-use crate::scheduling::requirements::satisfies;
+use crate::model::instance_type::{Capacity, CapacityType, HourlyPrice, InstanceType, Offering};
+use crate::model::requirements::satisfies;
+use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
 use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, required_anti_affinity};
 
 fn pool(name: &str, priority: i32) -> NodePool {

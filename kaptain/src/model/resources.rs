@@ -12,22 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Effective Pod requests and the offerings that can fit them on an empty node.
+//! Normalize Kubernetes resource quantities and check available capacity.
 
 use std::collections::BTreeMap;
 
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
-use bit_set::BitSet;
 use k8s_openapi::api::core::v1::{Container, PodSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_quantity::Quantity as Amount;
 use thiserror::Error;
 
-use super::{CHECKS_PER_YIELD, Eligibility, PoolView};
-use crate::providers::instance_type::{
-    Allocatable, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
-    ResourceList,
-};
+use super::Eligibility;
+
+pub(crate) const RESOURCE_CPU: &str = "cpu";
+pub(crate) const RESOURCE_MEMORY: &str = "memory";
+pub(crate) const RESOURCE_PODS: &str = "pods";
+pub(crate) const RESOURCE_EPHEMERAL_STORAGE: &str = "ephemeral-storage";
+pub(crate) const RESOURCE_NVIDIA_GPU: &str = "nvidia.com/gpu";
+pub(crate) const RESOURCE_AMD_GPU: &str = "amd.com/gpu";
+
+pub(crate) type ResourceList = BTreeMap<String, Quantity>;
+
+/// Scheduler units: CPU in millicores, memory and storage in bytes, other resources in units.
+pub(crate) type Allocatable = BTreeMap<String, i64>;
 
 const RESTART_ALWAYS: &str = "Always";
 const HUGE_PAGES_PREFIX: &str = "hugepages-";
@@ -118,7 +125,11 @@ impl<'a> Requests<'a> {
         Ok(Self(values))
     }
 
-    pub(super) fn heap_bytes(&self) -> usize {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&'a str, i64)> {
+        self.0.iter().copied()
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
         self.0.capacity() * size_of::<(&str, i64)>()
     }
 
@@ -131,8 +142,8 @@ impl<'a> Requests<'a> {
         )
     }
 
-    pub(super) fn combined(&self, other: &Self) -> Option<Self> {
-        let mut sum: BTreeMap<_, _> = self.0.iter().copied().collect();
+    pub(crate) fn combined(&self, other: &Self) -> Option<Self> {
+        let mut sum: BTreeMap<_, _> = self.iter().collect();
         for &(key, value) in &other.0 {
             let amount = sum.entry(key).or_default();
             *amount = amount.checked_add(value)?;
@@ -140,7 +151,7 @@ impl<'a> Requests<'a> {
         Some(Self(sum.into_iter().collect()))
     }
 
-    pub(super) fn add_to(&self, reserved: &mut Allocatable) {
+    pub(crate) fn add_to(&self, reserved: &mut Allocatable) {
         for &(key, request) in &self.0 {
             let units = reserved.entry(key.into()).or_default();
             *units = units.saturating_add(request);
@@ -148,20 +159,11 @@ impl<'a> Requests<'a> {
     }
 
     pub(crate) fn fits_free(&self, free: &Allocatable) -> bool {
-        check_fit(free, None, self.0.iter().copied()) == Eligibility::Matched
-    }
-
-    pub(super) fn fits(&self, pool: PoolView<'_>, id: usize) -> Eligibility {
-        let available = &pool.types[pool.indices[id].0].allocatable;
-        let (reserved, state) = match pool.overhead.and_then(|o| o.get(id)) {
-            Some((reserved, state)) => (Some(reserved), state),
-            None => (None, Eligibility::Matched),
-        };
-        state.min(check_fit(available, reserved, self.0.iter().copied()))
+        check_fit(free, None, self.iter()) == Eligibility::Matched
     }
 }
 
-pub(super) fn check_fit<'a>(
+pub(crate) fn check_fit<'a>(
     available: &Allocatable,
     reserved: Option<&Allocatable>,
     requests: impl Iterator<Item = (&'a str, i64)>,
@@ -249,43 +251,6 @@ fn take_max<'a>(totals: &mut Totals<'a>, stage: Totals<'a>) {
         if value > *total {
             *total = value;
         }
-    }
-}
-
-/// IDs are local to a pool. Deferred IDs are a subset of the possible IDs.
-pub(super) struct Fit {
-    pub(super) possible: BitSet,
-    pub(super) deferred: BitSet,
-}
-
-impl Fit {
-    pub(super) async fn for_pool(pool: PoolView<'_>, requests: &Requests<'_>) -> Self {
-        let mut possible = BitSet::with_capacity(pool.indices.len());
-        let mut deferred = BitSet::new();
-        // Zones of one machine may run different DaemonSets. Reuse only identical fits.
-        let mut previous = None;
-        let mut state = Eligibility::Rejected;
-        for (id, &(machine, _)) in pool.indices.iter().enumerate() {
-            if id > 0 && id.is_multiple_of(CHECKS_PER_YIELD) {
-                tokio::task::yield_now().await;
-            }
-            let key = (machine, pool.overhead.and_then(|o| o.profile(id)));
-            if previous != Some(key) {
-                state = requests.fits(pool, id);
-                previous = Some(key);
-            }
-            if state != Eligibility::Rejected {
-                possible.insert(id);
-            }
-            if state == Eligibility::Deferred {
-                deferred.insert(id);
-            }
-        }
-        Self { possible, deferred }
-    }
-
-    pub(super) fn heap_bytes(&self) -> usize {
-        (self.possible.capacity() + self.deferred.capacity()) / u8::BITS as usize
     }
 }
 

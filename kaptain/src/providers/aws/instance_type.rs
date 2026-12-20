@@ -39,9 +39,8 @@ use self::DiscoveryError::InvalidResponse;
 use super::{AWSProvider, filter, sdk_error_message};
 use crate::config::default_vm_memory_overhead_bps;
 use crate::labels::{ARCH_AMD64, ARCH_ARM64};
-use crate::providers::instance_type::{
-    CapacityType, HourlyPrice, Offering, RESOURCE_AMD_GPU, RESOURCE_NVIDIA_GPU,
-};
+use crate::model::instance_type::{CapacityType, HourlyPrice, Offering};
+use crate::model::resources::{RESOURCE_AMD_GPU, RESOURCE_NVIDIA_GPU};
 
 const TYPES_PAGE_SIZE: i32 = 100;
 const OFFERINGS_PAGE_SIZE: i32 = 1000;

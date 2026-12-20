@@ -19,11 +19,11 @@ use std::collections::HashMap;
 
 use bit_set::BitSet;
 
-use super::requirements::{DOES_NOT_EXIST, EXISTS, IN, NOT_IN};
 use super::{CHECKS_PER_YIELD, PoolView};
 use crate::labels::{
     LABEL_ARCH, LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_INSTANCE_TYPE, LABEL_ZONE,
 };
+use crate::model::requirements::{DOES_NOT_EXIST, EXISTS, IN, NOT_IN};
 
 const INDEXED_LABELS: [&str; 5] = [
     LABEL_ARCH,

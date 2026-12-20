@@ -19,8 +19,10 @@ use kaptain_api::v1alpha1::node_pool::{PoolLimits, RequirementOperator};
 
 use super::*;
 use crate::labels::{ARCH_AMD64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_TYPE};
-use crate::providers::instance_type::{Capacity, HourlyPrice, RESOURCE_CPU, RESOURCE_PODS};
-use crate::scheduling::{BatchMatches, Eligibility};
+use crate::model::Eligibility;
+use crate::model::instance_type::{Capacity, HourlyPrice};
+use crate::model::resources::{RESOURCE_CPU, RESOURCE_PODS};
+use crate::scheduling::BatchMatches;
 
 fn pool() -> NodePool {
     serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap()

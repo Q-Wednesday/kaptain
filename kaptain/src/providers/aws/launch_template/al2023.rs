@@ -24,7 +24,7 @@ use serde_json::json;
 use super::LaunchTemplateError::{self, Invalid};
 use super::{LaunchTemplates, mime};
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL};
-use crate::providers::instance_type::CapacityType;
+use crate::model::instance_type::CapacityType;
 
 const API_VERSION: &str = "node.eks.aws/v1alpha1";
 const KIND: &str = "NodeConfig";

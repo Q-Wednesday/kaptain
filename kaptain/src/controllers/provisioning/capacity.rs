@@ -31,8 +31,9 @@ use super::pod;
 use crate::controllers::conditions::{FAILED, READY, RELEASED, STATUS_TRUE};
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
-use crate::providers::instance_type::{Allocatable, ResourceList};
-use crate::scheduling::resources::{Requests, ResourceError, ResourceRequests, units};
+use crate::model::resources::{
+    Allocatable, Requests, ResourceError, ResourceList, ResourceRequests, units,
+};
 use crate::scheduling::{AntiAffinity, DaemonPod, required_anti_affinity};
 
 pub(super) const PLANNED_CAPACITY: &str = "kaptain.sh/planned-capacity";

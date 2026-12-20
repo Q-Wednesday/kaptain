@@ -18,17 +18,7 @@ use std::collections::BTreeMap;
 
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 
-pub(crate) const RESOURCE_CPU: &str = "cpu";
-pub(crate) const RESOURCE_MEMORY: &str = "memory";
-pub(crate) const RESOURCE_PODS: &str = "pods";
-pub(crate) const RESOURCE_EPHEMERAL_STORAGE: &str = "ephemeral-storage";
-pub(crate) const RESOURCE_NVIDIA_GPU: &str = "nvidia.com/gpu";
-pub(crate) const RESOURCE_AMD_GPU: &str = "amd.com/gpu";
-
-pub(crate) type ResourceList = BTreeMap<String, Quantity>;
-
-/// Scheduler units: CPU in millicores, memory and storage in bytes, other resources in units.
-pub(crate) type Allocatable = BTreeMap<String, i64>;
+use super::resources::{Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InstanceType {

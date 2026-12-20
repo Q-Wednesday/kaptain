@@ -20,9 +20,8 @@ use k8s_openapi::api::core::v1::{Node, PodSpec};
 
 use super::batch::{MatchStats, PoolMatch};
 use super::constraints::PodConstraints;
-use super::resources::{Requests, check_fit};
 use super::{CHECKS_PER_YIELD, Eligibility, PoolView, needs_cluster_state};
-use crate::providers::instance_type::Allocatable;
+use crate::model::resources::{Allocatable, Requests, check_fit};
 
 pub(crate) struct DaemonPod<'a> {
     spec: &'a PodSpec,

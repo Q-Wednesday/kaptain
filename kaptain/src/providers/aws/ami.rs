@@ -30,6 +30,7 @@ use super::{AWSProvider, filter, sdk_error_message};
 use crate::labels::{
     ARCH_AMD64, ARCH_ARM64, LABEL_ARCH, LABEL_INSTANCE_GPU_COUNT, LABEL_INSTANCE_GPU_MANUFACTURER,
 };
+use crate::model::requirements::{DOES_NOT_EXIST, EXISTS, IN};
 
 #[derive(Debug, Error)]
 pub(crate) enum AMIResolutionError {
@@ -265,7 +266,7 @@ fn candidate(image: Image, variant: Option<Variant>) -> Result<Option<AMI>, AMIR
             ))?;
     let mut requirements = vec![NodeSelectorRequirement {
         key: LABEL_ARCH.into(),
-        operator: "In".into(),
+        operator: IN.into(),
         values: Some(vec![arch.into()]),
     }];
     // Only SSM aliases identify the installed drivers. Explicit IDs are user-managed.
@@ -273,8 +274,8 @@ fn candidate(image: Image, variant: Option<Variant>) -> Result<Option<AMI>, AMIR
         requirements.push(NodeSelectorRequirement {
             key: LABEL_INSTANCE_GPU_COUNT.into(),
             operator: match variant {
-                Variant::Standard => "DoesNotExist",
-                Variant::Nvidia => "Exists",
+                Variant::Standard => DOES_NOT_EXIST,
+                Variant::Nvidia => EXISTS,
             }
             .into(),
             values: None,
@@ -282,7 +283,7 @@ fn candidate(image: Image, variant: Option<Variant>) -> Result<Option<AMI>, AMIR
         if matches!(variant, Variant::Nvidia) {
             requirements.push(NodeSelectorRequirement {
                 key: LABEL_INSTANCE_GPU_MANUFACTURER.into(),
-                operator: "In".into(),
+                operator: IN.into(),
                 values: Some(vec!["nvidia".into()]),
             });
         }

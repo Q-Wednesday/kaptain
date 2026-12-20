@@ -23,9 +23,8 @@ use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 
 use super::PlannedNode;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
-use crate::providers::instance_type::{
-    Allocatable, InstanceType, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList,
-};
+use crate::model::instance_type::InstanceType;
+use crate::model::resources::{Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
 use crate::scheduling::PoolView;
 
 // Each In list in the CRD allows up to 100 values.

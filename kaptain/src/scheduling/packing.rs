@@ -28,8 +28,8 @@ pub(crate) use self::quota::PoolBudget;
 use self::quota::{Options, Quota};
 use super::batch::PodMatches;
 use super::placement::PodScope;
-use super::resources::Requests;
 use super::{AntiAffinity, BatchMatches, CHECKS_PER_YIELD, Demand, Eligibility, PoolView};
+use crate::model::resources::Requests;
 
 #[derive(Default)]
 pub(crate) struct Plan<'a> {

@@ -16,13 +16,14 @@
 
 use std::cmp::Ordering;
 
+use k8s_openapi::api::core::v1::NodeSelectorRequirement;
 use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 
 // Kubernetes node selector operators. Gte and Lte are specific to NodePool requirements.
-pub(super) const IN: &str = "In";
-pub(super) const NOT_IN: &str = "NotIn";
-pub(super) const EXISTS: &str = "Exists";
-pub(super) const DOES_NOT_EXIST: &str = "DoesNotExist";
+pub(crate) const IN: &str = "In";
+pub(crate) const NOT_IN: &str = "NotIn";
+pub(crate) const EXISTS: &str = "Exists";
+pub(crate) const DOES_NOT_EXIST: &str = "DoesNotExist";
 const GT: &str = "Gt";
 const LT: &str = "Lt";
 
@@ -30,7 +31,15 @@ pub(crate) fn satisfies(req: &Requirement, value: Option<&str>) -> bool {
     compare(&req.operator, &req.values, value)
 }
 
-pub(super) fn matches(operator: &str, values: &[impl AsRef<str>], value: Option<&str>) -> bool {
+pub(crate) fn matches_selector(req: &NodeSelectorRequirement, value: Option<&str>) -> bool {
+    matches(
+        &req.operator,
+        req.values.as_deref().unwrap_or_default(),
+        value,
+    )
+}
+
+pub(crate) fn matches(operator: &str, values: &[impl AsRef<str>], value: Option<&str>) -> bool {
     let operator = match operator {
         IN => RequirementOperator::In,
         NOT_IN => RequirementOperator::NotIn,
@@ -44,7 +53,7 @@ pub(super) fn matches(operator: &str, values: &[impl AsRef<str>], value: Option<
 }
 
 /// A pod can count on a requirement only if every allowed label satisfies it.
-pub(super) fn guarantees(req: &Requirement, op: &str, values: &[&str]) -> bool {
+pub(crate) fn guarantees(req: &Requirement, op: &str, values: &[&str]) -> bool {
     use RequirementOperator::{DoesNotExist, Exists, Gt, Gte, In, Lt, Lte};
 
     if op == NOT_IN {

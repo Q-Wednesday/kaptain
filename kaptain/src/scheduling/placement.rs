@@ -26,9 +26,8 @@ use kube::ResourceExt;
 pub(crate) use self::anti_affinity::AntiAffinity;
 pub(super) use self::anti_affinity::PodScope;
 use super::constraints::PodConstraints;
-use super::resources::{Requests, ResourceError};
 use super::{CHECKS_PER_YIELD, Eligibility, needs_workload_state};
-use crate::providers::instance_type::Allocatable;
+use crate::model::resources::{Allocatable, Requests, ResourceError};
 
 #[derive(Default)]
 pub(crate) struct Placement<'a> {

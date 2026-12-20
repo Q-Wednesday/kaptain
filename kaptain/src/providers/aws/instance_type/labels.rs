@@ -16,15 +16,13 @@
 
 use std::collections::BTreeMap;
 
-use k8s_openapi::api::core::v1::NodeSelectorRequirement;
-
 use super::InstanceSpec;
 use crate::labels::{
     LABEL_ARCH, LABEL_INSTANCE_CATEGORY, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY,
     LABEL_INSTANCE_GENERATION, LABEL_INSTANCE_GPU_COUNT, LABEL_INSTANCE_GPU_MANUFACTURER,
     LABEL_INSTANCE_MEMORY, LABEL_INSTANCE_SIZE, LABEL_INSTANCE_TYPE, LABEL_OS, LABEL_REGION,
 };
-use crate::providers::instance_type::{RESOURCE_AMD_GPU, RESOURCE_NVIDIA_GPU};
+use crate::model::resources::{RESOURCE_AMD_GPU, RESOURCE_NVIDIA_GPU};
 
 impl InstanceSpec {
     pub(super) fn labels(&self, name: &str, region: &str, arch: &str) -> BTreeMap<String, String> {
@@ -64,26 +62,5 @@ impl InstanceSpec {
             }
         }
         labels
-    }
-}
-
-pub(super) fn matches(labels: &BTreeMap<String, String>, req: &NodeSelectorRequirement) -> bool {
-    let value = labels.get(&req.key);
-    let values = req.values.as_deref().unwrap_or_default();
-    match req.operator.as_str() {
-        "In" => value.is_some_and(|v| values.contains(v)),
-        "NotIn" => value.is_none_or(|v| !values.contains(v)),
-        "Exists" => value.is_some(),
-        "DoesNotExist" => value.is_none(),
-        "Gt" | "Lt" => {
-            let (Some(actual), [limit]) = (value, values) else {
-                return false;
-            };
-            let (Ok(a), Ok(b)) = (actual.parse::<i64>(), limit.parse::<i64>()) else {
-                return false;
-            };
-            if req.operator == "Gt" { a > b } else { a < b }
-        }
-        _ => false,
     }
 }

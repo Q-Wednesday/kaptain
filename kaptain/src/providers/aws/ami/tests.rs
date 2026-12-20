@@ -17,6 +17,7 @@ use aws_sdk_ssm::types::error::ParameterNotFound;
 use http::StatusCode;
 
 use super::*;
+use crate::providers::aws::instance_type::tests::{launch_catalog, template};
 use crate::providers::aws::tests::assert_filters;
 
 #[test]
@@ -111,4 +112,33 @@ fn alias_requirements_separate_standard_and_nvidia_images() {
     assert_eq!(nvidia[1].operator, "Exists");
     assert_eq!(nvidia[2].key, LABEL_INSTANCE_GPU_MANUFACTURER);
     assert_eq!(nvidia[2].values.as_ref().unwrap(), &["nvidia"]);
+}
+
+#[test]
+fn launch_selects_alias_images_by_gpu_manufacturer() {
+    let mut template = template(&["us-east-1a"]);
+    template.status.as_mut().unwrap().amis = [
+        ("ami-aaaa", Variant::Standard),
+        ("ami-bbbb", Variant::Nvidia),
+    ]
+    .map(|(id, variant)| {
+        let image = Image::builder()
+            .image_id(id)
+            .architecture(ArchitectureValues::X8664)
+            .build();
+        candidate(image, Some(variant)).unwrap().unwrap()
+    })
+    .into();
+
+    let catalog = launch_catalog();
+    for (name, expected) in [
+        ("m5.large", Some("ami-aaaa")),
+        ("g5.xlarge", Some("ami-bbbb")),
+        ("g4ad.xlarge", None),
+    ] {
+        let candidates = catalog
+            .launch_candidates(&template, &[name.into()])
+            .unwrap();
+        assert_eq!(candidates.first().map(|(_, id, _)| *id), expected, "{name}");
+    }
 }
