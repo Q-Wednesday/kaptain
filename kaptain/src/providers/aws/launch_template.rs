@@ -37,9 +37,9 @@ use self::al2023::Cluster;
 use super::disk::{DiskError, DiskSizes};
 use super::instance_type::InstanceTypeCatalog;
 use super::{AWSProvider, sdk_error_message};
-use crate::conditions::{READY, STATUS_TRUE, condition_status};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
 use crate::providers::instance_type::{CapacityType, InstanceType, RESOURCE_PODS};
+use crate::runtime::conditions::{READY, STATUS_TRUE, condition_status};
 use crate::scheduling::requirements::satisfies;
 use crate::scheduling::resources::{Requests, ResourceError};
 
@@ -142,10 +142,21 @@ fn plans(
 ) -> Result<Vec<Plan>, LaunchTemplateError> {
     let requirements = resolve_requirements(instance, &status.subnets, capacity)?;
     let groups = group_offerings(catalog, template, &requirements)?;
-    groups
-        .into_iter()
-        .map(|(group, overrides)| group.render(overrides, instance, template, cluster, capacity))
-        .collect()
+    let mut plans = Vec::with_capacity(groups.len());
+    for (group, overrides) in groups {
+        plans.push(Plan {
+            image_id: group.image_id.into(),
+            disks: group.disks.mappings(&template.spec)?,
+            user_data: cluster.user_data(
+                instance,
+                capacity,
+                group.max_pods,
+                template.spec.user_data.as_deref(),
+            )?,
+            overrides,
+        });
+    }
+    Ok(plans)
 }
 
 struct LaunchRequirements<'a> {
@@ -271,29 +282,6 @@ fn group_offerings<'a>(
         return Err(NO_OFFERINGS);
     }
     Ok(groups)
-}
-
-impl LaunchGroup<'_> {
-    fn render(
-        self,
-        overrides: Vec<Override>,
-        instance: &NodeInstance,
-        template: &AWSNodeTemplate,
-        cluster: &Cluster,
-        capacity: CapacityType,
-    ) -> Result<Plan, LaunchTemplateError> {
-        Ok(Plan {
-            image_id: self.image_id.into(),
-            disks: self.disks.mappings(&template.spec)?,
-            user_data: cluster.user_data(
-                instance,
-                capacity,
-                self.max_pods,
-                template.spec.user_data.as_deref(),
-            )?,
-            overrides,
-        })
-    }
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@
 
 //! Run typed controllers and their supporting tasks until shutdown.
 
+pub(crate) mod conditions;
 mod shared;
 mod watch;
 

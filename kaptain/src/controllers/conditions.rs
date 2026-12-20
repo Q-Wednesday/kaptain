@@ -16,7 +16,7 @@
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 
-pub(crate) use crate::conditions::{
+pub(crate) use crate::runtime::conditions::{
     READY, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, condition_status,
 };
 
