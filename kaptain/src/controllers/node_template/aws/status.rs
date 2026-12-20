@@ -18,18 +18,29 @@ use std::fmt::Display;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::aws_node_template::{AMI, AWSNodeTemplateStatus, SecurityGroup, Subnet};
+use kaptain_api::v1alpha1::aws_node_template::{
+    AMI, AMIFamily, AWSNodeTemplateStatus, SecurityGroup, Subnet,
+};
 
 use crate::controllers::conditions::{
     AMI_NOT_FOUND, AMIS_READY, BLOCK_DEVICE_MAPPINGS_READY, INSTANCE_PROFILE_CONFLICT,
-    INSTANCE_PROFILE_READY, INVALID_BLOCK_DEVICE_MAPPING, INVALID_SELECTOR, RESOLUTION_FAILED,
-    ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY, STATUS_FALSE, STATUS_TRUE,
-    STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY, condition_status, set_condition, set_ready,
+    INSTANCE_PROFILE_READY, INVALID_BLOCK_DEVICE_MAPPING, INVALID_SELECTOR, READY,
+    RESOLUTION_FAILED, ROLE_NOT_FOUND, SECURITY_GROUPS_NOT_FOUND, SECURITY_GROUPS_READY,
+    STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND, SUBNETS_READY,
+    UNSUPPORTED_AMI_FAMILY, condition_status, set_condition, set_ready,
 };
 use crate::providers::aws::{
     AMIResolutionError, InstanceProfileError, SecurityGroupResolutionError, SubnetResolutionError,
-    validate_disks,
+    validate_disks, validate_launch_family,
 };
+
+pub(super) const DEPENDENCIES: [&str; 5] = [
+    SUBNETS_READY,
+    SECURITY_GROUPS_READY,
+    AMIS_READY,
+    INSTANCE_PROFILE_READY,
+    BLOCK_DEVICE_MAPPINGS_READY,
+];
 
 pub(super) fn template_status(
     template: &AWSNodeTemplate,
@@ -99,7 +110,7 @@ pub(super) fn template_status(
         generation,
         &now,
     );
-    update_ready(&mut conditions, generation, &now);
+    update_ready(&mut conditions, &template.spec.ami_family, generation, &now);
     AWSNodeTemplateStatus {
         subnets,
         security_groups,
@@ -109,15 +120,19 @@ pub(super) fn template_status(
     }
 }
 
-fn update_ready(conditions: &mut Vec<Condition>, generation: i64, now: &Time) {
-    let states = [
-        SUBNETS_READY,
-        SECURITY_GROUPS_READY,
-        AMIS_READY,
-        INSTANCE_PROFILE_READY,
-        BLOCK_DEVICE_MAPPINGS_READY,
-    ]
-    .map(|kind| condition_status(conditions, kind, Some(generation)));
+fn update_ready(conditions: &mut Vec<Condition>, family: &AMIFamily, generation: i64, now: &Time) {
+    if let Err(message) = validate_launch_family(family) {
+        return set_condition(
+            conditions,
+            READY,
+            STATUS_FALSE,
+            UNSUPPORTED_AMI_FAMILY,
+            message.into(),
+            generation,
+            now,
+        );
+    }
+    let states = DEPENDENCIES.map(|kind| condition_status(conditions, kind, Some(generation)));
     let (status, message) = if states.contains(&STATUS_FALSE) {
         (
             STATUS_FALSE,

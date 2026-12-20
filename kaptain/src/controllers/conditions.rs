@@ -33,6 +33,7 @@ pub(crate) const INSTANCE_PROFILE_READY: &str = "InstanceProfileReady";
 pub(crate) const SUBNETS_NOT_FOUND: &str = "SubnetsNotFound";
 pub(crate) const SECURITY_GROUPS_NOT_FOUND: &str = "SecurityGroupsNotFound";
 pub(crate) const AMI_NOT_FOUND: &str = "AMINotFound";
+pub(crate) const UNSUPPORTED_AMI_FAMILY: &str = "UnsupportedAMIFamily";
 pub(crate) const ROLE_NOT_FOUND: &str = "RoleNotFound";
 pub(crate) const INSTANCE_PROFILE_CONFLICT: &str = "InstanceProfileConflict";
 pub(crate) const INVALID_SELECTOR: &str = "InvalidSelector";

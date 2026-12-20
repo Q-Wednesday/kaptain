@@ -317,12 +317,6 @@ fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() 
     capped.spec.block_device_mappings[0].ebs.volume_size_gib = Some(IntOrString::Int(16_384));
     assert_eq!(machines, resolve(&capped));
 
-    template.spec.ami_family = AMIFamily::Bottlerocket;
-    template.spec.kubelet.as_mut().unwrap().max_pods = Some(20);
-    assert_eq!(
-        resolve(&template)[0].allocatable[RESOURCE_MEMORY],
-        7002 << 20
-    );
     template.spec.kubelet = None;
     assert_eq!(
         resolve(&template)[0].capacity.resources[RESOURCE_PODS].0,
@@ -331,4 +325,21 @@ fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() 
     template.status.as_mut().unwrap().amis[0].requirements[0].values =
         Some(vec![ARCH_ARM64.into()]);
     assert!(resolve(&template).is_empty());
+}
+
+#[test]
+fn bottlerocket_reserves_memory_for_the_configured_pod_limit() {
+    let catalog = launch_catalog();
+    let mut template = template(&["us-east-1a"]);
+    template.spec.ami_family = AMIFamily::Bottlerocket;
+    template.spec.kubelet.as_mut().unwrap().max_pods = Some(20);
+    let (_, allocatable) = catalog.types["m5.large"]
+        .resources(
+            &template.spec,
+            ARCH_AMD64,
+            None,
+            catalog.vm_memory_overhead_bps,
+        )
+        .unwrap();
+    assert_eq!(allocatable[RESOURCE_MEMORY], 7002 << 20);
 }

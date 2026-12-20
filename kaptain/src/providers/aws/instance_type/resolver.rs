@@ -18,12 +18,12 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
 use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::aws_node_template::AMIFamily;
 
 use super::{InstanceSpec, InstanceTypeCatalog, InstanceTypes, pricing};
 use crate::model::instance_type::InstanceType;
 use crate::model::requirements::matches_selector;
 use crate::providers::aws::disk::{DiskError, DiskInputs, DiskSizes, Disks};
+use crate::providers::aws::validate_launch_family;
 
 pub(crate) struct ResolvedTemplate {
     version: Option<String>,
@@ -93,6 +93,10 @@ impl InstanceTypeCatalog {
         types: impl Iterator<Item = (&'a String, &'a InstanceSpec)>,
         select: impl Fn(InstanceType, &'t str, &DiskSizes) -> T,
     ) -> Result<Vec<T>, DiskError> {
+        // A previous controller version may have published Ready for this family.
+        if validate_launch_family(&template.spec.ami_family).is_err() {
+            return Ok(Vec::new());
+        }
         let disks = Disks::parse(&template.spec)?;
         let Some(status) = &template.status else {
             return Ok(Vec::new());
@@ -105,7 +109,7 @@ impl InstanceTypeCatalog {
         let mut invalid_disks = 0;
         for (name, spec) in types {
             // AL2023 does not support first-generation Graviton.
-            if matches!(template.spec.ami_family, AMIFamily::AL2023) && name.starts_with("a1.") {
+            if name.starts_with("a1.") {
                 continue;
             }
             let inputs = DiskInputs {
