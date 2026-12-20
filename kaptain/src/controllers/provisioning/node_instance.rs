@@ -14,25 +14,26 @@
 
 //! Submit one immutable NodeInstance per plan and bridge the gap until its watch event.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use http::StatusCode;
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::PostParams;
-use kube::runtime::reflector::ObjectRef;
+use kube::runtime::reflector::{ObjectRef, Store};
 use kube::{Api, Resource, ResourceExt};
 use tokio::time::{Instant, timeout};
 
-use super::nomination::{self, NOMINATED_PODS, Selection};
+use super::nomination::{self, NOMINATED_PODS};
 use super::{Provisioner, capacity, pod};
+use crate::controllers::instance_type::PoolResources;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
-use crate::runtime::SharedStore;
+use crate::runtime::{Changes, SharedStore};
 use crate::scheduling::{PlannedNode, PoolView};
 
 const MAX_CREATES: usize = 16;
@@ -76,7 +77,8 @@ impl Provisioner {
             .map(|(name, _)| name.clone())
             .collect();
         self.confirm(names).await;
-        self.cached_instances().await
+        let instances = self.instances.ready().await.ok()?.state();
+        Some(self.with_pending(instances))
     }
 
     async fn confirm(&mut self, names: Vec<String>) {
@@ -105,8 +107,7 @@ impl Provisioner {
         }
     }
 
-    async fn cached_instances(&mut self) -> Option<Vec<Arc<NodeInstance>>> {
-        let mut instances = self.instances.ready().await.ok()?.state();
+    fn with_pending(&mut self, mut instances: Vec<Arc<NodeInstance>>) -> Vec<Arc<NodeInstance>> {
         if !self.pending.is_empty() {
             for instance in &instances {
                 if let Some(name) = &instance.metadata.name {
@@ -115,59 +116,77 @@ impl Provisioner {
             }
             instances.extend(self.pending.values().map(|p| p.instance().clone()));
         }
-        Some(instances)
+        instances
     }
 
     pub(super) async fn submit(&mut self, plans: &[PlannedNode<'_>], pools: &[PoolView<'_>]) {
         let mut reservations = capacity::ReservationCache::default();
-        for window in plans.chunks(MAX_CREATES) {
-            let Some(requests) = self.prepare(window, pools, &mut reservations).await else {
-                return;
-            };
-            let api = &self.api;
-            let mut writes = stream::iter(requests)
-                .map(|instance| async move { (instance.name_any(), create(api, instance).await) })
-                .buffer_unordered(MAX_CREATES);
-            while let Some((name, result)) = writes.next().await {
-                match result {
-                    Ok(pending) => {
-                        self.pending.insert(name, pending);
-                    }
-                    Err(error) => {
-                        tracing::warn!(instance = name, %error, "NodeInstance creation rejected")
-                    }
+        let mut windows = plans.chunks(MAX_CREATES).peekable();
+        let mut snapshot = None;
+        while let Some(&window) = windows.peek() {
+            if snapshot.is_none() {
+                snapshot = Submission::new(self, &mut reservations).await;
+            }
+            let Some(batch) = &mut snapshot else { return };
+            let requests = self.prepare(window, pools, batch).await;
+            // Preparation can yield. Retry this window before sending any stale requests.
+            if !batch.is_current(&mut self.pending) {
+                snapshot = None;
+                continue;
+            }
+            self.write(requests, batch, &mut reservations).await;
+            windows.next();
+        }
+    }
+
+    async fn write(
+        &mut self,
+        requests: Vec<NodeInstance>,
+        batch: &mut Submission,
+        reservations: &mut capacity::ReservationCache,
+    ) {
+        let api = &self.api;
+        let mut writes = stream::iter(requests)
+            .map(|instance| async move { (instance.name_any(), create(api, instance).await) })
+            .buffer_unordered(MAX_CREATES);
+        while let Some((name, result)) = writes.next().await {
+            match result {
+                Ok(pending) => {
+                    let instance = pending.instance();
+                    batch.index(instance, Timestamp::now());
+                    capacity::charge(&mut batch.usage, reservations, Some(instance), None);
+                    self.pending.insert(name, pending);
+                }
+                Err(error) => {
+                    tracing::warn!(instance = name, %error, "NodeInstance creation rejected")
                 }
             }
         }
     }
 
     async fn prepare(
-        &mut self,
+        &self,
         plans: &[PlannedNode<'_>],
         pools: &[PoolView<'_>],
-        reservations: &mut capacity::ReservationCache,
-    ) -> Option<Vec<NodeInstance>> {
-        let instances = self.cached_instances().await?;
-        let nodes = self.nodes.ready().await.ok()?;
-        let usage = capacity::pool_usage(&nodes.state(), &instances, reservations).await;
-        let nominations = nomination::reservations(&instances, Timestamp::now());
-        let names = instances
-            .iter()
-            .filter_map(|i| i.metadata.name.as_deref())
-            .collect();
+        batch: &Submission,
+    ) -> Vec<NodeInstance> {
         let mut budgets = HashMap::new();
         let mut requests = Vec::new();
         for plan in plans {
             let pool = pools[plan.pool].pool;
-            if !pool_current(&self.pools, pool).await
-                || !pods_current(&self.pods, &plan.pods, &nominations).await
-            {
+            if !pool_current(&self.pools, pool).await {
                 continue;
             }
+            let Some(nominations) =
+                current_nominations(&self.pods, &plan.pods, &batch.nominations).await
+            else {
+                continue;
+            };
             // Earlier windows are already in usage. Share the remaining budget
             // across requests in this window before any concurrent POST starts.
             let budget = budgets.entry(plan.pool).or_insert_with(|| {
-                usage
+                batch
+                    .usage
                     .get(&pool.name_any())
                     .copied()
                     .unwrap_or_default()
@@ -175,10 +194,94 @@ impl Provisioner {
                     .unwrap_or_default()
             });
             if plan.try_reserve(budget) {
-                requests.push(build(plan, pools, &names));
+                requests.push(build(plan, pools, nominations, |name| {
+                    self.pending.contains_key(name)
+                        || batch.instances.get(&ObjectRef::new(name)).is_some()
+                }));
             }
         }
-        Some(requests)
+        requests
+    }
+}
+
+pub(super) fn acknowledge(
+    pending: &mut HashMap<String, Pending>,
+    key: &ObjectRef<NodeInstance>,
+) -> bool {
+    match pending.get(&key.name) {
+        Some(Pending::Created(instance, _))
+            if key.extra.resource_version.is_some()
+                && instance.metadata.resource_version == key.extra.resource_version =>
+        {
+            pending.remove(&key.name);
+            true
+        }
+        _ => false,
+    }
+}
+
+struct Submission {
+    nodes: Store<Node>,
+    instances: Store<NodeInstance>,
+    node_changes: Changes<Node>,
+    instance_changes: Changes<NodeInstance>,
+    by_name: HashMap<String, Arc<Node>>,
+    usage: HashMap<String, PoolResources>,
+    nominations: HashMap<String, i64>,
+}
+
+impl Submission {
+    async fn new(
+        provisioner: &mut Provisioner,
+        reservations: &mut capacity::ReservationCache,
+    ) -> Option<Self> {
+        let node_changes = provisioner.nodes.changes();
+        let instance_changes = provisioner.instances.changes();
+        let nodes = provisioner.nodes.ready().await.ok()?.clone();
+        let instances = provisioner.instances.ready().await.ok()?.clone();
+        let snapshot = nodes.state();
+        let machines = provisioner.with_pending(instances.state());
+        let usage = capacity::pool_usage(&snapshot, &machines, reservations).await;
+        let mut batch = Self {
+            nodes,
+            instances,
+            node_changes,
+            instance_changes,
+            by_name: snapshot
+                .into_iter()
+                .map(|node| (node.name_any(), node))
+                .collect(),
+            usage,
+            nominations: HashMap::new(),
+        };
+        let now = Timestamp::now();
+        for instance in &machines {
+            batch.index(instance, now);
+        }
+        Some(batch)
+    }
+
+    fn is_current(&mut self, pending: &mut HashMap<String, Pending>) -> bool {
+        self.node_changes.all_known(|key| {
+            self.by_name
+                .get(&key.name)
+                .zip(self.nodes.get(key))
+                .is_some_and(|(before, after)| capacity::same_node_usage(before, &after))
+        }) && self
+            .instance_changes
+            .all_known(|key| acknowledge(pending, key))
+    }
+
+    fn index(&mut self, instance: &NodeInstance, now: Timestamp) {
+        if instance.metadata.name.is_none() || !nomination::in_flight(instance, now) {
+            return;
+        }
+        let expiry = nomination::expires_at(instance);
+        for pod in nomination::nominated_pods(instance) {
+            // Conflicting nominations block this pod until the last one expires.
+            let until = self.nominations.entry(pod.into()).or_insert(expiry);
+            *until = (*until).max(expiry);
+        }
     }
 }
 
@@ -190,36 +293,42 @@ async fn pool_current(store: &SharedStore<NodePool>, planned: &NodePool) -> bool
         && current.metadata.deletion_timestamp.is_none()
 }
 
-pub(super) async fn pods_current(
+pub(super) async fn current_nominations(
     store: &SharedStore<Pod>,
     planned: &[&Pod],
-    nominations: &Selection<'_>,
-) -> bool {
-    let Ok(pods) = store.ready().await else {
-        return false;
-    };
-    planned.iter().all(|&pod| {
-        let Some(current) = pods.get(&ObjectRef::from_obj(pod)) else {
-            return false;
-        };
-        pod::provisionable(&current)
-            && !nominations.has_nomination(&current)
-            && (std::ptr::eq(current.as_ref(), pod)
-                || (current.spec == pod.spec && current.labels() == pod.labels()))
-    })
+    nominations: &HashMap<String, i64>,
+) -> Option<String> {
+    let pods = store.ready().await.ok()?;
+    let now = Timestamp::now().as_second();
+    let mut names = Vec::with_capacity(planned.len());
+    for &pod in planned {
+        let key = ObjectRef::from_obj(pod);
+        let current = pods.get(&key)?;
+        if !pod::provisionable(&current)
+            || (!std::ptr::eq(current.as_ref(), pod)
+                && (current.spec != pod.spec || current.labels() != pod.labels()))
+        {
+            return None;
+        }
+        let name = format!("{}/{}", key.namespace?, key.name);
+        if nominations.get(&name).is_some_and(|&until| until > now) {
+            return None;
+        }
+        names.push(name);
+    }
+    names.sort_unstable();
+    Some(names.join(","))
 }
 
-fn build(plan: &PlannedNode<'_>, pools: &[PoolView<'_>], existing: &HashSet<&str>) -> NodeInstance {
+fn build(
+    plan: &PlannedNode<'_>,
+    pools: &[PoolView<'_>],
+    nominations: String,
+    exists: impl Fn(&str) -> bool,
+) -> NodeInstance {
     let pool = pools[plan.pool].pool;
     let pool_name = pool.name_any();
-    let mut pods: Vec<_> = plan
-        .pods
-        .iter()
-        .map(|p| format!("{}/{}", p.namespace().unwrap_or_default(), p.name_any()))
-        .collect();
-    pods.sort_unstable();
-    let nominations = pods.join(",");
-    let name = instance_name(&pool_name, &nominations, existing);
+    let name = instance_name(&pool_name, &nominations, exists);
     let (spec, planned_capacity) = plan.launch(pools);
     let mut instance = NodeInstance::new(&name, spec);
     if let Some(node) = &pool.spec.node {
@@ -247,13 +356,13 @@ fn build(plan: &PlannedNode<'_>, pools: &[PoolView<'_>], existing: &HashSet<&str
 
 // Replaying the same nominations before the watch catches up must use the same name.
 // An older, no longer active instance can still exist after its nomination expires.
-fn instance_name(pool: &str, pods: &str, existing: &HashSet<&str>) -> String {
+fn instance_name(pool: &str, pods: &str, exists: impl Fn(&str) -> bool) -> String {
     let mut attempt = 0_u64;
     loop {
         let mut hash = DefaultHasher::new();
         (pool, pods, attempt).hash(&mut hash);
         let name = format!("{pool}-{:016x}", hash.finish());
-        if !existing.contains(name.as_str()) {
+        if !exists(&name) {
             return name;
         }
         attempt += 1;

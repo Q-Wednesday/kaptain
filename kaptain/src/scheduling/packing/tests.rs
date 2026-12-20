@@ -83,6 +83,24 @@ fn demand(pod: &Pod) -> (&Pod, Demand<'_>) {
     (pod, Demand::from_pod(pod.spec.as_ref().unwrap()).unwrap())
 }
 
+// Submission tests need one deterministic plan per Pod, independent of packing order.
+impl InstanceType {
+    pub(crate) fn test_machine() -> Self {
+        machine("east", 1, None)
+    }
+}
+
+impl<'a> PlannedNode<'a> {
+    pub(crate) fn single_pod(pool: PoolView<'_>, pod: &'a Pod) -> Self {
+        Self {
+            pool: 0,
+            pods: vec![pod],
+            requests: demand(pod).1.requests,
+            options: Arc::new(Options::new(pool, [0].into_iter().collect())),
+        }
+    }
+}
+
 #[tokio::test]
 async fn packing_counts_daemons_once_and_preserves_only_real_offerings() {
     let pool = pool("a", 0);

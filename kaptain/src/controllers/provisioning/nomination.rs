@@ -104,7 +104,7 @@ pub(super) fn reservations(instances: &[Arc<NodeInstance>], now: Timestamp) -> S
         let Some(name) = instance.metadata.name.as_deref() else {
             continue;
         };
-        for key in nominated_pods(instance) {
+        for key in nominated_pods(instance).filter_map(|entry| entry.split_once('/')) {
             // Keep the key on conflicts, but do not charge a registered node arbitrarily.
             let slot = result.reservations.entry(key).or_insert(Some(name));
             if *slot != Some(name) {
@@ -116,27 +116,29 @@ pub(super) fn reservations(instances: &[Arc<NodeInstance>], now: Timestamp) -> S
     result
 }
 
-fn nominated_pods(instance: &NodeInstance) -> impl Iterator<Item = (&str, &str)> {
+pub(super) fn nominated_pods(instance: &NodeInstance) -> impl Iterator<Item = &str> {
     instance
         .annotations()
         .get(NOMINATED_PODS)
         .into_iter()
         .flat_map(|names| names.split(','))
-        .filter_map(|entry| entry.trim().split_once('/'))
+        .map(str::trim)
+}
+
+pub(super) fn expires_at(instance: &NodeInstance) -> i64 {
+    instance
+        .metadata
+        .creation_timestamp
+        .as_ref()
+        .map_or(i64::MAX, |created| {
+            created.0.as_second() + NOMINATION_TIMEOUT_SECONDS
+        })
 }
 
 pub(super) fn in_flight(instance: &NodeInstance, now: Timestamp) -> bool {
     // A local request with an uncertain POST has no server timestamp yet.
     // Keep its nomination until the watch or a GET resolves the write.
-    if instance.metadata.deletion_timestamp.is_some()
-        || instance
-            .metadata
-            .creation_timestamp
-            .as_ref()
-            .is_some_and(|created| {
-                now.as_second() - created.0.as_second() >= NOMINATION_TIMEOUT_SECONDS
-            })
-    {
+    if instance.metadata.deletion_timestamp.is_some() || now.as_second() >= expires_at(instance) {
         return false;
     }
     let Some(status) = &instance.status else {
