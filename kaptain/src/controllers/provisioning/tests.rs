@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,24 +22,26 @@ use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::PowerState;
-use kube::ResourceExt;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::watcher::Event;
 use kube::runtime::{reflector, watcher};
-use tokio::sync::mpsc;
+use kube::{Api, Client, ResourceExt};
+use tokio::sync::{OnceCell, mpsc};
 use tokio::time::{Instant, interval};
 
-use super::node_instance::pods_current;
-use super::{Capacity, PodRequests, batcher, capacity, nomination, place, pod};
+use super::node_instance::{Pending, acknowledge, current_nominations};
+use super::{Capacity, PodRequests, Provisioner, batcher, capacity, nomination, place, pod};
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
+use crate::model::instance_type::InstanceType;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
-use crate::runtime::SharedStore;
+use crate::runtime::{SharedStore, WatchedResource};
+use crate::scheduling::{PlannedNode, PoolView};
 
 fn unschedulable(name: &str) -> Pod {
     let mut pod: Pod = serde_saphyr::from_str(
@@ -566,34 +569,150 @@ spec:
     assert_eq!(capacity.nodes["registered"][RESOURCE_PODS], 9);
 }
 
+fn watched<K: WatchedResource>(
+    initial: impl IntoIterator<Item = K>,
+) -> (SharedStore<K>, impl FnMut(Event<K>)) {
+    let (store, mut writer) = reflector::store();
+    let (store, mut observe) = SharedStore::track(store);
+    let mut apply = move |event| {
+        writer.apply_watcher_event(&event);
+        observe(&Ok(event));
+    };
+    apply(Event::Init);
+    for obj in initial {
+        apply(Event::InitApply(obj));
+    }
+    apply(Event::InitDone);
+    (store, apply)
+}
+
 #[tokio::test]
 async fn recheck_rejects_changed_requests_binding_and_new_nominations() {
     let pod = job();
-    let (store, mut writer) = reflector::store();
-    let (store, _observe) = SharedStore::track(store);
-    writer.apply_watcher_event(&Event::Init);
-    writer.apply_watcher_event(&Event::InitApply(pod.clone()));
-    writer.apply_watcher_event(&Event::InitDone);
-    let empty = nomination::Selection::default();
-    assert!(pods_current(&store, &[&pod], &empty).await);
-
-    let mut uncertain = in_flight("default/job");
-    uncertain.metadata.creation_timestamp = None;
-    let mut other = in_flight("default/job");
-    other.metadata.name = Some("other".into());
-    let instances = [Arc::new(uncertain), Arc::new(other)];
-    for snapshot in [&instances[..1], &instances[..]] {
-        let reserved = nomination::reservations(snapshot, Timestamp::UNIX_EPOCH);
-        assert!(!pods_current(&store, &[&pod], &reserved).await);
-    }
+    let (store, mut apply) = watched([pod.clone()]);
+    let empty = HashMap::new();
+    let key = "default/job";
+    assert_eq!(
+        current_nominations(&store, &[&pod], &empty)
+            .await
+            .as_deref(),
+        Some(key)
+    );
+    let reserved = HashMap::from([(key.into(), i64::MAX)]);
+    assert!(
+        current_nominations(&store, &[&pod], &reserved)
+            .await
+            .is_none()
+    );
 
     let mut changed = pod.clone();
     changed.spec.as_mut().unwrap().containers[0].resources =
         Some(serde_saphyr::from_str("{requests: {cpu: '2'}}").unwrap());
-    writer.apply_watcher_event(&Event::Apply(changed));
-    assert!(!pods_current(&store, &[&pod], &empty).await);
+    apply(Event::Apply(changed));
+    assert!(current_nominations(&store, &[&pod], &empty).await.is_none());
     let mut bound = pod.clone();
     bound.spec.as_mut().unwrap().node_name = Some("worker".into());
-    writer.apply_watcher_event(&Event::Apply(bound));
-    assert!(!pods_current(&store, &[&pod], &empty).await);
+    apply(Event::Apply(bound));
+    assert!(current_nominations(&store, &[&pod], &empty).await.is_none());
+}
+
+#[test]
+fn node_status_changes_only_invalidate_usage_when_quota_inputs_change() {
+    let before = worker();
+    let mut after = (*before).clone();
+    after.metadata.resource_version = Some("2".into());
+    after.status.as_mut().unwrap().conditions = None;
+    assert!(capacity::same_node_usage(&before, &after));
+    after.status.as_mut().unwrap().capacity = Some(serde_saphyr::from_str("{cpu: '2'}").unwrap());
+    assert!(!capacity::same_node_usage(&before, &after));
+}
+
+#[tokio::test]
+async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows() {
+    let pool: NodePool = serde_saphyr::from_str(
+        "metadata: {name: workers}\nspec:\n  templateRef: {kind: AWSNodeTemplate, name: default}\n  limits: {cpu: '18'}",
+    ).unwrap();
+    let pools = [PoolView {
+        pool: &pool,
+        types: &[InstanceType::test_machine()],
+        budget: Default::default(),
+        indices: &[(0, 0)],
+        index: &OnceCell::new(),
+        overhead: None,
+    }];
+    let (pods, _) = watched((0..18).map(|i| unschedulable(&format!("job-{i}"))));
+    let jobs = pods.ready().await.unwrap().state();
+    let plans: Vec<_> = jobs
+        .iter()
+        .map(|pod| PlannedNode::single_pod(pools[0], pod))
+        .collect();
+
+    let (pool_store, mut pool_writer) = reflector::store();
+    pool_writer.apply_watcher_event(&Event::Init);
+    pool_writer.apply_watcher_event(&Event::InitApply(pool.clone()));
+    let (instances, mut apply_instance) = watched([]);
+    let mut node = (*worker()).clone();
+    node.status.as_mut().unwrap().capacity = Some(serde_saphyr::from_str("{cpu: '1'}").unwrap());
+    let (nodes, mut apply_node) = watched([node.clone()]);
+
+    // Release one core during the first window. Only one more plan can fit in the second.
+    let mut release = Some(Event::Delete(node));
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        if let Some(event) = release.take() {
+            apply_node(event);
+        }
+        let response = http::Response::new(request.into_body());
+        std::future::ready(Ok::<_, std::convert::Infallible>(response))
+    });
+    let mut provisioner = Provisioner {
+        pods,
+        pools: SharedStore::track(pool_store).0,
+        instances,
+        nodes,
+        api: Api::all(Client::new(service, "default")),
+        pending: Default::default(),
+    };
+    {
+        // Pause prepare at the pool lookup. Another writer takes two cores, leaving 15.
+        let mut submit = pin!(provisioner.submit(&plans, &pools));
+        assert!(futures_util::poll!(&mut submit).is_pending());
+        let mut other = in_flight("");
+        other
+            .labels_mut()
+            .insert(LABEL_NODE_POOL.into(), "workers".into());
+        other
+            .annotations_mut()
+            .insert(capacity::PLANNED_CAPACITY.into(), r#"{"cpu":"2"}"#.into());
+        apply_instance(Event::Apply(other));
+        pool_writer.apply_watcher_event(&Event::InitDone);
+        submit.await;
+    }
+    let next = format!("default/{}", plans[16].pods[0].name_any());
+    assert_eq!(provisioner.pending.len(), 16);
+    assert!(provisioner.pending.values().any(|p| matches!(p,
+        Pending::Created(ni, _) if ni.annotations()[nomination::NOMINATED_PODS] == next
+    )));
+}
+
+#[test]
+fn only_own_confirmed_writes_preserve_the_submission_snapshot() {
+    let (store, mut apply) = watched([]);
+    let mut changes = store.changes();
+    let mut instance = in_flight("default/job");
+    instance.metadata.resource_version = Some("1".into());
+    let created = Pending::Created(Arc::new(instance.clone()), Instant::now());
+    let mut pending = HashMap::from([(instance.name_any(), created)]);
+    apply(Event::Apply(instance.clone()));
+    assert!(changes.all_known(|key| acknowledge(&mut pending, key)));
+    assert!(pending.is_empty());
+
+    pending.insert(
+        instance.name_any(),
+        Pending::Created(Arc::new(instance.clone()), Instant::now()),
+    );
+    instance.metadata.resource_version = Some("2".into());
+    apply(Event::Apply(instance));
+    assert!(!changes.all_known(|key| acknowledge(&mut pending, key)));
+    apply(Event::InitDone);
+    assert!(!changes.all_known(|_| true));
 }

@@ -36,7 +36,7 @@ use tokio::sync::Notify;
 use tokio::time::interval;
 
 use self::watch::ControllerBuilder;
-pub(crate) use shared::SharedStore;
+pub(crate) use shared::{Changes, SharedStore};
 
 const DEFAULT_MAX_CONCURRENT_RECONCILES: u16 = 100;
 pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(30);

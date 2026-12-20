@@ -20,6 +20,7 @@ use std::sync::{Arc, Weak};
 use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Node, Pod, PodSpec};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::PowerState;
@@ -32,7 +33,8 @@ use crate::controllers::conditions::{FAILED, READY, RELEASED, STATUS_TRUE};
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::resources::{
-    Allocatable, Requests, ResourceError, ResourceList, ResourceRequests, units,
+    Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, Requests, ResourceError, ResourceList,
+    ResourceRequests, units,
 };
 use crate::scheduling::{AntiAffinity, DaemonPod, required_anti_affinity};
 
@@ -247,7 +249,7 @@ impl Capacity {
     }
 }
 
-// Only the annotation value is reusable. Every window still checks live machine status.
+// Cache parsed annotation values across submission snapshot rebuilds.
 #[derive(Default)]
 pub(super) struct ReservationCache(HashMap<String, PoolResources>);
 
@@ -316,7 +318,7 @@ async fn account_machines<'a>(
     pools
 }
 
-fn charge(
+pub(super) fn charge(
     pools: &mut HashMap<String, PoolResources>,
     reservations: &mut ReservationCache,
     instance: Option<&NodeInstance>,
@@ -372,6 +374,18 @@ fn take_node<'a>(
         return None;
     }
     by_name.remove(name)
+}
+
+pub(super) fn same_node_usage(before: &Node, after: &Node) -> bool {
+    // An empty capacity falls back to the NodeInstance's planned reservation.
+    fn quota(node: &Node) -> Option<(Option<&Quantity>, Option<&Quantity>)> {
+        let resources = node.status.as_ref()?.capacity.as_ref()?;
+        (!resources.is_empty())
+            .then(|| (resources.get(RESOURCE_CPU), resources.get(RESOURCE_MEMORY)))
+    }
+    provider_id(before) == provider_id(after)
+        && before.labels().get(LABEL_NODE_POOL) == after.labels().get(LABEL_NODE_POOL)
+        && quota(before) == quota(after)
 }
 
 fn provider_id(node: &Node) -> Option<&str> {
