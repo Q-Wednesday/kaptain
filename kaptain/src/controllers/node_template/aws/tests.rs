@@ -12,9 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kaptain_api::v1alpha1::aws_node_template::{AMI, AWSNodeTemplateStatus, SecurityGroup, Subnet};
 
-use super::*;
+use super::gc::protected_profiles;
+use super::status::template_status;
+use crate::controllers::conditions::{
+    BLOCK_DEVICE_MAPPINGS_READY, INVALID_BLOCK_DEVICE_MAPPING, READY, STATUS_FALSE, STATUS_TRUE,
+};
+use crate::providers::aws::{InstanceProfileError, SubnetResolutionError, profile_name};
 
 fn template() -> AWSNodeTemplate {
     let mut template: AWSNodeTemplate =

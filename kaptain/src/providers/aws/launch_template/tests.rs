@@ -24,6 +24,7 @@ use serde_json::json;
 use super::super::disk::AL2023_KUBELET_DEVICE;
 use super::super::instance_type::tests::{launch_catalog, provider};
 use super::*;
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
 use crate::model::resources::RESOURCE_CPU;
 
 fn cluster() -> Cluster {
@@ -80,7 +81,7 @@ fn build(
     t: &AWSNodeTemplate,
     capacity: CapacityType,
 ) -> Result<Vec<Plan>, LaunchTemplateError> {
-    plans(
+    plan::build(
         &launch_catalog(),
         ni,
         t,

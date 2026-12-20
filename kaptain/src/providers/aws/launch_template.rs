@@ -17,6 +17,7 @@
 mod al2023;
 mod ec2;
 mod mime;
+mod plan;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -34,9 +35,8 @@ use aws_sdk_eks::operation::describe_cluster::DescribeClusterError;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kaptain_api::v1alpha1::aws_node_template::{
-    AMIFamily, AWSNodeTemplateStatus, BlockDeviceMapping, Subnet,
+    AMIFamily, AWSNodeTemplateStatus, BlockDeviceMapping,
 };
-use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
 use kube::{Resource, ResourceExt};
 use serde::Serialize;
@@ -47,17 +47,13 @@ use tokio::sync::{Mutex, OnceCell};
 use self::LaunchTemplateError::Invalid;
 use self::al2023::Cluster;
 use self::ec2::ImageRoot;
-use super::disk::{DiskError, DiskSizes};
-use super::instance_type::InstanceTypeCatalog;
+use super::disk::DiskError;
 use super::{AWSProvider, sdk_error_message};
-use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
-use crate::model::instance_type::{CapacityType, InstanceType};
-use crate::model::requirements::satisfies;
-use crate::model::resources::{RESOURCE_PODS, Requests, ResourceError};
+use crate::model::instance_type::CapacityType;
+use crate::model::resources::ResourceError;
 use crate::runtime::conditions::{READY, STATUS_TRUE, condition_status};
 
 const CLUSTER_TAG: &str = "kaptain.sh/cluster";
-const NO_OFFERINGS: LaunchTemplateError = Invalid("no EC2 offerings satisfy the NodeInstance");
 
 #[derive(Debug, Error)]
 pub(super) enum LaunchTemplateError {
@@ -139,14 +135,6 @@ impl LaunchSettings {
     }
 }
 
-// Only these inputs vary between machines in a single planning call.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct LaunchGroup<'a> {
-    image_id: &'a str,
-    max_pods: i64,
-    disks: DiskSizes,
-}
-
 struct Plan {
     template: TemplateData,
     overrides: Vec<Override>,
@@ -191,7 +179,7 @@ impl AWSProvider {
             .get_or_try_init(|| templates.describe_cluster())
             .await?;
         let settings = LaunchSettings::new(template, status, cluster)?;
-        let plans = plans(&catalog, instance, template, status, cluster, capacity)?;
+        let plans = plan::build(&catalog, instance, template, status, cluster, capacity)?;
         let mut groups = Vec::with_capacity(plans.len());
         for plan in plans {
             let data = plan.template;
@@ -289,161 +277,6 @@ fn ready_status<'a>(
         .ok_or(Invalid(
             "AWSNodeTemplate is not ready for its current generation",
         ))
-}
-
-fn plans(
-    catalog: &InstanceTypeCatalog,
-    instance: &NodeInstance,
-    template: &AWSNodeTemplate,
-    status: &AWSNodeTemplateStatus,
-    cluster: &Cluster,
-    capacity: CapacityType,
-) -> Result<Vec<Plan>, LaunchTemplateError> {
-    let requirements = resolve_requirements(instance, &status.subnets, capacity)?;
-    let groups = group_offerings(catalog, template, &requirements)?;
-    let mut plans = Vec::with_capacity(groups.len());
-    for (group, overrides) in groups {
-        let data = TemplateData {
-            image_id: group.image_id.into(),
-            disks: group.disks.mappings(&template.spec)?,
-            user_data: cluster.user_data(
-                instance,
-                capacity,
-                group.max_pods,
-                template.spec.user_data.as_deref(),
-            )?,
-        };
-        plans.push(Plan {
-            template: data,
-            overrides,
-        });
-    }
-    Ok(plans)
-}
-
-struct LaunchRequirements<'a> {
-    names: &'a [String],
-    rules: Vec<&'a Requirement>,
-    labels: &'a BTreeMap<String, String>,
-    requests: Requests<'a>,
-    subnets: BTreeMap<&'a str, &'a str>,
-    capacity: CapacityType,
-}
-
-fn resolve_requirements<'a>(
-    instance: &'a NodeInstance,
-    subnets: &'a [Subnet],
-    capacity: CapacityType,
-) -> Result<LaunchRequirements<'a>, LaunchTemplateError> {
-    let labels = instance.labels();
-    let mut subnets = select_subnets(subnets);
-    if let Some(zone) = labels.get(LABEL_ZONE) {
-        subnets.retain(|z, _| *z == zone);
-    }
-    let mut names = None;
-    let mut rules = Vec::new();
-    for rule in &instance.spec.requirements {
-        match (rule.key.as_str(), &rule.operator) {
-            // Catalog lookup enforces just the first allowlist.
-            (LABEL_INSTANCE_TYPE, RequirementOperator::In) if names.is_none() => {
-                names = Some(rule.values.as_slice());
-            }
-            (LABEL_ZONE, _) => subnets.retain(|zone, _| satisfies(rule, Some(zone))),
-            (LABEL_CAPACITY_TYPE, _) => {
-                if !satisfies(rule, Some(capacity.as_str())) {
-                    return Err(NO_OFFERINGS);
-                }
-            }
-            _ => rules.push(rule),
-        }
-    }
-    let names = names.ok_or(Invalid("NodeInstance has no instance type allowlist"))?;
-    if subnets.is_empty()
-        || labels
-            .get(LABEL_CAPACITY_TYPE)
-            .is_some_and(|v| v != capacity.as_str())
-    {
-        return Err(NO_OFFERINGS);
-    }
-
-    Ok(LaunchRequirements {
-        names,
-        rules,
-        labels,
-        requests: Requests::from_list(&instance.spec.requests)?,
-        subnets,
-        capacity,
-    })
-}
-
-// Status has no free IP counts. Pick the lowest subnet ID in each zone.
-fn select_subnets(subnets: &[Subnet]) -> BTreeMap<&str, &str> {
-    let mut selected = BTreeMap::new();
-    for subnet in subnets.iter().filter(|s| !s.id.is_empty()) {
-        let id = selected
-            .entry(subnet.zone.as_str())
-            .or_insert(subnet.id.as_str());
-        *id = (*id).min(subnet.id.as_str());
-    }
-    selected
-}
-
-impl LaunchRequirements<'_> {
-    fn matches(&self, machine: &InstanceType) -> bool {
-        self.requests.fits_free(&machine.allocatable)
-            && self
-                .labels
-                .iter()
-                .all(|(key, value)| machine.labels.get(key).is_none_or(|v| v == value))
-            && self.rules.iter().all(|rule| {
-                let value = machine
-                    .labels
-                    .get(&rule.key)
-                    .or_else(|| self.labels.get(&rule.key));
-                satisfies(rule, value.map(String::as_str))
-            })
-    }
-}
-
-type Groups<'a> = BTreeMap<LaunchGroup<'a>, Vec<Override>>;
-
-fn group_offerings<'a>(
-    catalog: &InstanceTypeCatalog,
-    template: &'a AWSNodeTemplate,
-    requirements: &LaunchRequirements<'_>,
-) -> Result<Groups<'a>, LaunchTemplateError> {
-    let mut groups = Groups::new();
-    for (machine, image_id, disks) in catalog.launch_candidates(template, requirements.names)? {
-        if !requirements.matches(&machine) {
-            continue;
-        }
-        let group = LaunchGroup {
-            image_id,
-            max_pods: machine.allocatable[RESOURCE_PODS],
-            disks,
-        };
-        let overrides = groups.entry(group).or_default();
-        for offer in machine.offerings {
-            if offer.capacity_type != requirements.capacity {
-                continue;
-            }
-            let Some(subnet) = requirements.subnets.get(offer.zone.as_str()) else {
-                continue;
-            };
-            overrides.push(
-                Override::builder()
-                    .instance_type(machine.name.as_str().into())
-                    .availability_zone(offer.zone)
-                    .subnet_id(*subnet)
-                    .build(),
-            );
-        }
-    }
-    groups.retain(|_, overrides| !overrides.is_empty());
-    if groups.is_empty() {
-        return Err(NO_OFFERINGS);
-    }
-    Ok(groups)
 }
 
 #[cfg(test)]
