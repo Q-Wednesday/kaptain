@@ -148,6 +148,15 @@ fn applies_remaining_requirements_after_catalog_lookup() {
 }
 
 #[test]
+fn previously_ready_bottlerocket_templates_cannot_schedule_or_launch() {
+    let mut t = template();
+    t.spec.ami_family = AMIFamily::Bottlerocket;
+    let catalog = launch_catalog();
+    assert!(catalog.resolve(&t, None).unwrap().types.is_empty());
+    assert!(matches!(ready_status(&instance(), &t), Err(Invalid(_))));
+}
+
+#[test]
 fn rejects_stale_template_readiness() {
     let mut t = template();
     t.metadata.generation = Some(5);

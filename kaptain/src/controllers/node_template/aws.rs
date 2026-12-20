@@ -29,9 +29,9 @@ use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
 use kube::{Api, Client, ResourceExt};
 use thiserror::Error;
 
-use self::status::template_status;
+use self::status::{DEPENDENCIES, template_status};
 use crate::controllers::cluster_version::ClusterVersion;
-use crate::controllers::conditions::{READY, STATUS_TRUE};
+use crate::controllers::conditions::{STATUS_TRUE, condition_status};
 use crate::controllers::defaults::REFRESH_INTERVAL;
 use crate::providers::aws::{AWSProvider, InstanceProfileError};
 use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler};
@@ -194,16 +194,7 @@ async fn resolve(
         profile,
         Time(k8s_openapi::jiff::Timestamp::now()),
     );
-    let interval = if status
-        .conditions
-        .iter()
-        .any(|c| c.type_ == READY && c.status == STATUS_TRUE)
-    {
-        REFRESH_INTERVAL
-    } else {
-        RETRY_INTERVAL
-    };
-    let action = Action::requeue(interval);
+    let action = Action::requeue(refresh_interval(&status.conditions, generation));
     if template.status.as_ref() == Some(&status) {
         return Ok(action);
     }
@@ -227,6 +218,18 @@ async fn resolve(
         );
     }
     Ok(action)
+}
+
+fn refresh_interval(conditions: &[Condition], generation: i64) -> Duration {
+    // An unsupported launch family can mask a transient dependency failure in Ready.
+    if DEPENDENCIES
+        .iter()
+        .all(|kind| condition_status(conditions, kind, Some(generation)) == STATUS_TRUE)
+    {
+        REFRESH_INTERVAL
+    } else {
+        RETRY_INTERVAL
+    }
 }
 
 async fn finalize(

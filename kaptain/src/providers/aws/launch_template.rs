@@ -255,6 +255,16 @@ impl LaunchTemplates {
     }
 }
 
+/// Discovery can resolve images before we support their bootstrap format.
+pub(crate) fn validate_launch_family(family: &AMIFamily) -> Result<(), &'static str> {
+    match family {
+        AMIFamily::AL2023 => Ok(()),
+        AMIFamily::Bottlerocket => {
+            Err("Bottlerocket launch templates are not supported. Use AL2023.")
+        }
+    }
+}
+
 fn ready_status<'a>(
     instance: &NodeInstance,
     template: &'a AWSNodeTemplate,
@@ -263,9 +273,7 @@ fn ready_status<'a>(
     if reference.kind != AWSNodeTemplate::kind(&()) || reference.name != template.name_any() {
         return Err(Invalid("AWSNodeTemplate does not match spec.templateRef"));
     }
-    if !matches!(template.spec.ami_family, AMIFamily::AL2023) {
-        return Err(Invalid("only AL2023 launch templates are supported"));
-    }
+    validate_launch_family(&template.spec.ami_family).map_err(Invalid)?;
     template
         .status
         .as_ref()

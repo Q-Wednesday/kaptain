@@ -15,14 +15,20 @@
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::aws_node_template::{AMI, AWSNodeTemplateStatus, SecurityGroup, Subnet};
+use kaptain_api::v1alpha1::aws_node_template::{
+    AMI, AMIFamily, AWSNodeTemplateStatus, SecurityGroup, Subnet,
+};
 
 use super::gc::protected_profiles;
+use super::refresh_interval;
 use super::status::template_status;
 use crate::controllers::conditions::{
-    BLOCK_DEVICE_MAPPINGS_READY, INVALID_BLOCK_DEVICE_MAPPING, READY, STATUS_FALSE, STATUS_TRUE,
+    AMIS_READY, BLOCK_DEVICE_MAPPINGS_READY, INVALID_BLOCK_DEVICE_MAPPING, READY, STATUS_FALSE,
+    STATUS_TRUE, UNSUPPORTED_AMI_FAMILY,
 };
+use crate::controllers::defaults::REFRESH_INTERVAL;
 use crate::providers::aws::{InstanceProfileError, SubnetResolutionError, profile_name};
+use crate::runtime::RETRY_INTERVAL;
 
 fn template() -> AWSNodeTemplate {
     let mut template: AWSNodeTemplate =
@@ -128,6 +134,51 @@ fn resolution_is_stable_and_new_generations_do_not_reuse_ready() {
     let recovered = resolved_status(&template, now(4));
     assert_eq!(recovered.amis, amis());
     assert_eq!(condition(&recovered, "Ready").status, "True");
+}
+
+#[test]
+fn unsupported_launch_family_preserves_images_and_recovers_on_spec_change() {
+    let mut template = template();
+    template.spec.ami_family = AMIFamily::Bottlerocket;
+    let status = resolved_status(&template, now(1));
+    assert_eq!(status.amis, amis());
+    assert_eq!(condition(&status, AMIS_READY).status, STATUS_TRUE);
+    let ready = condition(&status, READY);
+    assert_eq!(ready.status, STATUS_FALSE);
+    assert_eq!(ready.reason, UNSUPPORTED_AMI_FAMILY);
+
+    template.status = Some(status);
+    template.metadata.generation = Some(5);
+    template.spec.ami_family = AMIFamily::AL2023;
+    let recovered = resolved_status(&template, now(2));
+    assert_eq!(condition(&recovered, READY).status, STATUS_TRUE);
+}
+
+#[test]
+fn unsupported_launch_family_still_retries_failed_dependencies() {
+    let mut template = template();
+    template.spec.ami_family = AMIFamily::Bottlerocket;
+    let generation = template.metadata.generation.unwrap();
+    let failed = template_status(
+        &template,
+        Ok(subnets()),
+        Ok(security_groups()),
+        Ok(amis()),
+        Err(InstanceProfileError::Unconfirmed("waiting for IAM")),
+        now(1),
+    );
+    assert_eq!(condition(&failed, READY).reason, UNSUPPORTED_AMI_FAMILY);
+    assert_eq!(
+        refresh_interval(&failed.conditions, generation),
+        RETRY_INTERVAL
+    );
+
+    template.status = Some(failed);
+    let recovered = resolved_status(&template, now(2));
+    assert_eq!(
+        refresh_interval(&recovered.conditions, generation),
+        REFRESH_INTERVAL
+    );
 }
 
 #[test]

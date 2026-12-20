@@ -34,6 +34,7 @@ pub(crate) use ami::AMIResolutionError;
 pub(crate) use disk::validate_disks;
 pub(crate) use instance_profile::{InstanceProfileError, profile_name};
 pub(crate) use instance_type::{DiscoveryError, ResolvedTemplate};
+pub(crate) use launch_template::validate_launch_family;
 pub(crate) use security_group::SecurityGroupResolutionError;
 pub(crate) use subnet::SubnetResolutionError;
 
