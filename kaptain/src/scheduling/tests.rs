@@ -23,9 +23,9 @@ use crate::labels::{
     ARCH_AMD64, ARCH_ARM64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY,
     LABEL_INSTANCE_TYPE,
 };
-use crate::providers::instance_type::{
-    Capacity, CapacityType, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_NVIDIA_GPU,
-    RESOURCE_PODS,
+use crate::model::instance_type::{Capacity, CapacityType};
+use crate::model::resources::{
+    RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_NVIDIA_GPU, RESOURCE_PODS,
 };
 
 impl<'a> BatchMatches<'a> {

@@ -20,8 +20,9 @@ use kaptain_api::v1alpha1::aws_node_template::AMIFamily;
 
 use super::InstanceSpec;
 use crate::labels::ARCH_ARM64;
-use crate::providers::instance_type::{
-    Allocatable, Capacity, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
+use crate::model::instance_type::Capacity;
+use crate::model::resources::{
+    Allocatable, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
 };
 
 const GIB: i64 = 1 << 30;

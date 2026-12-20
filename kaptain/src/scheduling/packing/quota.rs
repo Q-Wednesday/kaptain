@@ -20,7 +20,7 @@ use bit_set::BitSet;
 
 use super::PlannedNode;
 use super::launch::LaunchOptions;
-use crate::providers::instance_type::{Capacity, HourlyPrice};
+use crate::model::instance_type::{Capacity, HourlyPrice};
 use crate::scheduling::PoolView;
 
 /// Whole-machine quota remaining after registered and in-flight capacity.

@@ -17,13 +17,13 @@
 use std::borrow::Cow;
 
 use bit_set::BitSet;
-use k8s_openapi::api::core::v1::{Node, NodeSelectorRequirement, NodeSelectorTerm, PodSpec, Taint};
+use k8s_openapi::api::core::v1::{Node, NodeSelectorTerm, PodSpec, Taint};
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
-use super::requirements::{self, EXISTS, IN, NOT_IN};
 use super::{Eligibility, OfferingIndex, PoolView, needs_hostname};
 use crate::labels::LABEL_HOSTNAME;
+use crate::model::requirements::{self, EXISTS, IN, NOT_IN, matches_selector};
 
 const NODE_NAME_FIELD: &str = "metadata.name";
 const NO_SCHEDULE: &str = "NoSchedule";
@@ -363,17 +363,14 @@ fn required_terms(spec: &PodSpec) -> Option<&[NodeSelectorTerm]> {
 fn matches_term(term: &NodeSelectorTerm, node: &Node) -> bool {
     let expressions = term.match_expressions.as_deref().unwrap_or_default();
     let fields = term.match_fields.as_deref().unwrap_or_default();
-    let matches = |r: &NodeSelectorRequirement, value: Option<&str>| {
-        requirements::matches(&r.operator, r.values.as_deref().unwrap_or_default(), value)
-    };
 
     !(expressions.is_empty() && fields.is_empty())
         && expressions
             .iter()
-            .all(|r| matches(r, node.labels().get(&r.key).map(String::as_str)))
+            .all(|r| matches_selector(r, node.labels().get(&r.key).map(String::as_str)))
         && fields
             .iter()
-            .all(|r| r.key == NODE_NAME_FIELD && matches(r, node.metadata.name.as_deref()))
+            .all(|r| r.key == NODE_NAME_FIELD && matches_selector(r, node.metadata.name.as_deref()))
 }
 
 impl<'a> Term<'a> {

@@ -20,7 +20,7 @@ use k8s_openapi::api::core::v1::{Node, Pod, PodAffinityTerm};
 use kube::ResourceExt;
 use kube::core::{Expression, ParseExpressionError, Selector, SelectorExt};
 
-use crate::scheduling::Eligibility;
+use crate::model::Eligibility;
 
 #[derive(Default)]
 pub(crate) struct AntiAffinity {

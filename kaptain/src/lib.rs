@@ -28,6 +28,7 @@ macro_rules! sample {
 mod config;
 mod controllers;
 mod labels;
+mod model;
 mod providers;
 mod runtime;
 mod scheduling;

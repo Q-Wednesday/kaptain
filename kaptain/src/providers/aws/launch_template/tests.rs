@@ -24,7 +24,7 @@ use serde_json::json;
 use super::super::disk::AL2023_KUBELET_DEVICE;
 use super::super::instance_type::tests::{launch_catalog, provider};
 use super::*;
-use crate::providers::instance_type::RESOURCE_CPU;
+use crate::model::resources::RESOURCE_CPU;
 
 fn cluster() -> Cluster {
     let eks = EKSCluster::builder()

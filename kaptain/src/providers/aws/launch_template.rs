@@ -51,10 +51,10 @@ use super::disk::{DiskError, DiskSizes};
 use super::instance_type::InstanceTypeCatalog;
 use super::{AWSProvider, sdk_error_message};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
-use crate::providers::instance_type::{CapacityType, InstanceType, RESOURCE_PODS};
+use crate::model::instance_type::{CapacityType, InstanceType};
+use crate::model::requirements::satisfies;
+use crate::model::resources::{RESOURCE_PODS, Requests, ResourceError};
 use crate::runtime::conditions::{READY, STATUS_TRUE, condition_status};
-use crate::scheduling::requirements::satisfies;
-use crate::scheduling::resources::{Requests, ResourceError};
 
 const CLUSTER_TAG: &str = "kaptain.sh/cluster";
 const NO_OFFERINGS: LaunchTemplateError = Invalid("no EC2 offerings satisfy the NodeInstance");

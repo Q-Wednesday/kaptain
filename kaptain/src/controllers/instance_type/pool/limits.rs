@@ -20,9 +20,8 @@ use k8s_quantity::Quantity as ParsedQuantity;
 use kaptain_api::v1alpha1::node_pool::PoolLimits;
 
 use super::PoolError;
-use crate::providers::instance_type::{RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
+use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, ResourceList, units};
 use crate::scheduling::PoolBudget;
-use crate::scheduling::resources::units;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PoolResources {

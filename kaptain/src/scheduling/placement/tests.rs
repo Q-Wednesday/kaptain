@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::providers::instance_type::{RESOURCE_CPU, RESOURCE_PODS};
+use crate::model::resources::{RESOURCE_CPU, RESOURCE_PODS};
 
 fn remaining<'a>(result: &Placement<'a>) -> Vec<&'a Pod> {
     result.unplaced.iter().map(|(pod, _)| *pod).collect()

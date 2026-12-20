@@ -15,6 +15,7 @@
 //! Reuse label matches and resource fits within one batch and its immutable pool snapshot.
 
 mod cache;
+mod fit;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -24,9 +25,10 @@ use bit_set::BitSet;
 use k8s_openapi::api::core::v1::PodSpec;
 
 use self::cache::{FitCache, Group};
+use self::fit::{Fit, offering_fit};
 use super::constraints::{MatchResult, PodConstraints};
-use super::resources::{Fit, Requests};
 use super::{CHECKS_PER_YIELD, Demand, Eligibility, OfferingIndex, PoolView};
+use crate::model::resources::Requests;
 
 pub(crate) struct BatchMatches<'a> {
     pub(super) pools: &'a [PoolView<'a>],
@@ -219,7 +221,7 @@ impl PoolMatch {
             if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
-            match requests.fits(pool, id) {
+            match offering_fit(pool, id, requests) {
                 Eligibility::Rejected => {}
                 Eligibility::Matched if i < matched.len() => accepted.push(id),
                 _ => pending.push(id),

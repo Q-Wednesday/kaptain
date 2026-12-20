@@ -20,8 +20,6 @@ mod daemonset;
 mod index;
 mod packing;
 mod placement;
-pub(crate) mod requirements;
-pub(crate) mod resources;
 
 use k8s_openapi::api::core::v1::{PodAffinityTerm, PodSpec};
 use kaptain_api::v1alpha1::NodePool;
@@ -33,18 +31,11 @@ pub(crate) use self::index::OfferingIndex;
 pub(crate) use self::packing::{PlannedNode, PoolBudget};
 pub(crate) use self::placement::{AntiAffinity, Demand, place};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_NODE_POOL, LABEL_ZONE};
-use crate::providers::instance_type::{InstanceType, Offering};
+use crate::model::Eligibility;
+use crate::model::instance_type::{InstanceType, Offering};
 
 const CHECKS_PER_YIELD: usize = 1_024;
 const DO_NOT_SCHEDULE: &str = "DoNotSchedule";
-
-/// AND takes the minimum, OR takes the maximum. A static match still needs a capacity check.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum Eligibility {
-    Rejected,
-    Deferred,
-    Matched,
-}
 
 /// Borrow one pool's filtered snapshot. The order of the index pairs defines its offering IDs.
 #[derive(Clone, Copy)]

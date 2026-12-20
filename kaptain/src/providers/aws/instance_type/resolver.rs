@@ -20,9 +20,10 @@ use std::sync::{Arc, Weak};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::aws_node_template::AMIFamily;
 
-use super::{InstanceSpec, InstanceTypeCatalog, InstanceTypes, labels, pricing};
+use super::{InstanceSpec, InstanceTypeCatalog, InstanceTypes, pricing};
+use crate::model::instance_type::InstanceType;
+use crate::model::requirements::matches_selector;
 use crate::providers::aws::disk::{DiskError, DiskInputs, DiskSizes, Disks};
-use crate::providers::instance_type::InstanceType;
 
 pub(crate) struct ResolvedTemplate {
     version: Option<String>,
@@ -151,7 +152,7 @@ impl InstanceTypeCatalog {
             .filter(|ami| {
                 ami.requirements
                     .iter()
-                    .all(|req| labels::matches(&labels, req))
+                    .all(|req| matches_selector(req, labels.get(&req.key).map(String::as_str)))
             })
             .min_by_key(|ami| &ami.id)?;
         let offerings = spec.offerings(name, zones, &self.spot);

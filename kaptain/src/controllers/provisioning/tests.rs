@@ -37,7 +37,7 @@ use crate::controllers::conditions::{
 };
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
-use crate::providers::instance_type::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
+use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
 use crate::runtime::SharedStore;
 
 fn unschedulable(name: &str) -> Pod {

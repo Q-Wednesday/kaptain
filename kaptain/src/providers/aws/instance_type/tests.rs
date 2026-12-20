@@ -24,11 +24,11 @@ use kaptain_api::v1alpha1::aws_node_template::{AMI, AMIFamily, Subnet, VolumeTyp
 
 use super::*;
 use crate::labels::{LABEL_ARCH, LABEL_REGION};
-use crate::providers::instance_type::{
+use crate::model::resources::{
     RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
 };
 
-fn template(zones: &[&str]) -> AWSNodeTemplate {
+pub(in crate::providers::aws) fn template(zones: &[&str]) -> AWSNodeTemplate {
     let mut template: AWSNodeTemplate =
         serde_saphyr::from_str(sample!("awsnodetemplate.yaml")).unwrap();
     let status = template.status.get_or_insert_default();
@@ -73,11 +73,13 @@ fn instance(name: &str, classes: &[UsageClassType]) -> InstanceTypeInfo {
 
 pub(in crate::providers::aws) fn launch_catalog() -> InstanceTypeCatalog {
     let types = [
-        ("c5.large", 2, 4096, 3, 10),
-        ("m5.large", 2, 8192, 3, 10),
-        ("m5.xlarge", 4, 16384, 4, 15),
+        ("c5.large", 2, 4096, 3, 10, None),
+        ("m5.large", 2, 8192, 3, 10, None),
+        ("m5.xlarge", 4, 16384, 4, 15, None),
+        ("g5.xlarge", 4, 16384, 4, 15, Some(RESOURCE_NVIDIA_GPU)),
+        ("g4ad.xlarge", 4, 16384, 4, 15, Some(RESOURCE_AMD_GPU)),
     ]
-    .map(|(name, vcpus, memory_mib, enis, ips)| {
+    .map(|(name, vcpus, memory_mib, enis, ips, gpu)| {
         let (name, mut spec) = InstanceSpec::from_ec2(&instance(
             name,
             &[UsageClassType::OnDemand, UsageClassType::Spot],
@@ -87,6 +89,9 @@ pub(in crate::providers::aws) fn launch_catalog() -> InstanceTypeCatalog {
         spec.memory_mib = memory_mib;
         spec.max_enis = Some(enis);
         spec.ipv4_per_eni = Some(ips);
+        if let Some(resource) = gpu {
+            spec.gpus.insert(resource, 1);
+        }
         spec.zones = BTreeSet::from(["us-east-1a".into(), "us-east-1b".into()]);
         (name, spec)
     });

@@ -26,8 +26,8 @@ use tokio::sync::OnceCell;
 
 pub(crate) use self::limits::PoolResources;
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
-use crate::providers::instance_type::{CapacityType, InstanceType, Offering};
-use crate::scheduling::requirements::satisfies;
+use crate::model::instance_type::{CapacityType, InstanceType, Offering};
+use crate::model::requirements::satisfies;
 use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, PoolBudget, PoolView};
 
 #[derive(Debug, Error)]
