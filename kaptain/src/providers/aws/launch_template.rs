@@ -15,25 +15,38 @@
 //! Resolve a NodeInstance into reusable AL2023 launch templates and real EC2 offerings.
 
 mod al2023;
+mod ec2;
 mod mime;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use aws_config::SdkConfig;
 use aws_sdk_ec2::error::SdkError;
-use aws_sdk_ec2::types::FleetLaunchTemplateOverridesRequest as Override;
+use aws_sdk_ec2::operation::create_launch_template::CreateLaunchTemplateError;
+use aws_sdk_ec2::operation::describe_images::DescribeImagesError;
+use aws_sdk_ec2::types::{
+    FleetLaunchTemplateConfigRequest as TemplateConfig,
+    FleetLaunchTemplateOverridesRequest as Override,
+    FleetLaunchTemplateSpecificationRequest as TemplateVersion,
+};
 use aws_sdk_eks::operation::describe_cluster::DescribeClusterError;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kaptain_api::v1alpha1::aws_node_template::{
     AMIFamily, AWSNodeTemplateStatus, BlockDeviceMapping, Subnet,
 };
 use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
 use kube::{Resource, ResourceExt};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 use self::LaunchTemplateError::Invalid;
 use self::al2023::Cluster;
+use self::ec2::ImageRoot;
 use super::disk::{DiskError, DiskSizes};
 use super::instance_type::InstanceTypeCatalog;
 use super::{AWSProvider, sdk_error_message};
@@ -43,6 +56,7 @@ use crate::runtime::conditions::{READY, STATUS_TRUE, condition_status};
 use crate::scheduling::requirements::satisfies;
 use crate::scheduling::resources::{Requests, ResourceError};
 
+const CLUSTER_TAG: &str = "kaptain.sh/cluster";
 const NO_OFFERINGS: LaunchTemplateError = Invalid("no EC2 offerings satisfy the NodeInstance");
 
 #[derive(Debug, Error)]
@@ -55,12 +69,74 @@ pub(super) enum LaunchTemplateError {
     Resource(#[from] ResourceError),
     #[error("DescribeCluster failed: {}", sdk_error_message(.0.as_ref()))]
     DescribeCluster(#[source] Box<SdkError<DescribeClusterError>>),
+    #[error("DescribeImages failed: {}", sdk_error_message(.0.as_ref()))]
+    DescribeImages(#[source] Box<SdkError<DescribeImagesError>>),
+    #[error("CreateLaunchTemplate failed: {}", sdk_error_message(.0.as_ref()))]
+    Create(#[source] Box<SdkError<CreateLaunchTemplateError>>),
 }
+
+type Key = [u8; 32];
 
 pub(super) struct LaunchTemplates {
     eks: aws_sdk_eks::Client,
     name: Option<String>,
     cluster: OnceCell<Cluster>,
+    roots: Mutex<HashMap<String, Arc<OnceCell<ImageRoot>>>>,
+    entries: Mutex<HashMap<Key, Arc<Entry>>>,
+}
+
+struct Entry {
+    token: String,
+    template: OnceCell<TemplateVersion>,
+}
+
+#[derive(Serialize)]
+struct LaunchSettings {
+    profile: String,
+    security_groups: Vec<String>,
+    tags: BTreeMap<String, String>,
+}
+
+impl LaunchSettings {
+    fn new(
+        template: &AWSNodeTemplate,
+        status: &AWSNodeTemplateStatus,
+        cluster: &Cluster,
+    ) -> Result<Self, LaunchTemplateError> {
+        let profile = status
+            .instance_profile
+            .as_ref()
+            .filter(|name| !name.is_empty())
+            .ok_or(Invalid("missing instance profile"))?;
+        let mut security_groups: Vec<_> = status
+            .security_groups
+            .iter()
+            .map(|sg| sg.id.clone())
+            .collect();
+        security_groups.sort_unstable();
+        security_groups.dedup();
+        if security_groups.first().is_none_or(String::is_empty) {
+            return Err(Invalid("missing security group ID"));
+        }
+        let mut tags = template.spec.tags.clone();
+        tags.insert(CLUSTER_TAG.into(), cluster.name.clone());
+        tags.insert(
+            super::OWNER_TAG.into(),
+            template
+                .uid()
+                .ok_or(Invalid("missing AWSNodeTemplate UID"))?,
+        );
+        Ok(Self {
+            profile: profile.clone(),
+            security_groups,
+            tags,
+        })
+    }
+
+    fn cache_key(&self, template: &TemplateData) -> Key {
+        let data = serde_json::to_vec(&(self, template)).expect("serializable launch settings");
+        Sha256::digest(data).into()
+    }
 }
 
 // Only these inputs vary between machines in a single planning call.
@@ -71,15 +147,16 @@ struct LaunchGroup<'a> {
     disks: DiskSizes,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used during EC2 launch template creation")
-)]
 struct Plan {
+    template: TemplateData,
+    overrides: Vec<Override>,
+}
+
+#[derive(Serialize)]
+struct TemplateData {
     image_id: String,
     disks: Vec<BlockDeviceMapping>,
     user_data: String,
-    overrides: Vec<Override>,
 }
 
 impl AWSProvider {
@@ -90,20 +167,106 @@ impl AWSProvider {
     }
 }
 
+// Only the AWS Fleet caller needs these operations. Keep them off the public API.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by the upcoming Fleet integration")
+)]
+impl AWSProvider {
+    /// Prepare templates for one purchase option. This never launches an instance.
+    pub(super) async fn ensure_launch_templates(
+        &self,
+        instance: &NodeInstance,
+        template: &AWSNodeTemplate,
+        capacity: CapacityType,
+    ) -> Result<Vec<TemplateConfig>, LaunchTemplateError> {
+        let status = ready_status(instance, template)?;
+        let catalog = self
+            .instance_types()
+            .await
+            .ok_or(Invalid("EC2 instance types not ready"))?;
+        let templates = &self.launch_templates;
+        let cluster = templates
+            .cluster
+            .get_or_try_init(|| templates.describe_cluster())
+            .await?;
+        let settings = LaunchSettings::new(template, status, cluster)?;
+        let plans = plans(&catalog, instance, template, status, cluster, capacity)?;
+        let mut groups = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let data = plan.template;
+            let root = self.image_root(&data.image_id).await?;
+            if !root.supports(&data.disks) {
+                tracing::debug!(
+                    image_id = data.image_id,
+                    ?root,
+                    "Skipping incompatible AL2023 root volume"
+                );
+                continue;
+            }
+            let entry = templates.entry(settings.cache_key(&data)).await?;
+            let version = entry
+                .template
+                .get_or_try_init(|| self.create_template(&entry.token, &settings, data))
+                .await?;
+            groups.push(
+                TemplateConfig::builder()
+                    .launch_template_specification(version.clone())
+                    .set_overrides(Some(plan.overrides))
+                    .build(),
+            );
+        }
+        if groups.is_empty() {
+            return Err(Invalid(
+                "no launch template has a compatible AL2023 AMI root volume",
+            ));
+        }
+        Ok(groups)
+    }
+
+    /// Called when EC2 reports a previously cached template is missing.
+    pub(super) async fn invalidate_launch_template(&self, id: &str) {
+        self.launch_templates
+            .entries
+            .lock()
+            .await
+            .retain(|_, entry| {
+                entry
+                    .template
+                    .get()
+                    .is_none_or(|v| v.launch_template_id() != Some(id))
+            });
+    }
+}
+
 impl LaunchTemplates {
     pub(super) fn new(config: &SdkConfig) -> Self {
         Self {
             eks: aws_sdk_eks::Client::new(config),
             name: None,
             cluster: OnceCell::new(),
+            roots: Mutex::default(),
+            entries: Mutex::default(),
         }
+    }
+
+    // Keep the same token if EC2 created the template but its response was lost.
+    async fn entry(&self, key: Key) -> Result<Arc<Entry>, LaunchTemplateError> {
+        let mut entries = self.entries.lock().await;
+        if let Some(entry) = entries.get(&key) {
+            return Ok(entry.clone());
+        }
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| Invalid("failed to generate EC2 client token"))?;
+        let entry = Arc::new(Entry {
+            token: URL_SAFE_NO_PAD.encode(random),
+            template: OnceCell::new(),
+        });
+        entries.insert(key, entry.clone());
+        Ok(entry)
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used during EC2 launch template creation")
-)]
 fn ready_status<'a>(
     instance: &NodeInstance,
     template: &'a AWSNodeTemplate,
@@ -128,10 +291,6 @@ fn ready_status<'a>(
         ))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used during EC2 launch template creation")
-)]
 fn plans(
     catalog: &InstanceTypeCatalog,
     instance: &NodeInstance,
@@ -144,7 +303,7 @@ fn plans(
     let groups = group_offerings(catalog, template, &requirements)?;
     let mut plans = Vec::with_capacity(groups.len());
     for (group, overrides) in groups {
-        plans.push(Plan {
+        let data = TemplateData {
             image_id: group.image_id.into(),
             disks: group.disks.mappings(&template.spec)?,
             user_data: cluster.user_data(
@@ -153,6 +312,9 @@ fn plans(
                 group.max_pods,
                 template.spec.user_data.as_deref(),
             )?,
+        };
+        plans.push(Plan {
+            template: data,
             overrides,
         });
     }

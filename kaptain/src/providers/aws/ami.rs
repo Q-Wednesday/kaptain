@@ -95,6 +95,9 @@ impl AWSProvider {
         let mut images = BTreeMap::new();
         while let Some(result) = results.next().await {
             let image = result.map_err(|e| AMIResolutionError::DescribeImages(Box::new(e)))?;
+            if matches!(spec.ami_family, AMIFamily::AL2023) {
+                self.launch_templates.record_image(&image).await;
+            }
             let variant = image.image_id().and_then(|id| variants.get(id)).copied();
             if let Some(ami) = candidate(image, variant)? {
                 images.insert(ami.id.clone(), ami);

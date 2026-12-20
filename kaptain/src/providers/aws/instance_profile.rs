@@ -20,10 +20,9 @@ use aws_sdk_iam::error::ProvideErrorMetadata;
 use aws_sdk_iam::types::{InstanceProfile, Tag};
 use thiserror::Error;
 
-use super::{AWSProvider, sdk_error_message};
+use super::{AWSProvider, OWNER_TAG, sdk_error_message};
 
 const PROFILE_PATH_PREFIX: &str = "/kaptain/";
-const OWNER_TAG: &str = "kaptain.sh/awsnodetemplate-uid";
 
 #[derive(Debug, Error)]
 pub(crate) enum InstanceProfileError {
