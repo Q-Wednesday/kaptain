@@ -37,7 +37,7 @@ use crate::controllers::conditions::{
     FAILED, INITIALIZED, LAUNCHED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };
 use crate::controllers::instance_type::PoolResources;
-use crate::controllers::node_instance::ATTEMPT;
+use crate::controllers::node_instance::{ATTEMPT, FINALIZER};
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::instance_type::InstanceType;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
@@ -278,6 +278,9 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     }
     node.status = None;
     assert_eq!(nominated(&node, 900), 0);
+    // Preparing templates spans the deadline, before a Fleet attempt exists.
+    node.finalizers_mut().push(FINALIZER.into());
+    assert_eq!(nominated(&node, 901), 1);
 
     node.annotations_mut()
         .insert(ATTEMPT.into(), "pending".into());

@@ -32,6 +32,7 @@ use tokio::sync::mpsc;
 
 use self::capacity::{Capacity, PodRequests};
 use self::node_instance::Pending;
+pub(super) use self::nomination::nomination_deadline;
 use super::instance_type::{Candidates, ResolvedCandidates};
 use crate::runtime::{Manager, SharedStore};
 use crate::scheduling::{BatchMatches, Demand, place};
