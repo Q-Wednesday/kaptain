@@ -13,7 +13,26 @@ spec:
     singular: nodeinstance
   scope: Cluster
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .metadata.labels.node\.kubernetes\.io/instance-type
+      name: Type
+      type: string
+    - jsonPath: .metadata.labels.kaptain\.sh/capacity-type
+      name: Capacity
+      type: string
+    - jsonPath: .metadata.labels.topology\.kubernetes\.io/zone
+      name: AZ
+      type: string
+    - jsonPath: .status.nodeName
+      name: NodeName
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Auto-generated derived type for NodeInstanceSpec via `CustomResource`
