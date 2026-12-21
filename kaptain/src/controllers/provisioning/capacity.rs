@@ -27,9 +27,9 @@ use kaptain_api::v1alpha1::node_instance::PowerState;
 use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 
-use super::nomination::{Selection, has_condition, in_flight};
+use super::nomination::{Selection, active_until};
 use super::pod;
-use crate::controllers::conditions::{FAILED, READY, RELEASED, STATUS_TRUE};
+use crate::controllers::conditions::{FAILED, READY, RELEASED, STATUS_TRUE, has_condition};
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::resources::{
@@ -92,7 +92,7 @@ impl Capacity {
                 {
                     return;
                 }
-                if node.is_none() && in_flight(instance, now) {
+                if node.is_none() && active_until(instance, now).is_some() {
                     result.launching(instance);
                 }
             }

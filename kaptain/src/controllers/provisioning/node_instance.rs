@@ -273,10 +273,9 @@ impl Submission {
     }
 
     fn index(&mut self, instance: &NodeInstance, now: Timestamp) {
-        if instance.metadata.name.is_none() || !nomination::in_flight(instance, now) {
+        let Some(expiry) = nomination::active_until(instance, now) else {
             return;
-        }
-        let expiry = nomination::expires_at(instance);
+        };
         for pod in nomination::nominated_pods(instance) {
             // Conflicting nominations block this pod until the last one expires.
             let until = self.nominations.entry(pod.into()).or_insert(expiry);

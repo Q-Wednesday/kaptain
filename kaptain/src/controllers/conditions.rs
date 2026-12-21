@@ -15,11 +15,13 @@
 //! Condition updates, types, and reasons shared by resource controllers.
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
+use kaptain_api::v1alpha1::NodeInstance;
 
 pub(crate) use crate::runtime::conditions::{
-    READY, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, condition_status,
+    READY, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, condition_status, current_condition,
 };
 
+pub(crate) const LAUNCHED: &str = "Launched";
 pub(crate) const INITIALIZED: &str = "Initialized";
 pub(crate) const FAILED: &str = "Failed";
 pub(crate) const RELEASED: &str = "Released";
@@ -45,6 +47,12 @@ pub(crate) const TEMPLATE_REF_RESOLVED: &str = "TemplateRefResolved";
 pub(crate) const UNSUPPORTED_KIND: &str = "UnsupportedKind";
 pub(crate) const TEMPLATE_NOT_FOUND: &str = "TemplateNotFound";
 pub(crate) const TEMPLATE_DELETING: &str = "TemplateDeleting";
+
+pub(super) fn has_condition(instance: &NodeInstance, kind: &str) -> bool {
+    instance.status.as_ref().is_some_and(|status| {
+        condition_status(&status.conditions, kind, instance.metadata.generation) == STATUS_TRUE
+    })
+}
 
 /// Keep specific failure reasons on the dependent conditions.
 pub(super) fn set_ready(
