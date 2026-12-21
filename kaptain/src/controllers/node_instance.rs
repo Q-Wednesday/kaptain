@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Drive a NodeInstance from an immutable request to one owned EC2 instance.
+//! Drive a NodeInstance from an immutable request through node initialization.
 
 mod launch;
+mod nodes;
+mod registration;
 mod status;
 
 use std::sync::Arc;
 
+use k8s_openapi::api::core::v1::Node;
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
 use kube::api::PostParams;
 use kube::runtime::controller::Action;
@@ -29,6 +32,7 @@ use kube::{Api, Client, Resource, ResourceExt};
 use thiserror::Error;
 
 use self::launch::Launch;
+use self::nodes::Registrations;
 use super::conditions::{RELEASED, has_condition};
 use crate::providers::aws::AWSProvider;
 use crate::providers::aws::instance::{InstanceError, Termination};
@@ -39,6 +43,8 @@ pub(super) const ATTEMPT: &str = "kaptain.sh/launch-attempt";
 
 struct Controller {
     api: Api<NodeInstance>,
+    node_api: Api<Node>,
+    registrations: Arc<Registrations>,
     events: Recorder,
     templates: SharedStore<AWSNodeTemplate>,
     provider: Arc<AWSProvider>,
@@ -64,13 +70,20 @@ pub(super) fn register(
     template_api: &Api<AWSNodeTemplate>,
     provider: Arc<AWSProvider>,
 ) {
+    let node_api = Api::all(client.clone());
+    let registrations = Arc::new(Registrations::new(manager.store(&node_api)));
     let controller = Controller {
         events: Recorder::new(client.clone(), FINALIZER.into()),
         api: Api::all(client),
+        node_api: node_api.clone(),
+        registrations: registrations.clone(),
         templates: manager.store(template_api),
         provider,
     };
-    manager.controller(controller).register();
+    manager
+        .controller(controller)
+        .watch(&node_api, move |_, node| registrations.for_node(node))
+        .register();
 }
 
 fn uid(ni: &NodeInstance) -> Result<&str, Error> {
@@ -143,6 +156,7 @@ impl Controller {
     }
 
     async fn cleanup(&self, ni: &NodeInstance) -> Result<Action, Error> {
+        self.registrations.remove(ni);
         let (id, observed) = match cleanup_target(ni)? {
             Cleanup::Released => return Ok(Action::await_change()),
             Cleanup::Pending => {

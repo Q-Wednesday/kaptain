@@ -100,8 +100,16 @@ pub struct NodeProperties {
     ))]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(validation = (
+        "self.all(t, t.key != 'kaptain.sh/unregistered')",
+        "kaptain.sh/unregistered is reserved for node registration"
+    ))]
     pub taints: Vec<Taint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(validation = (
+        "self.all(t, t.key != 'kaptain.sh/unregistered')",
+        "kaptain.sh/unregistered is reserved for node registration"
+    ))]
     pub startup_taints: Vec<Taint>,
 }
 

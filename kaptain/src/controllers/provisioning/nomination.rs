@@ -26,8 +26,9 @@ use kube::runtime::reflector::ObjectRef;
 
 use super::pod;
 use crate::controllers::conditions::{
-    FAILED, INITIALIZED, LAUNCHED, READY, RELEASED, STATUS_TRUE, current_condition, has_condition,
+    FAILED, INITIALIZED, LAUNCHED, READY, REGISTERED, RELEASED, has_condition, true_since,
 };
+use crate::controllers::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS};
 use crate::controllers::node_instance::{ATTEMPT, FINALIZER};
 
 pub(super) const NOMINATED_PODS: &str = "kaptain.sh/nominated-pods";
@@ -152,9 +153,7 @@ pub(super) fn active_until(instance: &NodeInstance, now: Timestamp) -> Option<i6
     {
         return None;
     }
-    let launched = status
-        .and_then(|s| current_condition(&s.conditions, LAUNCHED, instance.metadata.generation))
-        .filter(|c| c.status == STATUS_TRUE);
+    let launched = true_since(instance, LAUNCHED);
     // The finalizer is observed before planning starts. An outstanding attempt
     // keeps the nomination even during deletion until cleanup confirms release.
     let deleting = instance.metadata.deletion_timestamp.is_some();
@@ -167,10 +166,12 @@ pub(super) fn active_until(instance: &NodeInstance, now: Timestamp) -> Option<i6
     if deleting {
         return None;
     }
-    // A recovered launch still needs the full registration window.
-    let expiry = launched.map_or_else(
-        || nomination_deadline(instance),
-        |c| c.last_transition_time.0.as_second() + NOMINATION_TIMEOUT_SECONDS,
-    );
+    let expiry = if let Some(registered) = true_since(instance, REGISTERED) {
+        registered + INITIALIZATION_TIMEOUT_SECONDS
+    } else if let Some(launched) = launched {
+        launched + REGISTRATION_TIMEOUT_SECONDS
+    } else {
+        nomination_deadline(instance)
+    };
     (now.as_second() < expiry).then_some(expiry)
 }

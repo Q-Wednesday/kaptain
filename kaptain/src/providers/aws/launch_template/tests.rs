@@ -209,7 +209,7 @@ fn al2023_user_data_preserves_node_config_and_script_boundaries() {
         config["spec"]["kubelet"]["flags"],
         json!([
             "--node-labels=example.com/team=platform,kaptain.sh/capacity-type=spot,kaptain.sh/nodepool=workers",
-            "--register-with-taints=dedicated=ci:NoSchedule,init=:NoExecute"
+            "--register-with-taints=dedicated=ci:NoSchedule,init=:NoExecute,kaptain.sh/unregistered=:NoExecute"
         ])
     );
     assert!(plain.ends_with("}\r\n--KAPTAIN--\r\n"));

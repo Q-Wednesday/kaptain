@@ -25,6 +25,7 @@ use super::LaunchTemplateError::{self, Invalid};
 use super::{LaunchTemplates, mime};
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL};
 use crate::model::instance_type::CapacityType;
+use crate::model::node::{NO_EXECUTE, TAINT_UNREGISTERED};
 
 const API_VERSION: &str = "node.eks.aws/v1alpha1";
 const KIND: &str = "NodeConfig";
@@ -119,11 +120,11 @@ impl Cluster {
                 )
             })
             .collect::<Vec<_>>();
-        if !taints.is_empty() {
-            taints.sort_unstable();
-            taints.dedup();
-            flags.push(format!("--register-with-taints={}", taints.join(",")));
-        }
+        // Keep workloads off the node until registration has applied its labels.
+        taints.push(format!("{TAINT_UNREGISTERED}=:{NO_EXECUTE}"));
+        taints.sort_unstable();
+        taints.dedup();
+        flags.push(format!("--register-with-taints={}", taints.join(",")));
         let config = json!({
             "apiVersion": API_VERSION,
             "kind": KIND,

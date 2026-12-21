@@ -23,7 +23,7 @@ use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::aws_node_template::{AMI, AMIFamily, Subnet, VolumeType};
 
 use super::*;
-use crate::labels::{LABEL_ARCH, LABEL_REGION};
+use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_ARCH, LABEL_INSTANCE_FAMILY, LABEL_REGION};
 use crate::model::resources::{
     RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
 };
@@ -292,6 +292,11 @@ fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() 
     assert_eq!(types.len(), 1);
     let machine = &types[0];
     assert_eq!(machine.labels[LABEL_REGION], "us-east-1");
+    let labels = catalog.registration_labels("m5.large").unwrap();
+    assert_eq!(labels[LABEL_INSTANCE_FAMILY], "m5");
+    let mut expected = machine.labels.clone();
+    expected.retain(|key, _| key.starts_with(KAPTAIN_LABEL_PREFIX));
+    assert_eq!(labels, expected);
     assert_eq!(machine.offerings.len(), 1);
     assert_eq!(machine.offerings[0].zone, "us-east-1b");
     assert_eq!(machine.capacity.resources[RESOURCE_PODS].0, "58");

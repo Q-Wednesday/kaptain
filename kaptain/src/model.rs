@@ -15,6 +15,7 @@
 //! Shared instance types, label requirements and resource calculations.
 
 pub(crate) mod instance_type;
+pub(crate) mod node;
 pub(crate) mod requirements;
 pub(crate) mod resources;
 

@@ -153,12 +153,12 @@ impl Controller {
     pub(super) async fn apply(&self, ni: &NodeInstance) -> Result<Action, Error> {
         if has_condition(ni, RELEASED) {
             if has_condition(ni, FAILED) {
-                return status::delete_failed(&self.api, &self.events, ni).await;
+                return status::delete_failed(&self.api, &self.events, ni, LAUNCHED).await;
             }
             return Ok(Action::await_change());
         }
         if has_condition(ni, LAUNCHED) {
-            return Ok(Action::await_change());
+            return self.reconcile_node(ni).await;
         }
         match self.advance(ni).await {
             Err(Error::Kubernetes(e)) => match &e {

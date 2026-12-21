@@ -29,9 +29,10 @@ use kube::runtime::reflector::ObjectRef;
 
 use super::nomination::{Selection, active_until};
 use super::pod;
-use crate::controllers::conditions::{FAILED, READY, RELEASED, STATUS_TRUE, has_condition};
+use crate::controllers::conditions::{FAILED, RELEASED, has_condition, ready_status};
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
+use crate::model::node::provider_id;
 use crate::model::resources::{
     Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, Requests, ResourceError, ResourceList,
     ResourceRequests, units,
@@ -199,17 +200,14 @@ impl Capacity {
     }
 
     fn registered(&mut self, node: &Node) {
-        let Some(status) = &node.status else { return };
+        let Some(status) = ready_status(node) else {
+            return;
+        };
         if node.metadata.deletion_timestamp.is_some()
             || node
                 .spec
                 .as_ref()
                 .is_some_and(|s| s.unschedulable == Some(true))
-            || !status
-                .conditions
-                .iter()
-                .flatten()
-                .any(|c| c.type_ == READY && c.status == STATUS_TRUE)
         {
             return;
         }
@@ -386,14 +384,6 @@ pub(super) fn same_node_usage(before: &Node, after: &Node) -> bool {
     provider_id(before) == provider_id(after)
         && before.labels().get(LABEL_NODE_POOL) == after.labels().get(LABEL_NODE_POOL)
         && quota(before) == quota(after)
-}
-
-fn provider_id(node: &Node) -> Option<&str> {
-    node.spec
-        .as_ref()?
-        .provider_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
 }
 
 fn resources(values: &ResourceList) -> Result<Allocatable, ResourceError> {
