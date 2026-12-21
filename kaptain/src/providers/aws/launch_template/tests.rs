@@ -19,6 +19,7 @@ use aws_sdk_eks::types::{Certificate, Cluster as EKSCluster, KubernetesNetworkCo
 use base64::engine::general_purpose::STANDARD;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 use serde_json::json;
 
 use super::super::disk::AL2023_KUBELET_DEVICE;
@@ -42,22 +43,31 @@ fn cluster() -> Cluster {
 }
 
 fn instance() -> NodeInstance {
+    instance_for(
+        &["c5.large", "m5.large", "m5.xlarge"],
+        &["us-east-1a"],
+        CapacityType::OnDemand,
+    )
+}
+
+fn instance_for(types: &[&str], zones: &[&str], capacity: CapacityType) -> NodeInstance {
     serde_json::from_value(json!({
-        "metadata": {"name": "private-ni", "labels": {
+        "metadata": {"name": "private-ni", "uid": "ni-uid", "labels": {
             "example.com/team": "platform", "kaptain.sh/nodepool": "workers",
             "kubernetes.io/arch": "amd64"
         }},
         "spec": {
             "templateRef": {"kind":"AWSNodeTemplate","name":"aws-default"},
             "requirements": [
-                {"key":LABEL_INSTANCE_TYPE,"operator":"In","values":["c5.large","m5.large","m5.xlarge"]},
-                {"key":LABEL_ZONE,"operator":"In","values":["us-east-1a"]},
-                {"key":LABEL_CAPACITY_TYPE,"operator":"In","values":["on-demand"]}
+                {"key":LABEL_INSTANCE_TYPE,"operator":"In","values":types},
+                {"key":LABEL_ZONE,"operator":"In","values":zones},
+                {"key":LABEL_CAPACITY_TYPE,"operator":"In","values":[capacity.as_str()]}
             ],
             "taints": [{"key":"dedicated","value":"ci","effect":"NoSchedule"}],
             "startupTaints": [{"key":"init","effect":"NoExecute"}]
         }
-    })).unwrap()
+    }))
+    .unwrap()
 }
 
 fn template() -> AWSNodeTemplate {
@@ -129,9 +139,11 @@ fn groups_compatible_types_and_preserves_their_pod_limits() {
 fn applies_remaining_requirements_after_catalog_lookup() {
     let t = template();
     let mut ni = instance();
-    let mut allowed = ni.spec.requirements[0].clone();
-    allowed.values = vec!["m5.large".into()];
-    ni.spec.requirements.push(allowed);
+    ni.spec.requirements.push(Requirement {
+        key: LABEL_INSTANCE_TYPE.into(),
+        operator: RequirementOperator::In,
+        values: vec!["m5.large".into()],
+    });
     let groups = build(&ni, &t, CapacityType::OnDemand).unwrap();
     assert_eq!(groups.len(), 1);
     let [only] = groups[0].overrides.as_slice() else {
@@ -213,17 +225,16 @@ fn al2023_user_data_preserves_node_config_and_script_boundaries() {
 #[test]
 fn cache_key_tracks_template_settings_but_ignores_fleet_overrides() {
     let mut t = template();
-    let mut ni = instance();
     let key = |ni: &NodeInstance, t: &AWSNodeTemplate| {
         let settings = LaunchSettings::new(t, ready_status(ni, t).unwrap(), &cluster()).unwrap();
         let plans = build(ni, t, CapacityType::OnDemand).unwrap();
         settings.cache_key(&plans[0].template)
     };
-    ni.spec.requirements[0].values = vec!["c5.large".into()];
+    let ni = instance_for(&["c5.large"], &["us-east-1a"], CapacityType::OnDemand);
     let initial = key(&ni, &t);
     t.status.as_mut().unwrap().security_groups.reverse();
+    let mut ni = instance_for(&["m5.large"], &["us-east-1a"], CapacityType::OnDemand);
     ni.metadata.name = Some("another".into());
-    ni.spec.requirements[0].values = vec!["m5.large".into()];
     assert_eq!(initial, key(&ni, &t));
     t.spec.tags.insert("team".into(), "ci".into());
     assert_ne!(initial, key(&ni, &t));
@@ -232,8 +243,7 @@ fn cache_key_tracks_template_settings_but_ignores_fleet_overrides() {
 #[test]
 fn ec2_request_combines_shared_settings_and_resolved_disks() {
     let mut t = template();
-    let mut ni = instance();
-    ni.spec.requirements[0].values = vec!["m5.large".into()];
+    let ni = instance_for(&["m5.large"], &["us-east-1a"], CapacityType::OnDemand);
     let mut extra = t.spec.block_device_mappings[0].clone();
     extra.device_name = "/dev/xvdf".into();
     extra.ebs.volume_size_gib = None;
@@ -257,8 +267,12 @@ fn ec2_request_combines_shared_settings_and_resolved_disks() {
     assert_eq!(disks[1].ebs().unwrap().volume_size(), None);
 }
 
-#[tokio::test]
-async fn only_groups_large_enough_for_the_ami_survive() {
+pub(in crate::providers::aws) async fn cached_templates(
+    types: &[&str],
+    zones: &[&str],
+    capacity: CapacityType,
+    root_gib: i32,
+) -> (AWSProvider, NodeInstance, AWSNodeTemplate) {
     let mut provider = provider();
     *provider.instance_types.get_mut() = launch_catalog();
     let cache = &provider.launch_templates;
@@ -269,17 +283,15 @@ async fn only_groups_large_enough_for_the_ami_survive() {
         .block_device_mappings(
             ImageDevice::builder()
                 .device_name(AL2023_KUBELET_DEVICE)
-                .ebs(EbsBlockDevice::builder().volume_size(42).build())
+                .ebs(EbsBlockDevice::builder().volume_size(root_gib).build())
                 .build(),
         )
         .build();
     cache.record_image(&image).await;
 
-    let mut ni = instance();
+    let ni = instance_for(types, zones, capacity);
     let t = template();
-    let capacity = CapacityType::OnDemand;
     let settings = LaunchSettings::new(&t, ready_status(&ni, &t).unwrap(), &cluster()).unwrap();
-    // Both groups are cached, but the AMI needs more than the smaller group's 40 GiB.
     for plan in build(&ni, &t, capacity).unwrap() {
         let entry = cache
             .entry(settings.cache_key(&plan.template))
@@ -287,16 +299,26 @@ async fn only_groups_large_enough_for_the_ami_survive() {
             .unwrap();
         entry.template.set(template_version(&entry.token)).unwrap();
     }
+    (provider, ni, t)
+}
+
+#[tokio::test]
+async fn only_groups_large_enough_for_the_ami_survive() {
+    let capacity = CapacityType::OnDemand;
+    // Both groups are cached, but the AMI needs more than the smaller group's 40 GiB.
+    let (provider, ni, t) =
+        cached_templates(&["m5.large", "m5.xlarge"], &["us-east-1a"], capacity, 42).await;
     let groups = provider
         .ensure_launch_templates(&ni, &t, capacity)
         .await
-        .unwrap();
+        .unwrap()
+        .configs;
     assert_eq!(groups.len(), 1);
     let [only] = groups[0].overrides() else {
         panic!("expected one compatible override")
     };
     assert_eq!(only.instance_type().unwrap().as_str(), "m5.xlarge");
-    ni.spec.requirements[0].values = vec!["m5.large".into()];
+    let ni = instance_for(&["m5.large"], &["us-east-1a"], capacity);
     assert!(matches!(
         provider.ensure_launch_templates(&ni, &t, capacity).await,
         Err(Invalid(_))

@@ -92,7 +92,10 @@ pub(in crate::providers::aws) fn launch_catalog() -> InstanceTypeCatalog {
         if let Some(resource) = gpu {
             spec.gpus.insert(resource, 1);
         }
-        spec.zones = BTreeSet::from(["us-east-1a".into(), "us-east-1b".into()]);
+        spec.zones.insert("us-east-1a".into());
+        if name != "c5.large" {
+            spec.zones.insert("us-east-1b".into());
+        }
         (name, spec)
     });
     InstanceTypeCatalog {

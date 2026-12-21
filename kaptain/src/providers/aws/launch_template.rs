@@ -135,6 +135,11 @@ impl LaunchSettings {
     }
 }
 
+pub(super) struct PreparedTemplates {
+    pub(super) configs: Vec<TemplateConfig>,
+    pub(super) tags: BTreeMap<String, String>,
+}
+
 struct Plan {
     template: TemplateData,
     overrides: Vec<Override>,
@@ -153,21 +158,14 @@ impl AWSProvider {
         self.launch_templates.cluster.take();
         self
     }
-}
 
-// Only the AWS Fleet caller needs these operations. Keep them off the public API.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by the upcoming Fleet integration")
-)]
-impl AWSProvider {
     /// Prepare templates for one purchase option. This never launches an instance.
     pub(super) async fn ensure_launch_templates(
         &self,
         instance: &NodeInstance,
         template: &AWSNodeTemplate,
         capacity: CapacityType,
-    ) -> Result<Vec<TemplateConfig>, LaunchTemplateError> {
+    ) -> Result<PreparedTemplates, LaunchTemplateError> {
         let status = ready_status(instance, template)?;
         let catalog = self
             .instance_types()
@@ -209,10 +207,17 @@ impl AWSProvider {
                 "no launch template has a compatible AL2023 AMI root volume",
             ));
         }
-        Ok(groups)
+        Ok(PreparedTemplates {
+            configs: groups,
+            tags: settings.tags,
+        })
     }
 
     /// Called when EC2 reports a previously cached template is missing.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "pending NodeInstance lifecycle integration")
+    )]
     pub(super) async fn invalidate_launch_template(&self, id: &str) {
         self.launch_templates
             .entries
@@ -288,4 +293,4 @@ fn ready_status<'a>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
