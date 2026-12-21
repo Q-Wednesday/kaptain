@@ -26,8 +26,9 @@ mod provisioning;
 use std::error::Error;
 use std::sync::Arc;
 
-use kube::Client;
+use kube::{Api, Client};
 
+use self::instance_type::{CandidateResolver, InstanceCatalog};
 use crate::providers::aws::AWSProvider;
 use crate::runtime::Manager;
 use crate::{CloudProvider, Config};
@@ -38,7 +39,7 @@ use crate::{CloudProvider, Config};
 /// Returns an error if cloud initialization or shutdown signal handling fails.
 pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Error>> {
     let mut manager = Manager::default();
-    let (template_api, candidates) = match config.cloud_provider {
+    match config.cloud_provider {
         CloudProvider::AWS => {
             let provider = Arc::new(
                 AWSProvider::load()
@@ -55,13 +56,25 @@ pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Erro
                 &template_api,
                 provider.clone(),
             );
-            let candidates =
-                instance_type::register(&mut manager, kube_client.clone(), &template_api, provider);
-            (template_api, candidates)
+            instance_type::aws::register(&mut manager, provider.clone());
+            register_with_templates(&mut manager, kube_client, template_api, provider);
         }
-    };
-    provisioning::register(&mut manager, kube_client.clone(), candidates);
-    node_pool::register(&mut manager, kube_client, template_api);
+    }
     manager.run().await?;
     Ok(())
 }
+
+// Keep the template API and its matching catalog in the same provider branch.
+fn register_with_templates<C: InstanceCatalog>(
+    manager: &mut Manager,
+    kube_client: Client,
+    template_api: Api<C::Template>,
+    catalog: Arc<C>,
+) {
+    let candidates = CandidateResolver::new(catalog, manager.store(&template_api));
+    provisioning::register(manager, kube_client.clone(), candidates);
+    node_pool::register(manager, kube_client, template_api);
+}
+
+#[cfg(test)]
+mod tests;

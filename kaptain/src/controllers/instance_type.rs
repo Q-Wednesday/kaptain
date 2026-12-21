@@ -12,159 +12,128 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Refresh regional data independently and resolve candidates once per batch.
+//! Resolve eligible pools against one provider catalog snapshot per batch.
 
+pub(super) mod aws;
 mod pool;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
 
 use k8s_openapi::api::apps::v1::DaemonSet;
+use kaptain_api::v1alpha1::NodePool;
 use kaptain_api::v1alpha1::node_pool::PoolLifecycle;
-use kaptain_api::v1alpha1::{AWSNodeTemplate, NodePool};
 use kube::runtime::reflector::ObjectRef;
-use kube::{Api, Client, Resource, ResourceExt};
-use tokio::time::sleep;
+use kube::{Resource, ResourceExt};
 
 pub(super) use self::pool::PoolResources;
 use self::pool::{DaemonSets, PoolCandidates};
 use super::conditions::{READY, STATUS_TRUE, condition_status};
 use super::node_template::NodeTemplate;
-use crate::providers::aws::{AWSProvider, DiscoveryError, ResolvedTemplate};
-use crate::runtime::{Manager, RETRY_INTERVAL, SharedStore};
+use crate::model::instance_type::InstanceType;
+use crate::runtime::SharedStore;
 
-const INSTANCE_TYPE_INTERVAL: Duration = Duration::from_hours(12);
+pub(super) trait InstanceCatalog: Send + Sync + 'static {
+    type Template: NodeTemplate;
+    type Snapshot: Send;
+    type Cached: Send;
 
-pub(super) struct Candidates {
-    provider: Arc<AWSProvider>,
-    pools: SharedStore<NodePool>,
-    daemon_sets: SharedStore<DaemonSet>,
-    templates: SharedStore<AWSNodeTemplate>,
-    cache: ResolvedCandidates,
+    /// A missing catalog defers the batch.
+    fn snapshot(&self) -> impl Future<Output = Option<Self::Snapshot>> + Send;
+
+    /// Validate any cached result against the snapshot. Failure skips only this template.
+    fn resolve(
+        snapshot: &Self::Snapshot,
+        template: &Self::Template,
+        cached: Option<Self::Cached>,
+    ) -> Option<(Self::Cached, Arc<[InstanceType]>)>;
 }
 
-#[derive(Default)]
-pub(super) struct ResolvedCandidates {
-    daemon_sets: Vec<Arc<DaemonSet>>,
-    pub(super) templates: BTreeMap<String, ResolvedTemplate>,
-    pub(super) pools: BTreeMap<String, PoolCandidates>,
+/// Provisioning borrows the pool choices without depending on the provider's template cache.
+pub(super) struct ResolvedCandidates<'a> {
+    pub(super) template_count: usize,
+    pub(super) pools: &'a BTreeMap<String, PoolCandidates>,
 }
 
-pub(super) fn register(
-    manager: &mut Manager,
-    kube_client: Client,
-    template_api: &Api<AWSNodeTemplate>,
-    provider: Arc<AWSProvider>,
-) -> Candidates {
-    manager.add(run(
-        provider.clone(),
-        INSTANCE_TYPE_INTERVAL,
-        AWSProvider::refresh_instance_types,
-    ));
-    manager.add(run(
-        provider.clone(),
-        INSTANCE_TYPE_INTERVAL,
-        AWSProvider::refresh_spot_prices,
-    ));
-    Candidates {
-        provider,
-        pools: manager.store(&Api::all(kube_client.clone())),
-        daemon_sets: manager.store(&Api::all(kube_client)),
-        templates: manager.store(template_api),
-        cache: ResolvedCandidates::default(),
-    }
+pub(super) struct CandidateResolver<C: InstanceCatalog> {
+    catalog: Arc<C>,
+    templates: SharedStore<C::Template>,
+    template_cache: BTreeMap<String, C::Cached>,
+    pool_cache: BTreeMap<String, PoolCandidates>,
+    previous_daemon_sets: Vec<Arc<DaemonSet>>,
 }
 
-impl Candidates {
-    pub(super) async fn daemon_sets(&self) -> Option<Vec<Arc<DaemonSet>>> {
-        Some(
-            self.daemon_sets
-                .ready()
-                .await
-                .ok()?
-                .state_filter(|ds| ds.metadata.deletion_timestamp.is_none()),
-        )
+impl<C: InstanceCatalog> CandidateResolver<C> {
+    pub(super) fn new(catalog: Arc<C>, templates: SharedStore<C::Template>) -> Self {
+        Self {
+            catalog,
+            templates,
+            template_cache: BTreeMap::new(),
+            pool_cache: BTreeMap::new(),
+            previous_daemon_sets: Vec::new(),
+        }
     }
 
-    /// Resolve each referenced template once from the same catalog snapshot.
     pub(super) async fn resolve(
         &mut self,
+        pools: &SharedStore<NodePool>,
         usage: &HashMap<String, PoolResources>,
-        daemon_sets: Vec<Arc<DaemonSet>>,
-    ) -> Option<&ResolvedCandidates> {
-        let pools = self.pools.ready().await.ok()?;
+        mut daemon_sets: Vec<Arc<DaemonSet>>,
+    ) -> Option<ResolvedCandidates<'_>> {
+        let pools = pools.ready().await.ok()?;
         let templates = self.templates.ready().await.ok()?;
-        let catalog = self.provider.instance_types().await?;
+        let snapshot = self.catalog.snapshot().await?;
         let mut by_template = BTreeMap::new();
-        for pool in pools.state_filter(active_pool) {
+        for pool in pools.state_filter(active_pool::<C::Template>) {
             by_template
                 .entry(pool.spec.template_ref.name.clone())
                 .or_insert_with(Vec::new)
                 .push(pool);
         }
 
-        let mut resolved = ResolvedCandidates {
-            daemon_sets,
-            ..Default::default()
-        };
-        let mut daemons = DaemonSets::new(&mut resolved.daemon_sets, &self.cache.daemon_sets);
+        let mut resolved_templates = BTreeMap::new();
+        let mut resolved_pools = BTreeMap::new();
+        let mut daemons = DaemonSets::new(&mut daemon_sets, &self.previous_daemon_sets);
         for (name, pools) in by_template {
             let Some(template) = templates.get(&ObjectRef::new(&name)) else {
                 continue;
             };
-            if template.metadata.deletion_timestamp.is_some()
-                || condition_status(template.conditions(), READY, template.metadata.generation)
+            if template.meta().deletion_timestamp.is_some()
+                || condition_status(template.conditions(), READY, template.meta().generation)
                     != STATUS_TRUE
             {
                 continue;
             }
-            let entry = match catalog.resolve(&template, self.cache.templates.remove(&name)) {
-                Ok(entry) => entry,
-                Err(error) => {
-                    tracing::warn!(template = name, %error, "Invalid block device mapping");
-                    continue;
-                }
+            let cached = self.template_cache.remove(&name);
+            let Some((entry, types)) = C::resolve(&snapshot, &template, cached) else {
+                continue;
             };
+            resolved_templates.insert(name, entry);
             for pool in pools {
                 let pool_name = pool.name_any();
-                let cached = self.cache.pools.remove(&pool_name);
+                let cached = self.pool_cache.remove(&pool_name);
                 let used = usage.get(&pool_name).copied().unwrap_or_default();
-                let mut candidates =
-                    PoolCandidates::resolve(pool, entry.types.clone(), cached, used);
+                let mut candidates = PoolCandidates::resolve(pool, types.clone(), cached, used);
                 candidates.reserve_daemons(&mut daemons).await;
-                resolved.pools.insert(pool_name, candidates);
+                resolved_pools.insert(pool_name, candidates);
             }
-            resolved.templates.insert(name, entry);
         }
-        // Drop entries for deleted, unready or no longer referenced templates.
-        self.cache = resolved;
-        Some(&self.cache)
+        // Retain only templates and pools that were eligible in this batch.
+        self.template_cache = resolved_templates;
+        self.pool_cache = resolved_pools;
+        self.previous_daemon_sets = daemon_sets;
+        Some(ResolvedCandidates {
+            template_count: self.template_cache.len(),
+            pools: &self.pool_cache,
+        })
     }
 }
 
-fn active_pool(pool: &NodePool) -> bool {
+fn active_pool<T: NodeTemplate>(pool: &NodePool) -> bool {
     pool.metadata.deletion_timestamp.is_none()
         && matches!(pool.spec.lifecycle, PoolLifecycle::Active)
-        && pool.spec.template_ref.kind == AWSNodeTemplate::kind(&())
+        && pool.spec.template_ref.kind == T::kind(&())
         && pool.status.as_ref().is_some_and(|status| {
             condition_status(&status.conditions, READY, pool.metadata.generation) == STATUS_TRUE
         })
-}
-
-async fn run(
-    provider: Arc<AWSProvider>,
-    interval: Duration,
-    refresh: impl AsyncFn(&AWSProvider) -> Result<(), DiscoveryError>,
-) {
-    loop {
-        let delay = if let Err(error) = refresh(&provider).await {
-            let types_cached = provider.instance_types().await.is_some();
-            tracing::warn!(region = provider.region(), %error, types_cached, "EC2 catalog refresh failed");
-            RETRY_INTERVAL
-        } else {
-            interval
-        };
-        sleep(delay).await;
-    }
 }

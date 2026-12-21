@@ -23,6 +23,7 @@ mod pod;
 use std::collections::HashMap;
 use std::time::Instant;
 
+use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
@@ -33,7 +34,7 @@ use tokio::sync::mpsc;
 use self::capacity::{Capacity, PodRequests};
 use self::node_instance::Pending;
 pub(super) use self::nomination::nomination_deadline;
-use super::instance_type::{Candidates, ResolvedCandidates};
+use super::instance_type::{CandidateResolver, InstanceCatalog, ResolvedCandidates};
 use crate::runtime::{Manager, SharedStore};
 use crate::scheduling::{BatchMatches, Demand, place};
 
@@ -43,18 +44,24 @@ const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 struct Provisioner {
     pods: SharedStore<Pod>,
     nodes: SharedStore<Node>,
+    daemon_sets: SharedStore<DaemonSet>,
     pools: SharedStore<NodePool>,
     instances: SharedStore<NodeInstance>,
     api: Api<NodeInstance>,
     pending: HashMap<String, Pending>,
 }
 
-pub(super) fn register(manager: &mut Manager, kube_client: Client, candidates: Candidates) {
+pub(super) fn register(
+    manager: &mut Manager,
+    kube_client: Client,
+    candidates: CandidateResolver<impl InstanceCatalog>,
+) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
     let api = Api::all(kube_client.clone());
     let provisioner = Provisioner {
         pods: pod::register(manager, kube_client.clone(), tx),
         nodes: manager.store(&Api::all(kube_client.clone())),
+        daemon_sets: manager.store(&Api::all(kube_client.clone())),
         pools: manager.store(&Api::all(kube_client)),
         instances: manager.store(&api),
         api,
@@ -66,7 +73,7 @@ pub(super) fn register(manager: &mut Manager, kube_client: Client, candidates: C
 async fn run(
     mut rx: mpsc::Receiver<ObjectRef<Pod>>,
     mut provisioner: Provisioner,
-    mut candidates: Candidates,
+    mut candidates: CandidateResolver<impl InstanceCatalog>,
 ) {
     let mut requests = PodRequests::default();
     while let Some(batch) = batcher::next(&mut rx).await {
@@ -89,10 +96,11 @@ async fn run(
         if selection.pending.is_empty() && selection.nominated == 0 {
             continue;
         }
-        let Some(daemon_sets) = candidates.daemon_sets().await else {
+        let Ok(daemon_sets) = provisioner.daemon_sets.ready().await else {
             tracing::debug!("Deferring provisioning until the DaemonSet cache is synchronized");
             continue;
         };
+        let daemon_sets = daemon_sets.state_filter(|ds| ds.metadata.deletion_timestamp.is_none());
         let nodes = nodes.state();
         let mut capacity = Capacity::snapshot(
             &nodes,
@@ -117,11 +125,14 @@ async fn run(
         let (templates, pools, offerings) = if unplaced == 0 {
             (0, 0, 0)
         } else {
-            let Some(resolved) = candidates.resolve(&capacity.pools, daemon_sets).await else {
+            let Some(resolved) = candidates
+                .resolve(&provisioner.pools, &capacity.pools, daemon_sets)
+                .await
+            else {
                 tracing::debug!("Deferring provisioning until candidate caches are ready");
                 continue;
             };
-            plan_nodes(placement.unplaced, resolved, &capacity, &mut provisioner).await;
+            plan_nodes(placement.unplaced, &resolved, &capacity, &mut provisioner).await;
             let mut pools = 0;
             let mut offerings = 0;
             for pool in resolved.pools.values() {
@@ -129,7 +140,7 @@ async fn run(
                 pools += usize::from(count > 0);
                 offerings += count;
             }
-            (resolved.templates.len(), pools, offerings)
+            (resolved.template_count, pools, offerings)
         };
         tracing::debug!(
             pods = selection.pending.len(),
@@ -153,7 +164,7 @@ async fn run(
 
 async fn plan_nodes(
     pods: Vec<(&Pod, Demand<'_>)>,
-    resolved: &ResolvedCandidates,
+    resolved: &ResolvedCandidates<'_>,
     capacity: &Capacity,
     provisioner: &mut Provisioner,
 ) {
