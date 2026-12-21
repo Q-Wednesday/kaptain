@@ -39,7 +39,20 @@ TODO
 
 ## Component boundaries
 
-TODO
+### Cloud providers
+
+Keep cloud SDK calls and resource discovery in provider-specific code.
+Reuse the shared NodePool and provisioning controllers across providers.
+
+- Implement [`NodeTemplate`](../kaptain/src/controllers/node_template.rs) on
+  the provider's template CR to expose its status conditions.
+- Implement [`InstanceCatalog`](../kaptain/src/controllers/instance_type.rs)
+  on the provider. Set `InstanceCatalog::Template` to that CR type and resolve
+  each template into shared [`InstanceType`](../kaptain/src/model/instance_type.rs)
+  candidates.
+
+Keep pool eligibility, limits, and DaemonSet overhead in the shared
+`CandidateResolver` so each provider uses the same scheduling rules.
 
 ## Kubernetes APIs
 

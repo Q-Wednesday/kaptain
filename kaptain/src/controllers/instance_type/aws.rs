@@ -1,0 +1,76 @@
+// Copyright 2026 The Kaptain Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Register EC2 catalog refreshes and resolve AWS templates against one regional snapshot.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kube::ResourceExt;
+use tokio::time::sleep;
+
+use super::InstanceCatalog;
+use crate::model::instance_type::InstanceType;
+use crate::providers::aws::{AWSProvider, DiscoveryError, InstanceTypeCatalog, ResolvedTemplate};
+use crate::runtime::{Manager, RETRY_INTERVAL};
+
+const INSTANCE_TYPE_INTERVAL: Duration = Duration::from_hours(12);
+
+pub(in crate::controllers) fn register(manager: &mut Manager, provider: Arc<AWSProvider>) {
+    manager.add(run(provider.clone(), AWSProvider::refresh_instance_types));
+    manager.add(run(provider, AWSProvider::refresh_spot_prices));
+}
+
+impl InstanceCatalog for AWSProvider {
+    type Template = AWSNodeTemplate;
+    type Snapshot = InstanceTypeCatalog;
+    type Cached = ResolvedTemplate;
+
+    async fn snapshot(&self) -> Option<Self::Snapshot> {
+        self.instance_types().await
+    }
+
+    fn resolve(
+        snapshot: &Self::Snapshot,
+        template: &Self::Template,
+        cached: Option<Self::Cached>,
+    ) -> Option<(Self::Cached, Arc<[InstanceType]>)> {
+        let entry = match snapshot.resolve(template, cached) {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(template = template.name_any(), %error, "Invalid block device mapping");
+                return None;
+            }
+        };
+        let types = entry.types.clone();
+        Some((entry, types))
+    }
+}
+
+async fn run(
+    provider: Arc<AWSProvider>,
+    refresh: impl AsyncFn(&AWSProvider) -> Result<(), DiscoveryError>,
+) {
+    loop {
+        let delay = if let Err(error) = refresh(&provider).await {
+            let types_cached = provider.instance_types().await.is_some();
+            tracing::warn!(region = provider.region(), %error, types_cached, "EC2 catalog refresh failed");
+            RETRY_INTERVAL
+        } else {
+            INSTANCE_TYPE_INTERVAL
+        };
+        sleep(delay).await;
+    }
+}

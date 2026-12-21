@@ -698,6 +698,7 @@ async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows
     });
     let mut provisioner = Provisioner {
         pods,
+        daemon_sets: watched([]).0,
         pools: SharedStore::track(pool_store).0,
         instances,
         nodes,
