@@ -18,6 +18,11 @@ mod cluster_version;
 mod conditions;
 mod defaults;
 mod instance_type;
+#[expect(
+    dead_code,
+    reason = "NodeInstance reconciliation is registered in the next change"
+)]
+mod node_instance;
 mod node_pool;
 mod node_template;
 mod provisioning;

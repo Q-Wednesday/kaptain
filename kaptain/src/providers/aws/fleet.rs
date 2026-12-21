@@ -18,9 +18,10 @@ use aws_sdk_ec2::operation::create_fleet::builders::CreateFleetInputBuilder;
 use aws_sdk_ec2::operation::create_fleet::{CreateFleetInput, CreateFleetOutput};
 use aws_sdk_ec2::types::{
     DefaultTargetCapacityType, FleetOnDemandAllocationStrategy, FleetType, InstanceLifecycle,
-    InstanceStateName, OnDemandOptionsRequest, ResourceType, SpotAllocationStrategy,
-    SpotOptionsRequest, TargetCapacitySpecificationRequest,
+    OnDemandOptionsRequest, ResourceType, SpotAllocationStrategy, SpotOptionsRequest,
+    TargetCapacitySpecificationRequest,
 };
+use kaptain_api::v1alpha1::node_instance::PowerState;
 
 use super::instance::{EC2Instance, InstanceError};
 use super::launch_template::PreparedTemplates;
@@ -106,7 +107,7 @@ impl EC2Instance {
                 .map(String::from),
             image_id: overrides.and_then(|v| v.image_id()).map(String::from),
             capacity_type,
-            state: InstanceStateName::Pending,
+            power_state: PowerState::Starting,
         })
     }
 }

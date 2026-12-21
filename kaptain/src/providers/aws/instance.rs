@@ -21,6 +21,7 @@ use aws_sdk_ec2::operation::create_fleet::builders::CreateFleetInputBuilder;
 use aws_sdk_ec2::types::{CreateFleetError, Instance, InstanceLifecycleType, InstanceStateName};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use kaptain_api::v1alpha1::node_instance::PowerState;
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
 use kube::ResourceExt;
 use serde::{Deserialize, Serialize};
@@ -76,7 +77,7 @@ pub(crate) struct EC2Instance {
     pub(crate) image_id: Option<String>,
     pub(crate) subnet_id: Option<String>,
     pub(crate) capacity_type: CapacityType,
-    pub(crate) state: InstanceStateName,
+    pub(crate) power_state: PowerState,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -280,7 +281,7 @@ impl AWSProvider {
             for item in reservation.instances.unwrap_or_default() {
                 let instance = EC2Instance::from_ec2(item, cluster, uid, id)?;
                 // EC2 can still return terminated instances for an hour.
-                if id.is_none() && instance.state == InstanceStateName::Terminated {
+                if id.is_none() && instance.power_state == PowerState::Terminated {
                     continue;
                 }
                 if found.is_some() {
@@ -301,9 +302,9 @@ impl AWSProvider {
         let Some(instance) = self.get_instance(uid, Some(id)).await? else {
             return Ok(Termination::NotFound);
         };
-        match instance.state {
-            InstanceStateName::Terminated => return Ok(Termination::Terminated),
-            InstanceStateName::ShuttingDown => return Ok(Termination::InProgress),
+        match instance.power_state {
+            PowerState::Terminated => return Ok(Termination::Terminated),
+            PowerState::Terminating => return Ok(Termination::InProgress),
             _ => {}
         }
         match self.ec2.terminate_instances().instance_ids(id).send().await {
@@ -331,11 +332,16 @@ impl EC2Instance {
         {
             return Err(InstanceError::Ownership(id.into()));
         }
-        let state = instance
-            .state()
-            .and_then(|s| s.name())
-            .cloned()
-            .ok_or(Invalid("DescribeInstances returned no state"))?;
+        let power_state = match instance.state().and_then(|s| s.name()) {
+            Some(InstanceStateName::Pending) => PowerState::Starting,
+            Some(InstanceStateName::Running) => PowerState::Running,
+            Some(InstanceStateName::Stopping) => PowerState::Stopping,
+            Some(InstanceStateName::Stopped) => PowerState::Stopped,
+            Some(InstanceStateName::ShuttingDown) => PowerState::Terminating,
+            Some(InstanceStateName::Terminated) => PowerState::Terminated,
+            Some(_) => PowerState::Unknown,
+            None => return Err(Invalid("DescribeInstances returned no state")),
+        };
         let capacity_type = match instance.instance_lifecycle() {
             Some(InstanceLifecycleType::Spot) => CapacityType::Spot,
             None => CapacityType::OnDemand,
@@ -354,7 +360,7 @@ impl EC2Instance {
             image_id: instance.image_id,
             subnet_id: instance.subnet_id,
             capacity_type,
-            state,
+            power_state,
         })
     }
 }

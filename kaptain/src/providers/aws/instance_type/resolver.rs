@@ -20,9 +20,11 @@ use std::sync::{Arc, Weak};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 
 use super::{InstanceSpec, InstanceTypeCatalog, InstanceTypes, pricing};
-use crate::model::instance_type::InstanceType;
+use crate::model::instance_type::{Capacity, InstanceType};
 use crate::model::requirements::matches_selector;
+use crate::model::resources::Allocatable;
 use crate::providers::aws::disk::{DiskError, DiskInputs, DiskSizes, Disks};
+use crate::providers::aws::launch_template::LaunchTemplateError::{self, Invalid};
 use crate::providers::aws::validate_launch_family;
 
 pub(crate) struct ResolvedTemplate {
@@ -32,7 +34,45 @@ pub(crate) struct ResolvedTemplate {
     pub(crate) types: Arc<[InstanceType]>,
 }
 
+impl InstanceSpec {
+    fn disk_sizes(&self, disks: &Disks) -> Result<DiskSizes, DiskError> {
+        disks.resolve(DiskInputs {
+            vcpus: self.vcpus,
+            memory_mib: self.memory_mib,
+        })
+    }
+}
+
 impl InstanceTypeCatalog {
+    // A running machine is still valid if its AMI or zone vanished from current offerings.
+    #[expect(
+        dead_code,
+        reason = "NodeInstance status publication follows separately"
+    )]
+    pub(crate) fn launched_resources(
+        &self,
+        template: &AWSNodeTemplate,
+        name: &str,
+    ) -> Result<(Capacity, Allocatable), LaunchTemplateError> {
+        let spec = self
+            .types
+            .get(name)
+            .ok_or(Invalid("launched EC2 type missing from catalog"))?;
+        let arch = spec
+            .architectures
+            .first()
+            .ok_or(Invalid("missing EC2 architecture"))?;
+        let disks = Disks::parse(&template.spec)?;
+        let sizes = spec.disk_sizes(&disks)?;
+        spec.resources(
+            &template.spec,
+            arch,
+            sizes.kubelet_gib,
+            self.vm_memory_overhead_bps,
+        )
+        .ok_or(Invalid("cannot resolve launched instance resources"))
+    }
+
     /// Reuse a template only while its spec, resolved status and both catalog snapshots match.
     pub(crate) fn resolve(
         &self,
@@ -112,11 +152,7 @@ impl InstanceTypeCatalog {
             if name.starts_with("a1.") {
                 continue;
             }
-            let inputs = DiskInputs {
-                vcpus: spec.vcpus,
-                memory_mib: spec.memory_mib,
-            };
-            let Ok(sizes) = disks.resolve(inputs) else {
+            let Ok(sizes) = spec.disk_sizes(&disks) else {
                 invalid_disks += 1;
                 continue;
             };
