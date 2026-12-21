@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use serde::{Deserialize, Serialize};
 
 use super::resources::{Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
 
@@ -61,7 +62,8 @@ pub(crate) struct Offering {
     pub price: Option<HourlyPrice>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum CapacityType {
     Spot,
     OnDemand,

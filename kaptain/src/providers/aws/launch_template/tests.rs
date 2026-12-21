@@ -273,7 +273,7 @@ pub(in crate::providers::aws) async fn cached_templates(
     capacity: CapacityType,
     root_gib: i32,
 ) -> (AWSProvider, NodeInstance, AWSNodeTemplate) {
-    let mut provider = provider();
+    let mut provider = provider().with_cluster_name(Some("demo".into()));
     *provider.instance_types.get_mut() = launch_catalog();
     let cache = &provider.launch_templates;
     assert!(cache.cluster.set(cluster()).is_ok());
@@ -359,6 +359,6 @@ async fn concurrent_creates_share_one_version_until_evicted() {
     assert_eq!(a, b);
     assert_eq!(calls.get(), 1);
 
-    provider.invalidate_launch_template(&first.token).await;
+    provider.invalidate_launch_templates(&[&first.token]).await;
     assert_ne!(templates.entry(key).await.unwrap().token, first.token);
 }

@@ -14,19 +14,25 @@
 
 //! Convert normalized launch settings into EC2 SDK requests.
 
+use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::{
     Image, LaunchTemplateBlockDeviceMappingRequest, LaunchTemplateEbsBlockDeviceRequest,
     LaunchTemplateHttpTokensState, LaunchTemplateIamInstanceProfileSpecificationRequest,
     LaunchTemplateInstanceMetadataEndpointState, LaunchTemplateInstanceMetadataOptionsRequest,
     LaunchTemplateInstanceMetadataTagsState, RequestLaunchTemplateData, ResourceType, VolumeType,
 };
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kaptain_api::v1alpha1::aws_node_template::{BlockDeviceMapping, VolumeType as EBSVolumeType};
 
 use super::super::disk::AL2023_KUBELET_DEVICE;
-use super::super::tag_specification;
+use super::super::error_code::TEMPLATE_NAME_NOT_FOUND;
+use super::super::{OWNER_TAG, tag_specification, tag_value};
 use super::LaunchTemplateError::{self, Invalid};
-use super::{AWSProvider, LaunchSettings, LaunchTemplates, TemplateData, TemplateVersion};
+use super::{
+    AWSProvider, CLUSTER_TAG, Key, LaunchSettings, LaunchTemplates, TemplateData, TemplateVersion,
+};
 
 #[derive(Clone, Debug)]
 pub(super) struct ImageRoot {
@@ -104,16 +110,67 @@ impl AWSProvider {
         .cloned()
     }
 
-    pub(super) async fn create_template(
+    pub(super) async fn resolve_template(
         &self,
+        key: Key,
         token: &str,
         settings: &LaunchSettings,
         data: TemplateData,
     ) -> Result<TemplateVersion, LaunchTemplateError> {
+        // A cold cache must resolve the same immutable version for Fleet replay.
+        let name = format!("kaptain-v1-{}", URL_SAFE_NO_PAD.encode(key));
+        let existing = self
+            .ec2
+            .describe_launch_templates()
+            .launch_template_names(&name)
+            .send()
+            .await;
+        let template = match existing {
+            Ok(output) => output
+                .launch_templates
+                .unwrap_or_default()
+                .into_iter()
+                .find(|t| t.launch_template_name() == Some(&name)),
+            Err(e) if e.code() == Some(TEMPLATE_NAME_NOT_FOUND) => None,
+            Err(e) => return Err(LaunchTemplateError::DescribeTemplates(Box::new(e))),
+        };
+        let template = match template {
+            Some(template) => {
+                for key in [CLUSTER_TAG, OWNER_TAG] {
+                    if tag_value(template.tags(), key) != settings.tags.get(key).map(String::as_str)
+                    {
+                        return Err(Invalid("launch template ownership mismatch"));
+                    }
+                }
+                template
+            }
+            None => self.create_template(&name, token, settings, data).await?,
+        };
+        let id = template
+            .launch_template_id()
+            .filter(|id| !id.is_empty())
+            .ok_or(Invalid("missing launch template ID"))?;
+        // Kaptain creates a new name when settings change and never publishes another version.
+        if template.latest_version_number() != Some(1) {
+            return Err(Invalid("unexpected launch template version"));
+        }
+        Ok(TemplateVersion::builder()
+            .launch_template_id(id)
+            .version("1")
+            .build())
+    }
+
+    async fn create_template(
+        &self,
+        name: &str,
+        token: &str,
+        settings: &LaunchSettings,
+        data: TemplateData,
+    ) -> Result<aws_sdk_ec2::types::LaunchTemplate, LaunchTemplateError> {
         let result = self
             .ec2
             .create_launch_template()
-            .launch_template_name(format!("kaptain-{token}"))
+            .launch_template_name(name)
             .client_token(token)
             .launch_template_data(data.request(settings)?)
             .tag_specifications(tag_specification(
@@ -123,21 +180,9 @@ impl AWSProvider {
             .send()
             .await
             .map_err(|e| LaunchTemplateError::Create(Box::new(e)))?;
-        let template = result
-            .launch_template()
-            .ok_or(Invalid("CreateLaunchTemplate returned no template"))?;
-        let id = template
-            .launch_template_id()
-            .filter(|id| !id.is_empty())
-            .ok_or(Invalid("missing launch template ID"))?;
-        let version = template
-            .latest_version_number()
-            .filter(|n| *n > 0)
-            .ok_or(Invalid("missing launch template version"))?;
-        Ok(TemplateVersion::builder()
-            .launch_template_id(id)
-            .version(version.to_string())
-            .build())
+        result
+            .launch_template
+            .ok_or(Invalid("CreateLaunchTemplate returned no template"))
     }
 }
 
