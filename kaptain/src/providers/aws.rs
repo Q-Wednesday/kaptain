@@ -16,6 +16,7 @@
 
 mod ami;
 mod disk;
+mod fleet;
 mod instance_profile;
 mod instance_type;
 mod launch_template;
@@ -26,7 +27,7 @@ use std::collections::BTreeMap;
 
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_sdk_ec2::error::ProvideErrorMetadata;
-use aws_sdk_ec2::types::Filter;
+use aws_sdk_ec2::types::{Filter, ResourceType, Tag, TagSpecification};
 use thiserror::Error;
 use tokio::sync::RwLock;
 
@@ -72,6 +73,17 @@ fn add_tag_filters(
         );
     }
     Ok(())
+}
+
+fn tag_specification(resource: ResourceType, tags: &BTreeMap<String, String>) -> TagSpecification {
+    let tags = tags
+        .iter()
+        .map(|(key, value)| Tag::builder().key(key).value(value).build())
+        .collect();
+    TagSpecification::builder()
+        .resource_type(resource)
+        .set_tags(Some(tags))
+        .build()
 }
 
 fn sdk_error_message(error: &(impl std::error::Error + ProvideErrorMetadata)) -> String {

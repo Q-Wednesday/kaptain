@@ -18,13 +18,13 @@ use aws_sdk_ec2::types::{
     Image, LaunchTemplateBlockDeviceMappingRequest, LaunchTemplateEbsBlockDeviceRequest,
     LaunchTemplateHttpTokensState, LaunchTemplateIamInstanceProfileSpecificationRequest,
     LaunchTemplateInstanceMetadataEndpointState, LaunchTemplateInstanceMetadataOptionsRequest,
-    LaunchTemplateInstanceMetadataTagsState, RequestLaunchTemplateData, ResourceType, Tag,
-    TagSpecification, VolumeType,
+    LaunchTemplateInstanceMetadataTagsState, RequestLaunchTemplateData, ResourceType, VolumeType,
 };
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kaptain_api::v1alpha1::aws_node_template::{BlockDeviceMapping, VolumeType as EBSVolumeType};
 
 use super::super::disk::AL2023_KUBELET_DEVICE;
+use super::super::tag_specification;
 use super::LaunchTemplateError::{self, Invalid};
 use super::{AWSProvider, LaunchSettings, LaunchTemplates, TemplateData, TemplateVersion};
 
@@ -110,23 +110,16 @@ impl AWSProvider {
         settings: &LaunchSettings,
         data: TemplateData,
     ) -> Result<TemplateVersion, LaunchTemplateError> {
-        let tags = settings
-            .tags
-            .iter()
-            .map(|(key, value)| Tag::builder().key(key).value(value).build())
-            .collect();
         let result = self
             .ec2
             .create_launch_template()
             .launch_template_name(format!("kaptain-{token}"))
             .client_token(token)
             .launch_template_data(data.request(settings)?)
-            .tag_specifications(
-                TagSpecification::builder()
-                    .resource_type(ResourceType::LaunchTemplate)
-                    .set_tags(Some(tags))
-                    .build(),
-            )
+            .tag_specifications(tag_specification(
+                ResourceType::LaunchTemplate,
+                &settings.tags,
+            ))
             .send()
             .await
             .map_err(|e| LaunchTemplateError::Create(Box::new(e)))?;
