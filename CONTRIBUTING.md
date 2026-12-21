@@ -1,7 +1,8 @@
-# Contributing to KAPTAIN
+# Contributing to Kaptain
 
 Contributions to code, tests, and documentation are welcome. Start with the
 [README](README.md) and the [developer guide](docs/development.md).
+For Rust changes, follow the [Rust project standards](docs/rust-project-standards.md).
 
 ## Issues and feature requests
 
