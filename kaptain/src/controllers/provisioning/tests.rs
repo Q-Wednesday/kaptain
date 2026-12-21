@@ -34,7 +34,7 @@ use tokio::time::{Instant, interval};
 use super::node_instance::{Pending, acknowledge, current_nominations};
 use super::{Capacity, PodRequests, Provisioner, batcher, capacity, nomination, place, pod};
 use crate::controllers::conditions::{
-    FAILED, INITIALIZED, LAUNCHED, STATUS_FALSE, STATUS_TRUE, set_condition,
+    FAILED, INITIALIZED, LAUNCHED, REGISTERED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::node_instance::{ATTEMPT, FINALIZER};
@@ -256,7 +256,7 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     assert_eq!(nominated(&node, 10), 1);
     for (condition, status, generation, count) in [
         (LAUNCHED, STATUS_FALSE, Some(1), 1),
-        ("Registered", STATUS_FALSE, Some(1), 1),
+        (REGISTERED, STATUS_FALSE, Some(1), 1),
         (FAILED, STATUS_TRUE, None, 1),
         (FAILED, STATUS_TRUE, Some(0), 1),
         (FAILED, STATUS_TRUE, Some(1), 0),
@@ -298,6 +298,17 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     );
     assert_eq!(nominated(&node, 1001), 1);
     assert_eq!(nominated(&node, 1900), 0);
+    set_condition(
+        &mut node.status.as_mut().unwrap().conditions,
+        REGISTERED,
+        STATUS_TRUE,
+        REGISTERED,
+        String::new(),
+        1,
+        &Time(Timestamp::from_second(1300).unwrap()),
+    );
+    assert_eq!(nominated(&node, 1900), 1);
+    assert_eq!(nominated(&node, 3100), 0);
 }
 
 fn worker() -> Arc<Node> {

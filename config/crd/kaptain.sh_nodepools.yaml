@@ -193,6 +193,9 @@ spec:
                       - key
                       type: object
                     type: array
+                    x-kubernetes-validations:
+                    - message: kaptain.sh/unregistered is reserved for node registration
+                      rule: self.all(t, t.key != 'kaptain.sh/unregistered')
                   taints:
                     items:
                       description: >-
@@ -219,6 +222,9 @@ spec:
                       - key
                       type: object
                     type: array
+                    x-kubernetes-validations:
+                    - message: kaptain.sh/unregistered is reserved for node registration
+                      rule: self.all(t, t.key != 'kaptain.sh/unregistered')
                 type: object
               priority:
                 default: 0

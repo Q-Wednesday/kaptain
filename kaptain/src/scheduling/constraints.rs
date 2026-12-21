@@ -23,15 +23,12 @@ use kube::ResourceExt;
 
 use super::{Eligibility, OfferingIndex, PoolView, needs_hostname};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_ZONE};
+use crate::model::node::{NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREACHABLE};
 use crate::model::requirements::{self, EXISTS, IN, NOT_IN, matches_selector};
 
 const NODE_NAME_FIELD: &str = "metadata.name";
-const NO_SCHEDULE: &str = "NoSchedule";
-const NO_EXECUTE: &str = "NoExecute";
 const EQUAL: &str = "Equal";
 
-const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
-const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 const TAINT_DISK_PRESSURE: &str = "node.kubernetes.io/disk-pressure";
 const TAINT_MEMORY_PRESSURE: &str = "node.kubernetes.io/memory-pressure";
 const TAINT_PID_PRESSURE: &str = "node.kubernetes.io/pid-pressure";

@@ -17,3 +17,5 @@
 use std::time::Duration;
 
 pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+pub(super) const REGISTRATION_TIMEOUT_SECONDS: i64 = 15 * 60;
+pub(super) const INITIALIZATION_TIMEOUT_SECONDS: i64 = 30 * 60;

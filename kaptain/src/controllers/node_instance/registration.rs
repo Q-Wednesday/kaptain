@@ -1,0 +1,260 @@
+// Copyright 2026 The Kaptain Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Match a launched instance to its kubelet and track first initialization.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use k8s_openapi::jiff::Timestamp;
+use kaptain_api::v1alpha1::NodeInstance;
+use kube::ResourceExt;
+use kube::api::{Patch, PatchParams};
+use kube::runtime::controller::Action;
+use serde_json::{Value, json};
+
+use self::Registration::{InitializationTimedOut, Matched, Multiple, TimedOut, Waiting};
+use super::{Controller, Error, status};
+use crate::controllers::conditions::{
+    EPHEMERAL_TAINTS_EXIST, LAUNCHED, NODE_NOT_READY, READY, REGISTERED, RESOURCE_NOT_REGISTERED,
+    STARTUP_TAINTS_EXIST, has_condition, ready_status, true_since,
+};
+use crate::controllers::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS};
+use crate::labels::{
+    LABEL_CAPACITY_TYPE, LABEL_INITIALIZED, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_REGISTERED,
+    LABEL_ZONE,
+};
+use crate::model::node::{
+    NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNINITIALIZED, TAINT_UNREACHABLE,
+    TAINT_UNREGISTERED,
+};
+use crate::model::resources::units;
+use crate::runtime::RETRY_INTERVAL;
+
+pub(super) enum Registration<'a> {
+    Waiting(Duration),
+    TimedOut,
+    Multiple,
+    Matched {
+        node: &'a Node,
+        blocker: Option<(&'static str, String)>,
+    },
+    InitializationTimedOut,
+}
+
+fn initialization_remaining(ni: &NodeInstance, now: &Time) -> Duration {
+    let now = now.0.as_second();
+    let start = true_since(ni, REGISTERED).unwrap_or(now);
+    Duration::from_secs((start + INITIALIZATION_TIMEOUT_SECONDS - now).max(0) as u64)
+}
+
+pub(super) fn registration<'a>(
+    ni: &NodeInstance,
+    nodes: &'a [Arc<Node>],
+    now: &Time,
+) -> Option<Registration<'a>> {
+    let expired = initialization_remaining(ni, now).is_zero();
+    match nodes {
+        [node] if node.metadata.deletion_timestamp.is_none() => {
+            let blocker = initialization_blocker(ni, node);
+            Some(if expired && blocker.is_some() {
+                InitializationTimedOut
+            } else {
+                Matched { node, blocker }
+            })
+        }
+        // Once registered, a missing or ambiguous Node must never trigger EC2 cleanup.
+        _ if expired => Some(InitializationTimedOut),
+        _ if has_condition(ni, REGISTERED) => None,
+        [] => {
+            let remaining =
+                true_since(ni, LAUNCHED)? + REGISTRATION_TIMEOUT_SECONDS - now.0.as_second();
+            Some(if remaining > 0 {
+                Waiting(Duration::from_secs(remaining as u64))
+            } else {
+                TimedOut
+            })
+        }
+        [_] => None, // Wait for the deleting Node to leave the cache.
+        _ => Some(Multiple),
+    }
+}
+
+impl Controller {
+    pub(super) async fn reconcile_node(&self, ni: &NodeInstance) -> Result<Action, Error> {
+        // These conditions describe initial delivery, not ongoing node health.
+        if has_condition(ni, READY) {
+            self.registrations.remove(ni);
+            return Ok(Action::await_change());
+        }
+        let id = ni
+            .status
+            .as_ref()
+            .and_then(|s| s.provider_id.as_deref())
+            .filter(|id| !id.is_empty())
+            .ok_or(Error::Invalid("missing providerID"))?;
+        self.registrations.track(id, ni);
+        let matches = self.registrations.matching(id).await?;
+        let now = Time(Timestamp::now());
+        let Some(step) = registration(ni, &matches, &now) else {
+            return Ok(Action::requeue(initialization_remaining(ni, &now)));
+        };
+        let updated = status::node_status(ni, &step, &now);
+        let action = match step {
+            Waiting(delay) => Action::requeue(delay),
+            TimedOut if ni.status.as_ref() == Some(&updated) => {
+                if !self
+                    .registrations
+                    .confirmed_missing(&self.node_api, id)
+                    .await?
+                {
+                    return Ok(Action::requeue(RETRY_INTERVAL));
+                }
+                // Never set Released here. The finalizer still owns a live EC2 instance.
+                return status::delete_failed(&self.api, &self.events, ni, REGISTERED).await;
+            }
+            Matched { node, blocker } => {
+                self.sync_node(ni, node, blocker.is_none()).await?;
+                if blocker.is_some() {
+                    Action::requeue(initialization_remaining(ni, &now))
+                } else {
+                    Action::await_change()
+                }
+            }
+            _ => Action::await_change(),
+        };
+        self.save_status(ni, updated).await?;
+        Ok(action)
+    }
+
+    async fn sync_node(
+        &self,
+        ni: &NodeInstance,
+        node: &Node,
+        initialized: bool,
+    ) -> Result<(), Error> {
+        let machine = ni
+            .labels()
+            .get(LABEL_INSTANCE_TYPE)
+            .ok_or(Error::Invalid("missing launched instance type"))?;
+        let labels = self
+            .provider
+            .instance_types()
+            .await
+            .and_then(|catalog| catalog.registration_labels(machine))
+            .ok_or(Error::Invalid("launched instance type is unavailable"))?;
+        if let Some(patch) = node_patch(ni, node, labels, initialized) {
+            self.node_api
+                .patch(
+                    &node.name_any(),
+                    &PatchParams::default(),
+                    &Patch::Merge(patch),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn node_patch(
+    ni: &NodeInstance,
+    node: &Node,
+    mut labels: BTreeMap<String, String>,
+    initialized: bool,
+) -> Option<Value> {
+    for key in [
+        LABEL_NODE_POOL,
+        LABEL_INSTANCE_TYPE,
+        LABEL_ZONE,
+        LABEL_CAPACITY_TYPE,
+    ] {
+        if let Some(value) = ni.labels().get(key) {
+            labels.insert(key.into(), value.clone());
+        }
+    }
+    labels.insert(LABEL_REGISTERED.into(), "true".into());
+    if initialized {
+        labels.insert(LABEL_INITIALIZED.into(), "true".into());
+    }
+    labels.retain(|key, value| node.labels().get(key) != Some(value));
+    let taints = node.spec.as_ref()?.taints.as_deref().unwrap_or_default();
+    let keep: Vec<_> = taints
+        .iter()
+        .filter(|t| t.key != TAINT_UNREGISTERED || t.effect != NO_EXECUTE)
+        .collect();
+    if labels.is_empty() && keep.len() == taints.len() {
+        return None;
+    }
+    let mut patch =
+        json!({"metadata": {"resourceVersion": node.metadata.resource_version, "labels": labels}});
+    if keep.len() != taints.len() {
+        // A merge patch replaces the taint list. resourceVersion protects concurrent edits.
+        patch["spec"] = json!({"taints": keep});
+    }
+    Some(patch)
+}
+
+fn initialization_blocker(ni: &NodeInstance, node: &Node) -> Option<(&'static str, String)> {
+    let Some(status) = ready_status(node) else {
+        return Some((NODE_NOT_READY, "Node is not ready".into()));
+    };
+    for t in node
+        .spec
+        .as_ref()
+        .and_then(|s| s.taints.as_ref())
+        .into_iter()
+        .flatten()
+    {
+        if ni
+            .spec
+            .startup_taints
+            .iter()
+            .any(|s| s.key == t.key && s.effect == t.effect)
+        {
+            return Some((
+                STARTUP_TAINTS_EXIST,
+                format!("Waiting for startup taint {}", t.key),
+            ));
+        }
+        if matches!(
+            (t.key.as_str(), t.effect.as_str()),
+            (TAINT_NOT_READY, NO_SCHEDULE | NO_EXECUTE)
+                | (TAINT_UNREACHABLE | TAINT_UNINITIALIZED, NO_SCHEDULE)
+        ) {
+            return Some((
+                EPHEMERAL_TAINTS_EXIST,
+                format!("Waiting for taint {}", t.key),
+            ));
+        }
+    }
+    let allocatable = status.allocatable.as_ref();
+    for (name, request) in &ni.spec.requests {
+        if matches!(units(name, request), Ok(0)) {
+            continue;
+        }
+        if !allocatable
+            .and_then(|a| a.get(name))
+            .is_some_and(|q| matches!(units(name, q), Ok(n) if n > 0))
+        {
+            return Some((
+                RESOURCE_NOT_REGISTERED,
+                format!("Waiting for allocatable {name}"),
+            ));
+        }
+    }
+    None
+}

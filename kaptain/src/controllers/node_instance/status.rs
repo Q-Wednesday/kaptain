@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Publish the actual EC2 choice without changing the scheduling request.
+//! Publish launch and registration progress without changing the scheduling request.
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
@@ -23,11 +23,14 @@ use kube::runtime::controller::Action;
 use kube::runtime::events::{Event, EventType, Recorder};
 use kube::{Api, Resource, ResourceExt};
 
+use super::registration::Registration;
 use super::{Controller, Error, Launch, uid};
 use crate::controllers::conditions::{
-    FAILED, LAUNCH_PENDING, LAUNCH_REJECTED, LAUNCHED, RELEASED, STATUS_FALSE, STATUS_TRUE,
-    STATUS_UNKNOWN, current_condition, set_condition,
+    FAILED, INITIALIZATION_TIMEOUT, INITIALIZED, LAUNCH_PENDING, LAUNCH_REJECTED, LAUNCHED,
+    MULTIPLE_NODES_FOUND, NODE_NOT_FOUND, REGISTERED, REGISTRATION_TIMEOUT, RELEASED, STATUS_FALSE,
+    STATUS_TRUE, STATUS_UNKNOWN, current_condition, set_condition, set_ready,
 };
+use crate::controllers::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
 use crate::model::resources::resource_list;
 use crate::providers::aws::instance::{EC2Instance, InstanceError};
@@ -56,11 +59,83 @@ pub(super) fn launch_status(ni: &NodeInstance, state: &str, message: String) -> 
             &now,
         );
     };
-    set(LAUNCHED, state, message);
+    set(LAUNCHED, state, message.clone());
     if state == STATUS_FALSE {
         set(FAILED, STATUS_TRUE, String::new());
         set(RELEASED, STATUS_TRUE, String::new());
     }
+    let ready = if state == STATUS_FALSE {
+        STATUS_FALSE
+    } else {
+        STATUS_UNKNOWN
+    };
+    set_ready(&mut status.conditions, ready, message, generation, &now);
+    status
+}
+
+pub(super) fn node_status(
+    ni: &NodeInstance,
+    step: &Registration<'_>,
+    now: &Time,
+) -> NodeInstanceStatus {
+    let mut status = ni.status.clone().unwrap_or_default();
+    let generation = ni.metadata.generation.unwrap_or_default();
+    let mut set = |kind, state, reason, message| {
+        set_condition(
+            &mut status.conditions,
+            kind,
+            state,
+            reason,
+            message,
+            generation,
+            now,
+        );
+    };
+    let (kind, state, reason, message) = match step {
+        Registration::Waiting(_) => (
+            REGISTERED,
+            STATUS_UNKNOWN,
+            NODE_NOT_FOUND,
+            "Waiting for node registration".into(),
+        ),
+        Registration::Multiple => (
+            REGISTERED,
+            STATUS_FALSE,
+            MULTIPLE_NODES_FOUND,
+            "Multiple nodes match the providerID".into(),
+        ),
+        Registration::TimedOut => (
+            REGISTERED,
+            STATUS_FALSE,
+            REGISTRATION_TIMEOUT,
+            format!(
+                "Node did not register within {} minutes",
+                REGISTRATION_TIMEOUT_SECONDS / 60
+            ),
+        ),
+        Registration::InitializationTimedOut => (
+            INITIALIZED,
+            STATUS_FALSE,
+            INITIALIZATION_TIMEOUT,
+            format!(
+                "Node did not initialize within {} minutes of registration",
+                INITIALIZATION_TIMEOUT_SECONDS / 60
+            ),
+        ),
+        Registration::Matched { node, blocker } => {
+            status.node_name = Some(node.name_any());
+            set(REGISTERED, STATUS_TRUE, REGISTERED, String::new());
+            match blocker {
+                Some((reason, message)) => (INITIALIZED, STATUS_UNKNOWN, *reason, message.clone()),
+                None => (INITIALIZED, STATUS_TRUE, INITIALIZED, String::new()),
+            }
+        }
+    };
+    set(kind, state, reason, message.clone());
+    if kind == REGISTERED {
+        set(INITIALIZED, STATUS_UNKNOWN, reason, message.clone());
+    }
+    set_ready(&mut status.conditions, state, message, generation, now);
     status
 }
 
@@ -69,25 +144,28 @@ pub(super) async fn delete_failed(
     api: &Api<NodeInstance>,
     events: &Recorder,
     ni: &NodeInstance,
+    kind: &str,
 ) -> Result<Action, Error> {
     let params = DeleteParams::default().preconditions(Preconditions {
         uid: Some(uid(ni)?.to_owned()),
         resource_version: ni.metadata.resource_version.clone(),
     });
-    let note = ni
+    let failure = ni
         .status
         .as_ref()
-        .and_then(|s| current_condition(&s.conditions, LAUNCHED, ni.metadata.generation))
-        .map(|c| c.message[..c.message.floor_char_boundary(MAX_EVENT_NOTE_BYTES)].to_owned());
+        .and_then(|s| current_condition(&s.conditions, kind, ni.metadata.generation))
+        .filter(|c| c.status == STATUS_FALSE)
+        .ok_or(Error::Invalid("missing failure condition"))?;
+    let message = &failure.message;
     let event = Event {
         type_: EventType::Warning,
-        action: "Launch".into(),
-        reason: LAUNCH_REJECTED.into(),
-        note,
+        action: "Delete".into(),
+        reason: failure.reason.clone(),
+        note: Some(message[..message.floor_char_boundary(MAX_EVENT_NOTE_BYTES)].to_owned()),
         secondary: None,
     };
     if let Err(error) = events.publish(&event, &ni.object_ref(&())).await {
-        tracing::warn!(node_instance = %ni.name_any(), reason = ?event.note, %error, "Could not publish launch failure");
+        tracing::warn!(node_instance = %ni.name_any(), reason = %event.reason, %error, "Could not publish failure");
     }
     api.delete(&ni.name_any(), &params).await?;
     Ok(Action::await_change())
@@ -118,7 +196,7 @@ impl Controller {
         Ok(Action::await_change())
     }
 
-    async fn save_status(
+    pub(super) async fn save_status(
         &self,
         ni: &NodeInstance,
         status: NodeInstanceStatus,

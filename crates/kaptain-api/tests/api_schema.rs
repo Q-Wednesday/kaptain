@@ -216,6 +216,18 @@ fn pool_reserves_kaptain_labels_only_on_provisioned_nodes() {
 }
 
 #[test]
+fn pool_reserves_the_registration_taint() {
+    let crd = NodePool::crd();
+    for field in ["taints", "startupTaints"] {
+        let mut pool = sample::<NodePool>(POOL);
+        pool["spec"]["node"][field] = json!([{"key":"dedicated", "effect":"NoExecute"}]);
+        assert!(accepts::<NodePoolSpec>(&crd, &pool));
+        pool["spec"]["node"][field][0]["key"] = json!("kaptain.sh/unregistered");
+        assert!(!accepts::<NodePoolSpec>(&crd, &pool));
+    }
+}
+
+#[test]
 fn pool_accepts_inclusive_integer_bounds() {
     let mut pool = sample::<NodePool>(POOL);
     pool["spec"]["requirements"] = json!([

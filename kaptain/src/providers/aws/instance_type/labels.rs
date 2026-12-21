@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use super::InstanceSpec;
+use super::{InstanceSpec, InstanceTypeCatalog};
 use crate::labels::{
     LABEL_ARCH, LABEL_INSTANCE_CATEGORY, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY,
     LABEL_INSTANCE_GENERATION, LABEL_INSTANCE_GPU_COUNT, LABEL_INSTANCE_GPU_MANUFACTURER,
@@ -24,13 +24,26 @@ use crate::labels::{
 };
 use crate::model::resources::{RESOURCE_AMD_GPU, RESOURCE_NVIDIA_GPU};
 
+impl InstanceTypeCatalog {
+    pub(crate) fn registration_labels(&self, name: &str) -> Option<BTreeMap<String, String>> {
+        Some(self.types.get(name)?.machine_labels(name))
+    }
+}
+
 impl InstanceSpec {
     pub(super) fn labels(&self, name: &str, region: &str, arch: &str) -> BTreeMap<String, String> {
-        let mut labels = BTreeMap::from([
+        let mut labels = self.machine_labels(name);
+        labels.extend([
             (LABEL_INSTANCE_TYPE.into(), name.into()),
             (LABEL_REGION.into(), region.into()),
             (LABEL_OS.into(), "linux".into()),
             (LABEL_ARCH.into(), arch.into()),
+        ]);
+        labels
+    }
+
+    fn machine_labels(&self, name: &str) -> BTreeMap<String, String> {
+        let mut labels = BTreeMap::from([
             (LABEL_INSTANCE_CPU.into(), self.vcpus.to_string()),
             (LABEL_INSTANCE_MEMORY.into(), self.memory_mib.to_string()),
         ]);

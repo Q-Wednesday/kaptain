@@ -14,6 +14,7 @@
 
 //! Condition updates, types, and reasons shared by resource controllers.
 
+use k8s_openapi::api::core::v1::{Node, NodeStatus};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::NodeInstance;
 
@@ -24,6 +25,15 @@ pub(crate) use crate::runtime::conditions::{
 pub(crate) const LAUNCHED: &str = "Launched";
 pub(super) const LAUNCH_PENDING: &str = "LaunchPending";
 pub(super) const LAUNCH_REJECTED: &str = "LaunchRejected";
+pub(super) const REGISTERED: &str = "Registered";
+pub(super) const NODE_NOT_FOUND: &str = "NodeNotFound";
+pub(super) const MULTIPLE_NODES_FOUND: &str = "MultipleNodesFound";
+pub(super) const REGISTRATION_TIMEOUT: &str = "RegistrationTimeout";
+pub(super) const INITIALIZATION_TIMEOUT: &str = "InitializationTimeout";
+pub(super) const NODE_NOT_READY: &str = "NodeNotReady";
+pub(super) const STARTUP_TAINTS_EXIST: &str = "StartupTaintsExist";
+pub(super) const EPHEMERAL_TAINTS_EXIST: &str = "KnownEphemeralTaintsExist";
+pub(super) const RESOURCE_NOT_REGISTERED: &str = "ResourceNotRegistered";
 pub(crate) const INITIALIZED: &str = "Initialized";
 pub(crate) const FAILED: &str = "Failed";
 pub(crate) const RELEASED: &str = "Released";
@@ -50,10 +60,27 @@ pub(crate) const UNSUPPORTED_KIND: &str = "UnsupportedKind";
 pub(crate) const TEMPLATE_NOT_FOUND: &str = "TemplateNotFound";
 pub(crate) const TEMPLATE_DELETING: &str = "TemplateDeleting";
 
-pub(super) fn has_condition(instance: &NodeInstance, kind: &str) -> bool {
-    instance.status.as_ref().is_some_and(|status| {
-        condition_status(&status.conditions, kind, instance.metadata.generation) == STATUS_TRUE
+pub(super) fn ready_status(node: &Node) -> Option<&NodeStatus> {
+    node.status.as_ref().filter(|s| {
+        s.conditions
+            .iter()
+            .flatten()
+            .any(|c| c.type_ == READY && c.status == STATUS_TRUE)
     })
+}
+
+pub(super) fn has_condition(instance: &NodeInstance, kind: &str) -> bool {
+    true_since(instance, kind).is_some()
+}
+
+pub(super) fn true_since(instance: &NodeInstance, kind: &str) -> Option<i64> {
+    current_condition(
+        &instance.status.as_ref()?.conditions,
+        kind,
+        instance.metadata.generation,
+    )
+    .filter(|c| c.status == STATUS_TRUE)
+    .map(|c| c.last_transition_time.0.as_second())
 }
 
 /// Keep specific failure reasons on the dependent conditions.
