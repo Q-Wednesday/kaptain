@@ -65,10 +65,6 @@ impl LaunchPlan {
     }
 }
 
-#[expect(
-    dead_code,
-    reason = "instance details are consumed by the upcoming NodeInstance controller"
-)]
 #[derive(Debug)]
 pub(crate) struct EC2Instance {
     pub(crate) id: String,
@@ -170,10 +166,6 @@ impl LaunchAttempt {
     }
 }
 
-#[expect(
-    dead_code,
-    reason = "NodeInstance controller integration follows separately"
-)]
 impl AWSProvider {
     pub(crate) async fn plan_instance(
         &self,

@@ -45,10 +45,6 @@ impl InstanceSpec {
 
 impl InstanceTypeCatalog {
     // A running machine is still valid if its AMI or zone vanished from current offerings.
-    #[expect(
-        dead_code,
-        reason = "NodeInstance status publication follows separately"
-    )]
     pub(crate) fn launched_resources(
         &self,
         template: &AWSNodeTemplate,

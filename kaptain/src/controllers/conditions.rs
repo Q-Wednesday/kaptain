@@ -22,6 +22,8 @@ pub(crate) use crate::runtime::conditions::{
 };
 
 pub(crate) const LAUNCHED: &str = "Launched";
+pub(super) const LAUNCH_PENDING: &str = "LaunchPending";
+pub(super) const LAUNCH_REJECTED: &str = "LaunchRejected";
 pub(crate) const INITIALIZED: &str = "Initialized";
 pub(crate) const FAILED: &str = "Failed";
 pub(crate) const RELEASED: &str = "Released";

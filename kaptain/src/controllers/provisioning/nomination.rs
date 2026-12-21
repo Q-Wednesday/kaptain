@@ -28,7 +28,7 @@ use super::pod;
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, LAUNCHED, READY, RELEASED, STATUS_TRUE, current_condition, has_condition,
 };
-use crate::controllers::node_instance::ATTEMPT;
+use crate::controllers::node_instance::{ATTEMPT, FINALIZER};
 
 pub(super) const NOMINATED_PODS: &str = "kaptain.sh/nominated-pods";
 const NOMINATION_TIMEOUT_SECONDS: i64 = 15 * 60;
@@ -130,7 +130,7 @@ pub(super) fn nominated_pods(instance: &NodeInstance) -> impl Iterator<Item = &s
 }
 
 // Unconfirmed Kubernetes writes have no creation timestamp yet.
-fn nomination_deadline(instance: &NodeInstance) -> i64 {
+pub(in crate::controllers) fn nomination_deadline(instance: &NodeInstance) -> i64 {
     instance
         .metadata
         .creation_timestamp
@@ -155,11 +155,16 @@ pub(super) fn active_until(instance: &NodeInstance, now: Timestamp) -> Option<i6
     let launched = status
         .and_then(|s| current_condition(&s.conditions, LAUNCHED, instance.metadata.generation))
         .filter(|c| c.status == STATUS_TRUE);
-    // The launch controller owns the nomination until it confirms success or rejection.
-    if launched.is_none() && instance.annotations().contains_key(ATTEMPT) {
+    // The finalizer is observed before planning starts. An outstanding attempt
+    // keeps the nomination even during deletion until cleanup confirms release.
+    let deleting = instance.metadata.deletion_timestamp.is_some();
+    if launched.is_none()
+        && (instance.annotations().contains_key(ATTEMPT)
+            || (!deleting && instance.finalizers().iter().any(|f| f == FINALIZER)))
+    {
         return Some(i64::MAX);
     }
-    if instance.metadata.deletion_timestamp.is_some() {
+    if deleting {
         return None;
     }
     // A recovered launch still needs the full registration window.

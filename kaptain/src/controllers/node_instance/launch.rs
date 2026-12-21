@@ -14,19 +14,37 @@
 
 //! Persist the attempt before submitting Fleet. A replay can only reuse that attempt.
 
+use std::borrow::Cow;
+
+use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
+use kube::runtime::controller::Action;
 use serde::{Deserialize, Serialize};
 
-use super::{ATTEMPT, Error};
+use super::{ATTEMPT, Controller, Error, status, uid};
+use crate::controllers::conditions::{FAILED, LAUNCHED, RELEASED, has_condition};
+use crate::controllers::provisioning::nomination_deadline;
 use crate::labels::LABEL_CAPACITY_TYPE;
 use crate::model::instance_type::CapacityType;
 use crate::model::requirements::satisfies;
-use crate::providers::aws::instance::{LaunchAttempt, LaunchFailure};
-use crate::runtime::RETRY_INTERVAL;
+use crate::providers::aws::instance::{InstanceError, LaunchAttempt, LaunchFailure};
+use crate::runtime::{ErrorPolicy, RETRY_INTERVAL};
 
 // A stale attempt can still be recovered by tags, but never resubmitted indefinitely.
 const REPLAY_WINDOW_SECONDS: i64 = 5 * 60;
+// Avoid immediately reprovisioning the same pods when an entire request was rejected.
+const REJECTION_DELAY_SECONDS: i64 = 3 * 60;
+const NOMINATION_EXPIRED: &str = "NodeInstance nomination expired before launch";
+
+enum Submission<'a> {
+    Initial(CapacityType),
+    Retry(Choice),
+    Replay {
+        attempt: &'a LaunchAttempt,
+        preferred: bool,
+    },
+}
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Choice {
@@ -129,4 +147,163 @@ pub(super) fn can_replay(started: i64, now: i64, replayed: bool) -> bool {
     !replayed
         && (RETRY_INTERVAL.as_secs() as i64..REPLAY_WINDOW_SECONDS)
             .contains(&now.saturating_sub(started))
+}
+
+impl Controller {
+    pub(super) async fn apply(&self, ni: &NodeInstance) -> Result<Action, Error> {
+        if has_condition(ni, RELEASED) {
+            if has_condition(ni, FAILED) {
+                return status::delete_failed(&self.api, &self.events, ni).await;
+            }
+            return Ok(Action::await_change());
+        }
+        if has_condition(ni, LAUNCHED) {
+            return Ok(Action::await_change());
+        }
+        match self.advance(ni).await {
+            Err(Error::Kubernetes(e)) => match &e {
+                kube::Error::Api(status) if status.is_conflict() => Ok(e.retry_action()),
+                _ => Err(e.into()),
+            },
+            Err(e) => self.waiting(ni, &e.to_string()).await,
+            ok => ok,
+        }
+    }
+
+    async fn advance(&self, ni: &NodeInstance) -> Result<Action, Error> {
+        let now = Timestamp::now().as_second();
+        let launch = Launch::read(ni)?;
+        // No Fleet request is outstanding before the first attempt or after a
+        // confirmed rejection. Neither may block a pod indefinitely during planning.
+        if matches!(launch, None | Some(Launch::Retry { .. })) {
+            if ni.status.as_ref().is_some_and(|s| s.provider_id.is_some()) {
+                return Err(Error::Invalid(
+                    "providerID already exists without a launch record",
+                ));
+            }
+            if now >= nomination_deadline(ni) {
+                return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
+            }
+        }
+        match launch {
+            None => {
+                let capacity = [CapacityType::Spot, CapacityType::OnDemand]
+                    .into_iter()
+                    .find(|&c| allows(ni, c, true))
+                    .ok_or(Error::Invalid("no allowed capacity type"))?;
+                self.submit(ni, Submission::Initial(capacity)).await
+            }
+            Some(Launch::Pending {
+                attempt,
+                preferred,
+                started,
+                replayed,
+            }) => {
+                if let Some(found) = self.provider.get_instance(uid(ni)?, None).await? {
+                    return self.created(ni.clone(), found).await;
+                }
+                if can_replay(started, now, replayed) {
+                    self.submit(
+                        ni,
+                        Submission::Replay {
+                            attempt: &attempt,
+                            preferred,
+                        },
+                    )
+                    .await
+                } else {
+                    self.waiting(ni, "Waiting for EC2 to confirm the launch")
+                        .await
+                }
+            }
+            Some(Launch::Terminating { .. }) => Ok(Action::await_change()),
+            Some(Launch::Created { id }) => self.publish(ni, &id).await,
+            Some(Launch::Retry { choice, after, .. }) if now >= after => {
+                self.submit(ni, Submission::Retry(choice)).await
+            }
+            Some(Launch::Rejected { message, after }) if now >= after => {
+                self.rejected(ni, message).await
+            }
+            Some(Launch::Retry { message, .. } | Launch::Rejected { message, .. }) => {
+                self.waiting(ni, &message).await
+            }
+        }
+    }
+
+    async fn submit(&self, ni: &NodeInstance, submission: Submission<'_>) -> Result<Action, Error> {
+        let (capacity, preferred, number) = match &submission {
+            Submission::Initial(capacity) => (*capacity, true, 1),
+            Submission::Retry(choice) => (choice.capacity, choice.preferred, 2),
+            Submission::Replay { attempt, preferred } => {
+                (attempt.capacity_type, *preferred, attempt.number)
+            }
+        };
+        let template = self.template(ni).await?;
+        let mut request = Cow::Borrowed(ni);
+        if preferred && !ni.spec.preferred_requirements.is_empty() {
+            let spec = &mut request.to_mut().spec;
+            spec.requirements.append(&mut spec.preferred_requirements);
+        }
+        let plan = self
+            .provider
+            .plan_instance(&request, &template, capacity, number)
+            .await?;
+        if let Submission::Replay { attempt, .. } = submission
+            && attempt != plan.attempt()
+        {
+            return Err(InstanceError::AttemptChanged.into());
+        }
+        let replayed = matches!(submission, Submission::Replay { .. });
+        // Planning can outlast the nomination. Replays still own their original reservation.
+        let started = Timestamp::now().as_second();
+        if !replayed && started >= nomination_deadline(ni) {
+            return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
+        }
+        let pending = Launch::Pending {
+            attempt: plan.attempt().clone(),
+            preferred,
+            started,
+            replayed,
+        };
+        let saved = self.record(ni.clone(), &pending).await?;
+        if saved.metadata.deletion_timestamp.is_some() {
+            return Ok(Action::await_change());
+        }
+        let attempt = Launch::attempt(&saved)?;
+        match self.provider.create_instance(plan, &attempt).await {
+            Ok(instance) => self.created(saved, instance).await,
+            Err(error) => self.launch_failed(saved, &attempt, replayed, error).await,
+        }
+    }
+
+    async fn launch_failed(
+        &self,
+        ni: NodeInstance,
+        attempt: &LaunchAttempt,
+        replayed: bool,
+        error: InstanceError,
+    ) -> Result<Action, Error> {
+        let message = error.to_string();
+        // A rejected API call cannot rule out an earlier accepted request.
+        if replayed && !matches!(error, InstanceError::Rejected(_)) {
+            return self.waiting(&ni, &message).await;
+        }
+        let Some(reason) = error.failure().filter(|r| *r != LaunchFailure::Unknown) else {
+            return self.waiting(&ni, &message).await;
+        };
+        let now = Timestamp::now().as_second();
+        let outcome = match retry_choice(&ni, attempt.capacity_type, reason) {
+            Some(choice) if attempt.number == 1 => Launch::Retry {
+                choice,
+                message,
+                after: now + RETRY_INTERVAL.as_secs() as i64,
+            },
+            _ => Launch::Rejected {
+                message,
+                after: now + REJECTION_DELAY_SECONDS,
+            },
+        };
+        self.record(ni, &outcome).await?;
+        Ok(Action::await_change())
+    }
 }

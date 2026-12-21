@@ -18,10 +18,6 @@ mod cluster_version;
 mod conditions;
 mod defaults;
 mod instance_type;
-#[expect(
-    dead_code,
-    reason = "NodeInstance reconciliation is registered in the next change"
-)]
 mod node_instance;
 mod node_pool;
 mod node_template;
@@ -53,6 +49,12 @@ pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Erro
             tracing::info!(cloud_provider = "aws", "AWS clients initialized");
             let template_api =
                 node_template::aws::register(&mut manager, kube_client.clone(), provider.clone());
+            node_instance::register(
+                &mut manager,
+                kube_client.clone(),
+                &template_api,
+                provider.clone(),
+            );
             let candidates =
                 instance_type::register(&mut manager, kube_client.clone(), &template_api, provider);
             (template_api, candidates)
