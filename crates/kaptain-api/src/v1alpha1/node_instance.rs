@@ -25,6 +25,10 @@ use super::common::{Requirement, ResourceRef, nonnegative_quantity};
 
 /// Controller-generated request for one instance. Labels record the selected
 /// instance type, zone and capacity type.
+#[expect(
+    clippy::duplicated_attributes,
+    reason = "kube requires an explicit type for each string printer column"
+)]
 #[derive(Clone, CustomResource, Debug, Deserialize, KubeSchema, Serialize)]
 #[kube(
     group = "kaptain.sh",
@@ -32,7 +36,33 @@ use super::common::{Requirement, ResourceRef, nonnegative_quantity};
     kind = "NodeInstance",
     plural = "nodeinstances",
     shortname = "ni",
-    status = "NodeInstanceStatus"
+    status = "NodeInstanceStatus",
+    printcolumn(
+        name = "Type",
+        type_ = "string",
+        json_path = r".metadata.labels.node\.kubernetes\.io/instance-type"
+    ),
+    printcolumn(
+        name = "Capacity",
+        type_ = "string",
+        json_path = r".metadata.labels.kaptain\.sh/capacity-type"
+    ),
+    printcolumn(
+        name = "AZ",
+        type_ = "string",
+        json_path = r".metadata.labels.topology\.kubernetes\.io/zone"
+    ),
+    printcolumn(name = "NodeName", type_ = "string", json_path = ".status.nodeName"),
+    printcolumn(
+        name = "Ready",
+        type_ = "string",
+        json_path = r#".status.conditions[?(@.type=="Ready")].status"#
+    ),
+    printcolumn(
+        name = "Age",
+        type_ = "date",
+        json_path = ".metadata.creationTimestamp"
+    )
 )]
 #[serde(rename_all = "camelCase")]
 #[x_kube(validation = ("self == oldSelf", "spec is immutable"))]
