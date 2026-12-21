@@ -71,6 +71,7 @@ impl<'a> DaemonPod<'a> {
 /// Offerings with the same DaemonSets share one resource sum, even across instance types.
 #[derive(Default)]
 pub(crate) struct DaemonOverhead {
+    pub(super) couples_zones: bool,
     groups: Vec<Allocatable>,
     offerings: Vec<(usize, Eligibility)>,
 }
@@ -82,6 +83,7 @@ impl DaemonOverhead {
             return Self::default();
         }
 
+        let mut overhead = Self::default();
         let mut all = BitSet::new();
         all.get_mut().grow(count, true);
         let mut common = Allocatable::new();
@@ -90,8 +92,11 @@ impl DaemonOverhead {
         let mut stats = MatchStats::default();
         for pod in pods {
             tokio::task::consume_budget().await;
-            let Some(selection) = PoolMatch::select(pool, &pod.constraints, &mut stats).await
-            else {
+            let Some(constraints) = pod.constraints.for_pool(pool) else {
+                continue;
+            };
+            overhead.couples_zones |= constraints.daemon_couples_zones();
+            let Some(selection) = PoolMatch::select(pool, &constraints, &mut stats).await else {
                 continue;
             };
             match (selection, pod.offering_requests()) {
@@ -117,13 +122,11 @@ impl DaemonOverhead {
         }
 
         if common.is_empty() && subsets.is_empty() && deferred.is_empty() {
-            return Self::default();
+            return overhead;
         }
         let groups = group_offerings(all, common, subsets);
-        let mut overhead = Self {
-            groups: Vec::with_capacity(groups.len()),
-            offerings: vec![(0, Eligibility::Matched); count],
-        };
+        overhead.groups.reserve(groups.len());
+        overhead.offerings = vec![(0, Eligibility::Matched); count];
         for (members, sum) in groups {
             for id in members.iter() {
                 if id > 0 && id.is_multiple_of(CHECKS_PER_YIELD) {

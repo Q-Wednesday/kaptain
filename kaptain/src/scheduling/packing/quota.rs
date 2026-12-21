@@ -76,6 +76,7 @@ impl From<&Capacity> for Size {
 
 pub(super) struct Options {
     pub(super) ids: BitSet,
+    pub(super) couples_zones: bool,
     pub(super) launch: OnceLock<LaunchOptions>,
     // The maximum covers any provider choice. Each fallback is a real machine size.
     maximum: Size,
@@ -95,7 +96,7 @@ impl PlannedNode<'_> {
 }
 
 impl Options {
-    pub(super) fn new(pool: PoolView<'_>, ids: BitSet) -> Self {
+    pub(super) fn new(pool: PoolView<'_>, ids: BitSet, couples_zones: bool) -> Self {
         let mut maximum = Size::default();
         let mut min_cpu = Size {
             cores: i64::MAX,
@@ -118,6 +119,7 @@ impl Options {
         }
         Self {
             ids,
+            couples_zones,
             launch: OnceLock::new(),
             maximum,
             min_cpu,
@@ -141,7 +143,7 @@ impl Options {
             .iter()
             .filter(|&id| budget.allows(&pool.types[pool.indices[id].0].capacity))
             .collect();
-        (!ids.is_empty()).then(|| Arc::new(Self::new(pool, ids)))
+        (!ids.is_empty()).then(|| Arc::new(Self::new(pool, ids, self.couples_zones)))
     }
 }
 

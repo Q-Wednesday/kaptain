@@ -68,10 +68,9 @@ impl Group {
         if matches.eligibility != Eligibility::Matched {
             return group;
         }
-        for (index, selection) in matches.pools.iter() {
-            let pool = pools[*index];
-            let (mut ids, deferred) = selection.confirmed_ids(pool.indices.len());
-            group.deferred |= deferred;
+        for matched in matches.pools.iter() {
+            let pool = pools[matched.index];
+            let (mut ids, mut deferred) = matched.selection.confirmed_ids(pool.indices.len());
             if !anti_affinity.is_empty() {
                 let mut accepted = BitSet::new();
                 for (i, id) in ids.iter().enumerate() {
@@ -82,16 +81,16 @@ impl Group {
                         Eligibility::Matched => {
                             accepted.insert(id);
                         }
-                        Eligibility::Deferred => group.deferred = true,
+                        Eligibility::Deferred => deferred = true,
                         Eligibility::Rejected => {}
                     }
                 }
                 ids = accepted;
             }
+            group.deferred |= deferred;
             if !ids.is_empty() {
-                group
-                    .choices
-                    .push((*index, Arc::new(Options::new(pool, ids))));
+                let options = Options::new(pool, ids, matched.couples_zones || deferred);
+                group.choices.push((matched.index, Arc::new(options)));
             }
         }
         group
@@ -259,8 +258,10 @@ impl<'a> PlannedNode<'a> {
         if ids.is_empty() {
             return false;
         }
-        if ids != self.options.ids {
-            let next = Options::new(batch.pools[self.pool], ids);
+        // Equal IDs can still imply different constraints on future offerings.
+        let couples_zones = self.options.couples_zones || choices.couples_zones;
+        if ids != self.options.ids || couples_zones != self.options.couples_zones {
+            let next = Options::new(batch.pools[self.pool], ids, couples_zones);
             quota.replace(&self.options, &next);
             self.options = Arc::new(next);
         }

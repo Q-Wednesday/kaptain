@@ -53,8 +53,15 @@ pub(crate) struct MatchStats {
 pub(crate) struct PodMatches {
     /// Upper bound for every candidate after accounting for this pod's dynamic constraints.
     pub(crate) eligibility: Eligibility,
-    /// Sparse (pool index, matches) pairs. IDs refer to the pool's offering order.
-    pub(super) pools: Arc<[(usize, PoolMatch)]>,
+    pub(super) pools: Arc<[MatchedPool]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MatchedPool {
+    pub(super) index: usize,
+    pub(super) selection: PoolMatch,
+    // An OR branch can disappear after resolving this pool's fixed labels.
+    pub(super) couples_zones: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,17 +130,23 @@ impl PodMatches {
         let mut results = Vec::new();
         for (index, &pool) in pools.iter().enumerate() {
             tokio::task::consume_budget().await;
-            if let Some(result) = PoolMatch::select(pool, constraints, stats).await {
-                results.push((index, result));
+            if let Some(remaining) = constraints.for_pool(pool)
+                && let Some(selection) = PoolMatch::select(pool, &remaining, stats).await
+            {
+                results.push(MatchedPool {
+                    index,
+                    selection,
+                    couples_zones: remaining.couples_zones(),
+                });
             }
         }
         Self::from_pools(results)
     }
 
-    fn from_pools(results: Vec<(usize, PoolMatch)>) -> Self {
+    fn from_pools(results: Vec<MatchedPool>) -> Self {
         let eligibility = results
             .iter()
-            .map(|(_, result)| match result {
+            .map(|pool| match &pool.selection {
                 PoolMatch::Selected { matched, .. } if matched.is_empty() => Eligibility::Deferred,
                 _ => Eligibility::Matched,
             })
@@ -153,9 +166,11 @@ impl PodMatches {
         stats: &mut MatchStats,
     ) -> Self {
         let mut filtered = None;
-        for (pos, (index, selection)) in self.pools.iter().enumerate() {
-            let result = selection
-                .fit(pools[*index], requests, &mut fits[*index], stats)
+        for (pos, pool) in self.pools.iter().enumerate() {
+            let index = pool.index;
+            let result = pool
+                .selection
+                .fit(pools[index], requests, &mut fits[index], stats)
                 .await;
             // Copy the shared prefix only when an offering actually changes.
             if filtered.is_none() && matches!(result, Some(Cow::Borrowed(_))) {
@@ -163,7 +178,10 @@ impl PodMatches {
             }
             let results = filtered.get_or_insert_with(|| self.pools[..pos].to_vec());
             if let Some(result) = result {
-                results.push((*index, result.into_owned()));
+                results.push(MatchedPool {
+                    selection: result.into_owned(),
+                    ..*pool
+                });
             }
         }
         filtered.map_or_else(|| self.clone(), Self::from_pools)
@@ -171,8 +189,8 @@ impl PodMatches {
 
     fn heap_bytes(&self) -> usize {
         let mut total = size_of_val(self.pools.as_ref()) + 2 * size_of::<usize>();
-        for (_, pool) in self.pools.iter() {
-            total += match pool {
+        for pool in self.pools.iter() {
+            total += match &pool.selection {
                 PoolMatch::All => 0,
                 PoolMatch::Indexed(mask) => mask.capacity() / u8::BITS as usize,
                 PoolMatch::Selected { matched, deferred } => {
@@ -258,6 +276,7 @@ impl PoolMatch {
             .then_some(Self::Selected { matched, deferred })
     }
 
+    /// The caller has resolved taints and fixed labels with `for_pool`.
     pub(super) async fn select(
         pool: PoolView<'_>,
         constraints: &PodConstraints<'_>,
@@ -267,13 +286,12 @@ impl PoolMatch {
         if count == 0 {
             return None;
         }
-        let constraints = constraints.for_pool(pool)?;
         if constraints.unrestricted() {
             return Some(Self::All);
         }
         let index = pool.index.get_or_init(|| OfferingIndex::build(pool)).await;
         if let Some(ids) = constraints.shortest_list(index) {
-            return Self::check_ids(pool, &constraints, ids.iter().copied(), stats).await;
+            return Self::check_ids(pool, constraints, ids.iter().copied(), stats).await;
         }
         match constraints.narrow(index, count) {
             MatchResult::Exact(mask) => match mask.len() {
@@ -287,7 +305,7 @@ impl PoolMatch {
                 _ => Some(Self::Indexed(mask)),
             },
             MatchResult::NeedsCheck(mask) => {
-                Self::check_ids(pool, &constraints, mask.iter(), stats).await
+                Self::check_ids(pool, constraints, mask.iter(), stats).await
             }
         }
     }

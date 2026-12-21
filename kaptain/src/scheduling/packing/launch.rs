@@ -21,14 +21,17 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kaptain_api::v1alpha1::NodeInstanceSpec;
 use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 
-use super::PlannedNode;
+use super::{Options, PlannedNode};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
-use crate::model::instance_type::InstanceType;
+use crate::model::instance_type::{InstanceType, Offering};
 use crate::model::resources::{Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
 use crate::scheduling::PoolView;
 
 // Each In list in the CRD allows up to 100 values.
 const MAX_VALUES: usize = 100;
+
+// Instance type names by (zone, capacity type), all with the same DaemonSet overhead.
+type Availability<'a> = BTreeMap<(&'a str, &'static str), BTreeSet<&'a str>>;
 
 pub(super) struct LaunchOptions {
     requirements: Vec<Requirement>,
@@ -43,7 +46,7 @@ impl PlannedNode<'_> {
         let launch = self
             .options
             .launch
-            .get_or_init(|| LaunchOptions::new(pool, &self.options.ids));
+            .get_or_init(|| LaunchOptions::new(pool, &self.options));
         let mut total = launch.overhead.clone();
         self.requests.add_to(&mut total);
         let requests = total
@@ -71,15 +74,15 @@ impl PlannedNode<'_> {
 }
 
 impl LaunchOptions {
-    fn new(pool: PoolView<'_>, ids: &BitSet) -> Self {
-        let first = Self::cheapest_offering(pool, ids);
+    fn new(pool: PoolView<'_>, options: &Options) -> Self {
+        let first = Self::cheapest_offering(pool, &options.ids);
         let overhead = pool
             .overhead
             .and_then(|ds| ds.get(first))
             .map(|(requests, _)| requests.clone())
             .unwrap_or_default();
 
-        let (requirements, planned_capacity) = Self::project_offerings(pool, ids, first);
+        let (requirements, planned_capacity) = Self::project_offerings(pool, options, first);
         Self {
             requirements,
             overhead,
@@ -104,53 +107,60 @@ impl LaunchOptions {
 
     fn project_offerings(
         pool: PoolView<'_>,
-        ids: &BitSet,
+        options: &Options,
         first: usize,
     ) -> (Vec<Requirement>, ResourceList) {
-        // Expand the cheapest offering only when all combinations are valid
-        // and have the same DaemonSet requests.
         let (_, offer) = pool.offering(first);
-        let zone = offer.zone.as_str();
-        let kind = offer.capacity_type.as_str();
+        let first_key = (offer.zone.as_str(), offer.capacity_type.as_str());
+        let couples_zones = options.couples_zones
+            || pool.overhead.is_some_and(|ds| ds.couples_zones)
+            || options
+                .ids
+                .iter()
+                .any(|id| pool.offering(id).1.capacity_type != offer.capacity_type);
         let profile = |id| pool.overhead.and_then(|ds| ds.profile(id));
         let selected_profile = profile(first);
-        let mut available = BTreeMap::<_, BTreeSet<_>>::new();
-        let mut types = Vec::new();
-        for id in ids.iter().filter(|&id| profile(id) == selected_profile) {
-            let (machine, offer) = pool.offering(id);
-            let key = (offer.zone.as_str(), offer.capacity_type.as_str());
-            let names = available.entry(key).or_default();
-            if names.insert(machine.name.as_str()) && key == (zone, kind) {
-                types.push((machine, offer));
-            }
-        }
-        types.sort_unstable_by_key(|(machine, offer)| {
-            (offer.price.is_none(), offer.price, &machine.name)
-        });
-        types.truncate(MAX_VALUES);
-        let planned_capacity = planned_capacity(pool, types.iter().map(|(machine, _)| *machine));
-        let types: Vec<_> = types
-            .into_iter()
-            .map(|(machine, _)| machine.name.as_str())
-            .collect();
-        let supports = |az, capacity| {
+        let mut available = Availability::new();
+        let mut candidates = BTreeMap::new();
+        for id in options
+            .ids
+            .iter()
+            .filter(|&id| profile(id) == selected_profile)
+        {
+            let (machine, candidate) = pool.offering(id);
+            let key = (candidate.zone.as_str(), candidate.capacity_type.as_str());
             available
-                .get(&(az, capacity))
-                .is_some_and(|names| types.iter().all(|name| names.contains(name)))
-        };
-        let mut zones = vec![zone];
-        for &(az, capacity) in available.keys() {
-            if capacity == kind && az != zone && zones.len() < MAX_VALUES && supports(az, kind) {
-                zones.push(az);
+                .entry(key)
+                .or_default()
+                .insert(machine.name.as_str());
+            // For coupled choices, start with types available at the cheapest location.
+            if couples_zones && key != first_key {
+                continue;
             }
+            let price = (candidate.price.is_none(), candidate.price);
+            let (_, best) = candidates
+                .entry(machine.name.as_str())
+                .or_insert((machine, price));
+            *best = (*best).min(price);
         }
-        let kinds = available
-            .keys()
-            .filter_map(|&(az, capacity)| {
-                (az == zone && zones.iter().all(|&z| supports(z, capacity))).then_some(capacity)
-            })
+        let mut ranked: Vec<_> = candidates.into_values().collect();
+        ranked.sort_unstable_by_key(|(machine, price)| (*price, &machine.name));
+        let mut types: Vec<_> = ranked
+            .into_iter()
+            .take(MAX_VALUES)
+            .map(|(machine, _)| machine)
             .collect();
+        let (zones, kinds) = if couples_zones {
+            compatible_offerings(&available, &types, offer)
+        } else {
+            independent_offerings(&available, &mut types, offer)
+        };
 
+        let planned_capacity = planned_capacity(pool, &types);
+        let types = types
+            .into_iter()
+            .map(|machine| machine.name.as_str())
+            .collect();
         let mut requirements = Self::pool_requirements(pool);
         for (key, values) in [
             (LABEL_INSTANCE_TYPE, types),
@@ -182,12 +192,62 @@ impl LaunchOptions {
     }
 }
 
+// The provider rechecks each type's actual offerings. Keep zones reachable
+// from at least one of the selected types after applying the CRD limit.
+fn independent_offerings<'a>(
+    available: &Availability<'a>,
+    types: &mut Vec<&InstanceType>,
+    first: &'a Offering,
+) -> (Vec<&'a str>, Vec<&'static str>) {
+    let kind = first.capacity_type.as_str();
+    let mut zones = vec![first.zone.as_str()];
+    for (&(zone, _), names) in available {
+        if zone != first.zone && types.iter().any(|m| names.contains(m.name.as_str())) {
+            zones.push(zone);
+        }
+    }
+    if zones.len() > MAX_VALUES {
+        zones.truncate(MAX_VALUES);
+        types.retain(|m| {
+            zones
+                .iter()
+                .any(|&z| available[&(z, kind)].contains(m.name.as_str()))
+        });
+    }
+    (zones, vec![kind])
+}
+
+// Mixed capacity or coupled constraints require every combination to be valid.
+fn compatible_offerings<'a>(
+    available: &Availability<'a>,
+    types: &[&InstanceType],
+    first: &'a Offering,
+) -> (Vec<&'a str>, Vec<&'static str>) {
+    let zone = first.zone.as_str();
+    let kind = first.capacity_type.as_str();
+    let supports = |az, capacity| {
+        available
+            .get(&(az, capacity))
+            .is_some_and(|names| types.iter().all(|m| names.contains(m.name.as_str())))
+    };
+    let mut zones = vec![zone];
+    for &(az, capacity) in available.keys() {
+        if capacity == kind && az != zone && zones.len() < MAX_VALUES && supports(az, kind) {
+            zones.push(az);
+        }
+    }
+    let kinds = available
+        .keys()
+        .filter_map(|&(az, capacity)| {
+            (az == zone && zones.iter().all(|&z| supports(z, capacity))).then_some(capacity)
+        })
+        .collect();
+    (zones, kinds)
+}
+
 // Reserve each limited dimension across the final types. Node capacity can
 // differ from the provider's raw instance labels, e.g. after VM overhead.
-fn planned_capacity<'a>(
-    pool: PoolView<'_>,
-    machines: impl Iterator<Item = &'a InstanceType>,
-) -> ResourceList {
+fn planned_capacity(pool: PoolView<'_>, machines: &[&InstanceType]) -> ResourceList {
     let mut reserved = ResourceList::new();
     let Some(limits) = &pool.pool.spec.limits else {
         return reserved;

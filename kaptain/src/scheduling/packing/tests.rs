@@ -14,7 +14,7 @@
 
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::Node;
-use kaptain_api::v1alpha1::NodePool;
+use kaptain_api::v1alpha1::{NodeInstanceSpec, NodePool};
 use tokio::sync::OnceCell;
 
 use super::*;
@@ -83,6 +83,24 @@ fn demand(pod: &Pod) -> (&Pod, Demand<'_>) {
     (pod, Demand::from_pod(pod.spec.as_ref().unwrap()).unwrap())
 }
 
+fn daemon(selector: &str) -> DaemonSet {
+    serde_saphyr::from_str(&format!(
+        r#"
+spec:
+  selector: {{}}
+  template:
+    spec:
+      nodeSelector: {{{selector}}}
+      containers:
+        - name: agent
+          resources:
+            requests:
+              cpu: 200m
+"#
+    ))
+    .unwrap()
+}
+
 // Submission tests need one deterministic plan per Pod, independent of packing order.
 impl InstanceType {
     pub(crate) fn test_machine() -> Self {
@@ -96,7 +114,7 @@ impl<'a> PlannedNode<'a> {
             pool: 0,
             pods: vec![pod],
             requests: demand(pod).1.requests,
-            options: Arc::new(Options::new(pool, [0].into_iter().collect())),
+            options: Arc::new(Options::new(pool, [0].into_iter().collect(), false)),
         }
     }
 }
@@ -107,17 +125,7 @@ async fn packing_counts_daemons_once_and_preserves_only_real_offerings() {
     let types = [machine("east", 2, Some(10)), machine("west", 2, None)];
     let index = OnceCell::new();
     let mut view = view(&pool, &types, &index);
-    let daemon: DaemonSet = serde_saphyr::from_str(
-        r#"
-spec:
-  selector: {}
-  template:
-    spec:
-      nodeSelector: {topology.kubernetes.io/zone: east}
-      containers: [{name: agent, resources: {requests: {cpu: 200m}}}]
-"#,
-    )
-    .unwrap();
+    let daemon = daemon("topology.kubernetes.io/zone: east");
     let overhead = DaemonOverhead::for_pool(view, &[DaemonPod::new(&daemon).unwrap()]).await;
     view.overhead = Some(&overhead);
     let small = pod(900, "");
@@ -169,11 +177,175 @@ async fn narrowing_a_plan_returns_spare_quota_without_charging_another_node() {
 
 fn zonal_types() -> [InstanceType; 2] {
     let mut types = [machine("east", 2, None), machine("east", 4, None)];
+    for machine in &mut types {
+        machine
+            .labels
+            .insert(LABEL_INSTANCE_TYPE.into(), machine.name.clone());
+    }
     types[0].capacity = Capacity::new(2, 8192);
     types[0]
         .offerings
         .extend(machine("west", 2, None).offerings);
     types
+}
+
+fn zonal_view<'a>(
+    pool: &'a NodePool,
+    types: &'a [InstanceType],
+    index: &'a OnceCell<OfferingIndex>,
+) -> PoolView<'a> {
+    let mut view = view(pool, types, index);
+    view.indices = &[(0, 0), (0, 1), (1, 0)];
+    view.budget.memory_mib = 8192;
+    view
+}
+
+fn values<'a>(spec: &'a NodeInstanceSpec, key: &str) -> &'a [String] {
+    &spec
+        .requirements
+        .iter()
+        .find(|r| r.key == key)
+        .unwrap()
+        .values
+}
+
+#[tokio::test]
+async fn launch_keeps_both_zones_regardless_of_the_cheapest_offering() {
+    let pool = pool("a", 0);
+    let job = pod(500, "");
+    for cheapest in 0..2 {
+        let mut types = zonal_types();
+        types[0].offerings[cheapest].price = Some(HourlyPrice(10));
+        let index = OnceCell::new();
+        let pools = [zonal_view(&pool, &types, &index)];
+        let plan = BatchMatches::new(&pools, usize::MAX)
+            .pack(vec![demand(&job)], &AntiAffinity::default())
+            .await;
+        let (spec, reserved) = plan.nodes[0].launch(&pools);
+        assert_eq!(values(&spec, LABEL_INSTANCE_TYPE), ["type-2", "type-4"]);
+        let mut zones = values(&spec, LABEL_ZONE).to_vec();
+        zones.sort_unstable();
+        assert_eq!(zones, ["east", "west"]);
+        assert_eq!(reserved[RESOURCE_CPU].0, "4");
+        assert_eq!(reserved[RESOURCE_MEMORY].0, "8192Mi");
+    }
+}
+
+#[tokio::test]
+async fn truncating_types_drops_an_unreachable_zone_and_its_reservation() {
+    let pool = pool("a", 0);
+    let mut types: Vec<_> = (0..100)
+        .map(|i| {
+            let mut ty = machine("east", 2, Some(i));
+            ty.name = format!("small-{i}");
+            ty
+        })
+        .collect();
+    types.push(machine("west", 4, None));
+    let indices: Vec<_> = (0..types.len()).map(|i| (i, 0)).collect();
+    let index = OnceCell::new();
+    let pools = [PoolView {
+        types: &types,
+        indices: &indices,
+        ..view(&pool, &types[..1], &index)
+    }];
+    let job = pod(500, "");
+    let plan = BatchMatches::new(&pools, usize::MAX)
+        .pack(vec![demand(&job)], &AntiAffinity::default())
+        .await;
+    let (spec, reserved) = plan.nodes[0].launch(&pools);
+    assert_eq!(values(&spec, LABEL_INSTANCE_TYPE).len(), 100);
+    assert_eq!(values(&spec, LABEL_ZONE), ["east"]);
+    assert_eq!(reserved[RESOURCE_CPU].0, "2");
+}
+
+#[tokio::test]
+async fn pool_affinity_can_satisfy_a_zone_alternative() {
+    let types = zonal_types();
+    let job = pod(
+        500,
+        r#"
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions: [{key: kaptain.sh/nodepool, operator: In, values: [a]}]
+        - matchExpressions: [{key: topology.kubernetes.io/zone, operator: In, values: [east]}]
+"#,
+    );
+    for (name, expected) in [("a", &["east", "west"][..]), ("b", &["east"][..])] {
+        let pool = pool(name, 0);
+        let index = OnceCell::new();
+        let pools = [zonal_view(&pool, &types, &index)];
+        let plan = BatchMatches::new(&pools, usize::MAX)
+            .pack(vec![demand(&job)], &AntiAffinity::default())
+            .await;
+        let (spec, _) = plan.nodes[0].launch(&pools);
+        assert_eq!(values(&spec, LABEL_ZONE), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_second_pod_can_constrain_a_pair_absent_from_the_catalog() {
+    let pool = pool("a", 0);
+    let types = zonal_types();
+    let index = OnceCell::new();
+    let pools = [zonal_view(&pool, &types, &index)];
+    let any = pod(500, "");
+    // All three current offerings match. Only type-2 may run in west.
+    let restricted = pod(
+        500,
+        r#"
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions: [{key: node.kubernetes.io/instance-type, operator: In, values: [type-2]}]
+        - matchExpressions: [{key: topology.kubernetes.io/zone, operator: In, values: [east]}]
+"#,
+    );
+    let plan = BatchMatches::new(&pools, usize::MAX)
+        .pack(
+            [&any, &restricted].map(demand).into(),
+            &AntiAffinity::default(),
+        )
+        .await;
+    assert_eq!(plan.nodes[0].pods.len(), 2);
+    assert_eq!(plan.nodes[0].options.ids.len(), 3);
+    let (spec, _) = plan.nodes[0].launch(&pools);
+    assert_eq!(values(&spec, LABEL_INSTANCE_TYPE), ["type-2", "type-4"]);
+    assert_eq!(values(&spec, LABEL_ZONE), ["east"]);
+}
+
+#[tokio::test]
+async fn only_daemons_that_can_change_overhead_restrict_zones() {
+    let mut types = zonal_types();
+    for offer in types.iter_mut().flat_map(|ty| &mut ty.offerings) {
+        offer.capacity_type = CapacityType::OnDemand;
+    }
+    let paired = daemon(
+        "kaptain.sh/nodepool: a, topology.kubernetes.io/zone: west, node.kubernetes.io/instance-type: type-4",
+    );
+    let spot = daemon("kaptain.sh/capacity-type: spot, topology.kubernetes.io/zone: west");
+    let job = pod(500, "");
+    for (name, daemon, expected) in [
+        ("a", &paired, &["east"][..]),
+        ("b", &paired, &["east", "west"][..]),
+        ("a", &spot, &["east", "west"][..]),
+    ] {
+        let pool = pool(name, 0);
+        let index = OnceCell::new();
+        let mut view = zonal_view(&pool, &types, &index);
+        let overhead = DaemonOverhead::for_pool(view, &[DaemonPod::new(daemon).unwrap()]).await;
+        view.overhead = Some(&overhead);
+        let pools = [view];
+        let plan = BatchMatches::new(&pools, usize::MAX)
+            .pack(vec![demand(&job)], &AntiAffinity::default())
+            .await;
+        let (spec, _) = plan.nodes[0].launch(&pools);
+        assert_eq!(values(&spec, LABEL_ZONE), expected);
+        assert_eq!(spec.requests[RESOURCE_CPU].0, "500m");
+    }
 }
 
 #[tokio::test]
@@ -183,26 +355,15 @@ async fn launch_constraints_never_recombine_unavailable_offerings() {
     types[0].offerings[1].capacity_type = CapacityType::OnDemand;
     types[0].offerings[0].price = Some(HourlyPrice(10));
     let index = OnceCell::new();
-    let mut view = view(&pool, &types, &index);
-    view.indices = &[(0, 0), (0, 1), (1, 0)];
-    view.budget.memory_mib = 8192;
-    let pools = [view];
+    let pools = [zonal_view(&pool, &types, &index)];
     let job = pod(500, "");
     let plan = BatchMatches::new(&pools, usize::MAX)
         .pack(vec![demand(&job)], &AntiAffinity::default())
         .await;
     let (spec, reserved) = plan.nodes[0].launch(&pools);
-    let values = |key: &str| {
-        &spec
-            .requirements
-            .iter()
-            .find(|r| r.key == key)
-            .unwrap()
-            .values
-    };
-    assert_eq!(values(LABEL_INSTANCE_TYPE).as_slice(), ["type-2", "type-4"]);
-    assert_eq!(values(LABEL_ZONE).as_slice(), ["east"]);
-    assert_eq!(values(LABEL_CAPACITY_TYPE).as_slice(), ["spot"]);
+    assert_eq!(values(&spec, LABEL_INSTANCE_TYPE), ["type-2", "type-4"]);
+    assert_eq!(values(&spec, LABEL_ZONE), ["east"]);
+    assert_eq!(values(&spec, LABEL_CAPACITY_TYPE), ["spot"]);
     assert!(
         spec.requirements
             .iter()
