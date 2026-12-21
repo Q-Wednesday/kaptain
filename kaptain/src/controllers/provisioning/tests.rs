@@ -37,6 +37,7 @@ use crate::controllers::conditions::{
     FAILED, INITIALIZED, LAUNCHED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };
 use crate::controllers::instance_type::PoolResources;
+use crate::controllers::node_instance::ATTEMPT;
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::instance_type::InstanceType;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
@@ -279,7 +280,7 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     assert_eq!(nominated(&node, 900), 0);
 
     node.annotations_mut()
-        .insert(nomination::ATTEMPT.into(), "pending".into());
+        .insert(ATTEMPT.into(), "pending".into());
     node.metadata.deletion_timestamp = Some(Time(Timestamp::UNIX_EPOCH));
     assert_eq!(nominated(&node, 901), 1);
     node.metadata.deletion_timestamp = None;

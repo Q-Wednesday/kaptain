@@ -28,9 +28,9 @@ use super::pod;
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, LAUNCHED, READY, RELEASED, STATUS_TRUE, current_condition, has_condition,
 };
+use crate::controllers::node_instance::ATTEMPT;
 
 pub(super) const NOMINATED_PODS: &str = "kaptain.sh/nominated-pods";
-pub(super) const ATTEMPT: &str = "kaptain.sh/launch-attempt";
 const NOMINATION_TIMEOUT_SECONDS: i64 = 15 * 60;
 
 #[derive(Default)]

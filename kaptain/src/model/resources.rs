@@ -36,6 +36,20 @@ pub(crate) type ResourceList = BTreeMap<String, Quantity>;
 /// Scheduler units: CPU in millicores, memory and storage in bytes, other resources in units.
 pub(crate) type Allocatable = BTreeMap<String, i64>;
 
+pub(crate) fn resource_list(values: Allocatable) -> ResourceList {
+    values
+        .into_iter()
+        .map(|(key, units)| {
+            let value = if key == RESOURCE_CPU {
+                format!("{units}m")
+            } else {
+                units.to_string()
+            };
+            (key, Quantity(value))
+        })
+        .collect()
+}
+
 const RESTART_ALWAYS: &str = "Always";
 const HUGE_PAGES_PREFIX: &str = "hugepages-";
 

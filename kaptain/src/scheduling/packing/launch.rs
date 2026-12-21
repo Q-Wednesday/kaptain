@@ -24,7 +24,9 @@ use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 use super::{Options, PlannedNode};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
 use crate::model::instance_type::{InstanceType, Offering};
-use crate::model::resources::{Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
+use crate::model::resources::{
+    Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, ResourceList, resource_list,
+};
 use crate::scheduling::PoolView;
 
 // Each In list in the CRD allows up to 100 values.
@@ -49,17 +51,7 @@ impl PlannedNode<'_> {
             .get_or_init(|| LaunchOptions::new(pool, &self.options));
         let mut total = launch.overhead.clone();
         self.requests.add_to(&mut total);
-        let requests = total
-            .into_iter()
-            .map(|(key, units)| {
-                let value = if key == RESOURCE_CPU {
-                    format!("{units}m")
-                } else {
-                    units.to_string()
-                };
-                (key, Quantity(value))
-            })
-            .collect();
+        let requests = resource_list(total);
         let node = pool.pool.spec.node.as_ref();
         let spec = NodeInstanceSpec {
             template_ref: pool.pool.spec.template_ref.clone(),
