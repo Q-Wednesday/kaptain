@@ -1,0 +1,126 @@
+// Copyright 2026 The Kaptain Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use aws_sdk_ec2::error::SdkError;
+use aws_sdk_ec2::types::{
+    CreateFleetError, FleetLaunchTemplateSpecification, InstanceState,
+    LaunchTemplateAndOverridesResponse, Tag,
+};
+
+use super::super::error_code;
+use super::super::launch_template::tests::cached_templates;
+use super::*;
+
+#[tokio::test]
+async fn replay_requires_the_recorded_fleet_parameters() {
+    let capacity = CapacityType::OnDemand;
+    let (provider, ni, mut template) =
+        cached_templates(&["m5.large"], &["us-east-1a"], capacity, 40).await;
+    let plan = provider
+        .plan_instance(&ni, &template, capacity, 1)
+        .await
+        .unwrap();
+    let record = serde_json::to_string(plan.attempt()).unwrap();
+    let recorded: LaunchAttempt = serde_json::from_str(&record).unwrap();
+    let replay = provider
+        .plan_instance(&ni, &template, capacity, 1)
+        .await
+        .unwrap();
+    assert_eq!(replay.attempt(), &recorded);
+
+    template.status.as_mut().unwrap().subnets[1].id = "subnet-new".into();
+    let changed = provider
+        .plan_instance(&ni, &template, capacity, 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        provider.create_instance(changed, &recorded).await,
+        Err(InstanceError::AttemptChanged)
+    ));
+}
+
+#[test]
+fn only_explicit_capacity_failures_allow_fallback() {
+    let failure = |code: &str| CreateFleetError::builder().error_code(code).build();
+    let errors = vec![
+        failure(error_code::INSUFFICIENT_INSTANCE_CAPACITY),
+        failure(error_code::UNFULFILLABLE_CAPACITY),
+    ];
+    let rejected = InstanceError::Rejected(errors);
+    assert_eq!(rejected.failure(), Some(LaunchFailure::Capacity));
+
+    let mixed = InstanceError::Rejected(vec![
+        failure(error_code::INSUFFICIENT_INSTANCE_CAPACITY),
+        failure(error_code::INSUFFICIENT_FREE_ADDRESSES_IN_SUBNET),
+    ]);
+    assert_eq!(mixed.failure(), Some(LaunchFailure::Rejected));
+    let timeout = SdkError::timeout_error(std::io::Error::other("lost response"));
+    assert_eq!(
+        InstanceError::Create(Box::new(timeout)).failure(),
+        Some(LaunchFailure::Unknown)
+    );
+}
+
+#[test]
+fn lookup_requires_both_ownership_tags_even_by_id() {
+    let tag = |key: &str, value: &str| Tag::builder().key(key).value(value).build();
+    let instance = Instance::builder()
+        .instance_id("i-demo")
+        .state(
+            InstanceState::builder()
+                .name(InstanceStateName::Running)
+                .build(),
+        )
+        .tags(tag(CLUSTER_TAG, "demo"))
+        .tags(tag(NODE_INSTANCE_TAG, "ni-uid"))
+        .build();
+    for (cluster, uid) in [("other", "ni-uid"), ("demo", "other")] {
+        assert!(matches!(
+            EC2Instance::from_ec2(instance.clone(), cluster, uid, Some("i-demo")),
+            Err(InstanceError::Ownership(_))
+        ));
+    }
+    assert!(EC2Instance::from_ec2(instance, "demo", "ni-uid", Some("i-demo")).is_ok());
+}
+
+#[tokio::test]
+async fn mixed_errors_only_invalidate_the_missing_template() {
+    let capacity = CapacityType::Spot;
+    let (provider, ni, template) =
+        cached_templates(&["m5.large", "m5.xlarge"], &["us-east-1a"], capacity, 40).await;
+    let plan = provider
+        .plan_instance(&ni, &template, capacity, 1)
+        .await
+        .unwrap();
+    let attempt = plan.attempt();
+    let ids = attempt.template_ids();
+    assert_eq!(ids.len(), 2);
+    let missing = FleetLaunchTemplateSpecification::builder()
+        .launch_template_id(ids[1])
+        .build();
+    let errors = [
+        CreateFleetError::builder()
+            .error_code(error_code::INSUFFICIENT_INSTANCE_CAPACITY)
+            .build(),
+        CreateFleetError::builder()
+            .error_code(error_code::TEMPLATE_ID_NOT_FOUND)
+            .launch_template_and_overrides(
+                LaunchTemplateAndOverridesResponse::builder()
+                    .launch_template_specification(missing)
+                    .build(),
+            )
+            .build(),
+    ];
+    assert_eq!(attempt.missing_templates(&errors), [ids[1]]);
+}

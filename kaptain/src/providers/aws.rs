@@ -17,6 +17,7 @@
 mod ami;
 mod disk;
 mod fleet;
+pub(crate) mod instance;
 mod instance_profile;
 mod instance_type;
 mod launch_template;
@@ -43,6 +44,35 @@ use self::instance_type::InstanceTypeCatalog;
 use self::launch_template::LaunchTemplates;
 
 const OWNER_TAG: &str = "kaptain.sh/awsnodetemplate-uid";
+
+mod error_code {
+    pub(super) const INSTANCE_NOT_FOUND: &str = "InvalidInstanceID.NotFound";
+    pub(super) const INSUFFICIENT_INSTANCE_CAPACITY: &str = "InsufficientInstanceCapacity";
+    pub(super) const UNFULFILLABLE_CAPACITY: &str = "UnfulfillableCapacity";
+    pub(super) const INSUFFICIENT_FREE_ADDRESSES_IN_SUBNET: &str =
+        "InsufficientFreeAddressesInSubnet";
+    pub(super) const TEMPLATE_ID_NOT_FOUND: &str = "InvalidLaunchTemplateId.NotFound";
+    pub(super) const TEMPLATE_VERSION_NOT_FOUND: &str = "InvalidLaunchTemplateId.VersionNotFound";
+    pub(super) const TEMPLATE_NAME_NOT_FOUND: &str = "InvalidLaunchTemplateName.NotFoundException";
+    pub(super) const UNAUTHORIZED_OPERATION: &str = "UnauthorizedOperation";
+    pub(super) const AUTH_FAILURE: &str = "AuthFailure";
+    pub(super) const ACCESS_DENIED: &str = "AccessDenied";
+    pub(super) const ACCESS_DENIED_EXCEPTION: &str = "AccessDeniedException";
+    pub(super) const SERVICE_LINKED_ROLE_CREATION_NOT_PERMITTED: &str =
+        "AuthFailure.ServiceLinkedRoleCreationNotPermitted";
+    pub(super) const REQUEST_LIMIT_EXCEEDED: &str = "RequestLimitExceeded";
+    pub(super) const THROTTLING: &str = "Throttling";
+    pub(super) const THROTTLING_EXCEPTION: &str = "ThrottlingException";
+    pub(super) const MAX_SPOT_INSTANCE_COUNT_EXCEEDED: &str = "MaxSpotInstanceCountExceeded";
+    pub(super) const VCPU_LIMIT_EXCEEDED: &str = "VcpuLimitExceeded";
+    pub(super) const INSTANCE_LIMIT_EXCEEDED: &str = "InstanceLimitExceeded";
+    pub(super) const MAX_FLEET_COUNT_EXCEEDED: &str = "MaxFleetCountExceeded";
+    pub(super) const INVALID_PARAMETER: &str = "InvalidParameter";
+    pub(super) const INVALID_PARAMETER_VALUE: &str = "InvalidParameterValue";
+    pub(super) const INVALID_PARAMETER_COMBINATION: &str = "InvalidParameterCombination";
+    pub(super) const SUBNET_NOT_FOUND: &str = "InvalidSubnetID.NotFound";
+    pub(super) const UNSUPPORTED: &str = "Unsupported";
+}
 
 mod filter {
     pub(super) const VIRTUALIZATION_TYPE: &str = "supported-virtualization-type";
@@ -73,6 +103,12 @@ fn add_tag_filters(
         );
     }
     Ok(())
+}
+
+fn tag_value<'a>(tags: &'a [Tag], key: &str) -> Option<&'a str> {
+    tags.iter()
+        .find(|t| t.key() == Some(key))
+        .and_then(Tag::value)
 }
 
 fn tag_specification(resource: ResourceType, tags: &BTreeMap<String, String>) -> TagSpecification {

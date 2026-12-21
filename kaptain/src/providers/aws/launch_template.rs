@@ -26,6 +26,7 @@ use aws_config::SdkConfig;
 use aws_sdk_ec2::error::SdkError;
 use aws_sdk_ec2::operation::create_launch_template::CreateLaunchTemplateError;
 use aws_sdk_ec2::operation::describe_images::DescribeImagesError;
+use aws_sdk_ec2::operation::describe_launch_templates::DescribeLaunchTemplatesError;
 use aws_sdk_ec2::types::{
     FleetLaunchTemplateConfigRequest as TemplateConfig,
     FleetLaunchTemplateOverridesRequest as Override,
@@ -53,10 +54,10 @@ use crate::model::instance_type::CapacityType;
 use crate::model::resources::ResourceError;
 use crate::runtime::conditions::{READY, STATUS_TRUE, condition_status};
 
-const CLUSTER_TAG: &str = "kaptain.sh/cluster";
+pub(super) const CLUSTER_TAG: &str = "kaptain.sh/cluster";
 
 #[derive(Debug, Error)]
-pub(super) enum LaunchTemplateError {
+pub(crate) enum LaunchTemplateError {
     #[error("{0}")]
     Invalid(&'static str),
     #[error(transparent)]
@@ -67,6 +68,8 @@ pub(super) enum LaunchTemplateError {
     DescribeCluster(#[source] Box<SdkError<DescribeClusterError>>),
     #[error("DescribeImages failed: {}", sdk_error_message(.0.as_ref()))]
     DescribeImages(#[source] Box<SdkError<DescribeImagesError>>),
+    #[error("DescribeLaunchTemplates failed: {}", sdk_error_message(.0.as_ref()))]
+    DescribeTemplates(#[source] Box<SdkError<DescribeLaunchTemplatesError>>),
     #[error("CreateLaunchTemplate failed: {}", sdk_error_message(.0.as_ref()))]
     Create(#[source] Box<SdkError<CreateLaunchTemplateError>>),
 }
@@ -159,6 +162,13 @@ impl AWSProvider {
         self
     }
 
+    pub(super) fn cluster_name(&self) -> Option<&str> {
+        self.launch_templates
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+    }
+
     /// Prepare templates for one purchase option. This never launches an instance.
     pub(super) async fn ensure_launch_templates(
         &self,
@@ -190,10 +200,11 @@ impl AWSProvider {
                 );
                 continue;
             }
-            let entry = templates.entry(settings.cache_key(&data)).await?;
+            let key = settings.cache_key(&data);
+            let entry = templates.entry(key).await?;
             let version = entry
                 .template
-                .get_or_try_init(|| self.create_template(&entry.token, &settings, data))
+                .get_or_try_init(|| self.resolve_template(key, &entry.token, &settings, data))
                 .await?;
             groups.push(
                 TemplateConfig::builder()
@@ -214,11 +225,10 @@ impl AWSProvider {
     }
 
     /// Called when EC2 reports a previously cached template is missing.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "pending NodeInstance lifecycle integration")
-    )]
-    pub(super) async fn invalidate_launch_template(&self, id: &str) {
+    pub(super) async fn invalidate_launch_templates(&self, ids: &[&str]) {
+        if ids.is_empty() {
+            return;
+        }
         self.launch_templates
             .entries
             .lock()
@@ -227,7 +237,8 @@ impl AWSProvider {
                 entry
                     .template
                     .get()
-                    .is_none_or(|v| v.launch_template_id() != Some(id))
+                    .and_then(|v| v.launch_template_id())
+                    .is_none_or(|id| !ids.contains(&id))
             });
     }
 }
