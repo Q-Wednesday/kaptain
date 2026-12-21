@@ -34,7 +34,7 @@ use tokio::time::{Instant, interval};
 use super::node_instance::{Pending, acknowledge, current_nominations};
 use super::{Capacity, PodRequests, Provisioner, batcher, capacity, nomination, place, pod};
 use crate::controllers::conditions::{
-    FAILED, INITIALIZED, STATUS_FALSE, STATUS_TRUE, set_condition,
+    FAILED, INITIALIZED, LAUNCHED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
@@ -254,7 +254,7 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     node.status.get_or_insert_default().power_state = Some(PowerState::Unknown);
     assert_eq!(nominated(&node, 10), 1);
     for (condition, status, generation, count) in [
-        ("Launched", STATUS_FALSE, Some(1), 1),
+        (LAUNCHED, STATUS_FALSE, Some(1), 1),
         ("Registered", STATUS_FALSE, Some(1), 1),
         (FAILED, STATUS_TRUE, None, 1),
         (FAILED, STATUS_TRUE, Some(0), 1),
@@ -277,6 +277,23 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     }
     node.status = None;
     assert_eq!(nominated(&node, 900), 0);
+
+    node.annotations_mut()
+        .insert(nomination::ATTEMPT.into(), "pending".into());
+    node.metadata.deletion_timestamp = Some(Time(Timestamp::UNIX_EPOCH));
+    assert_eq!(nominated(&node, 901), 1);
+    node.metadata.deletion_timestamp = None;
+    set_condition(
+        &mut node.status.get_or_insert_default().conditions,
+        LAUNCHED,
+        STATUS_TRUE,
+        LAUNCHED,
+        String::new(),
+        1,
+        &Time(Timestamp::from_second(1000).unwrap()),
+    );
+    assert_eq!(nominated(&node, 1001), 1);
+    assert_eq!(nominated(&node, 1900), 0);
 }
 
 fn worker() -> Arc<Node> {

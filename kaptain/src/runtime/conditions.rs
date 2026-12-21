@@ -23,16 +23,21 @@ pub(crate) const STATUS_UNKNOWN: &str = "Unknown";
 pub(crate) const READY: &str = "Ready";
 
 /// A condition from an earlier specification cannot establish current readiness.
+pub(crate) fn current_condition<'a>(
+    conditions: &'a [Condition],
+    kind: &str,
+    generation: Option<i64>,
+) -> Option<&'a Condition> {
+    let generation = generation?;
+    conditions
+        .iter()
+        .find(|c| c.type_ == kind && c.observed_generation == Some(generation))
+}
+
 pub(crate) fn condition_status<'a>(
     conditions: &'a [Condition],
     kind: &str,
     generation: Option<i64>,
 ) -> &'a str {
-    let Some(generation) = generation else {
-        return STATUS_UNKNOWN;
-    };
-    conditions
-        .iter()
-        .find(|c| c.type_ == kind && c.observed_generation == Some(generation))
-        .map_or(STATUS_UNKNOWN, |c| c.status.as_str())
+    current_condition(conditions, kind, generation).map_or(STATUS_UNKNOWN, |c| c.status.as_str())
 }

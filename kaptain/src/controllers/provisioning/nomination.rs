@@ -26,10 +26,11 @@ use kube::runtime::reflector::ObjectRef;
 
 use super::pod;
 use crate::controllers::conditions::{
-    FAILED, INITIALIZED, READY, RELEASED, STATUS_TRUE, condition_status,
+    FAILED, INITIALIZED, LAUNCHED, READY, RELEASED, STATUS_TRUE, current_condition, has_condition,
 };
 
 pub(super) const NOMINATED_PODS: &str = "kaptain.sh/nominated-pods";
+pub(super) const ATTEMPT: &str = "kaptain.sh/launch-attempt";
 const NOMINATION_TIMEOUT_SECONDS: i64 = 15 * 60;
 
 #[derive(Default)]
@@ -100,7 +101,10 @@ pub(super) fn select<'a>(
 
 pub(super) fn reservations(instances: &[Arc<NodeInstance>], now: Timestamp) -> Selection<'_> {
     let mut result = Selection::default();
-    for instance in instances.iter().filter(|instance| in_flight(instance, now)) {
+    for instance in instances
+        .iter()
+        .filter(|instance| active_until(instance, now).is_some())
+    {
         let Some(name) = instance.metadata.name.as_deref() else {
             continue;
         };
@@ -125,39 +129,43 @@ pub(super) fn nominated_pods(instance: &NodeInstance) -> impl Iterator<Item = &s
         .map(str::trim)
 }
 
-pub(super) fn expires_at(instance: &NodeInstance) -> i64 {
+// Unconfirmed Kubernetes writes have no creation timestamp yet.
+fn nomination_deadline(instance: &NodeInstance) -> i64 {
     instance
         .metadata
         .creation_timestamp
         .as_ref()
-        .map_or(i64::MAX, |created| {
-            created.0.as_second() + NOMINATION_TIMEOUT_SECONDS
+        .map_or(i64::MAX, |time| {
+            time.0.as_second() + NOMINATION_TIMEOUT_SECONDS
         })
 }
 
-pub(super) fn in_flight(instance: &NodeInstance, now: Timestamp) -> bool {
-    // A local request with an uncertain POST has no server timestamp yet.
-    // Keep its nomination until the watch or a GET resolves the write.
-    if instance.metadata.deletion_timestamp.is_some() || now.as_second() >= expires_at(instance) {
-        return false;
-    }
-    let Some(status) = &instance.status else {
-        return true;
-    };
+pub(super) fn active_until(instance: &NodeInstance, now: Timestamp) -> Option<i64> {
+    instance.metadata.name.as_ref()?;
+    let status = instance.status.as_ref();
     if !matches!(
-        status.power_state,
+        status.and_then(|s| s.power_state),
         None | Some(PowerState::Starting | PowerState::Running | PowerState::Unknown)
-    ) {
-        return false;
-    }
-    // Launch and registration can still be pending while their conditions are False.
-    ![READY, INITIALIZED, FAILED, RELEASED]
+    ) || [READY, INITIALIZED, FAILED, RELEASED]
         .into_iter()
         .any(|kind| has_condition(instance, kind))
-}
-
-pub(super) fn has_condition(instance: &NodeInstance, kind: &str) -> bool {
-    instance.status.as_ref().is_some_and(|status| {
-        condition_status(&status.conditions, kind, instance.metadata.generation) == STATUS_TRUE
-    })
+    {
+        return None;
+    }
+    let launched = status
+        .and_then(|s| current_condition(&s.conditions, LAUNCHED, instance.metadata.generation))
+        .filter(|c| c.status == STATUS_TRUE);
+    // The launch controller owns the nomination until it confirms success or rejection.
+    if launched.is_none() && instance.annotations().contains_key(ATTEMPT) {
+        return Some(i64::MAX);
+    }
+    if instance.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    // A recovered launch still needs the full registration window.
+    let expiry = launched.map_or_else(
+        || nomination_deadline(instance),
+        |c| c.last_transition_time.0.as_second() + NOMINATION_TIMEOUT_SECONDS,
+    );
+    (now.as_second() < expiry).then_some(expiry)
 }

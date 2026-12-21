@@ -22,11 +22,11 @@ use std::time::Duration;
 
 use http::StatusCode;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
-use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kube::api::PostParams;
+use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kube::api::{ListParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
-use kube::{Api, Client, ResourceExt};
+use kube::{Api, Client, Resource, ResourceExt};
 use thiserror::Error;
 
 use self::status::{DEPENDENCIES, template_status};
@@ -38,6 +38,7 @@ use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERV
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
+const INSTANCE_PAGE_SIZE: u32 = 500;
 
 impl super::NodeTemplate for AWSNodeTemplate {
     fn conditions(&self) -> &[Condition] {
@@ -49,6 +50,7 @@ impl super::NodeTemplate for AWSNodeTemplate {
 
 struct Controller {
     template_api: Api<AWSNodeTemplate>,
+    instance_api: Api<NodeInstance>,
     cluster_version: ClusterVersion,
     provider: Arc<AWSProvider>,
 }
@@ -65,6 +67,8 @@ enum ReconcileError {
     MissingGeneration,
     #[error("an instance profile is still in use")]
     ProfileInUse,
+    #[error("a NodeInstance still references this template")]
+    TemplateInUse,
     #[error("template changed during profile cleanup")]
     Stale,
 }
@@ -77,6 +81,7 @@ pub(in crate::controllers) fn register(
     let (controller, template_store) = manager
         .controller(Controller {
             template_api: Api::all(kube_client.clone()),
+            instance_api: Api::all(kube_client.clone()),
             cluster_version: ClusterVersion::new(kube_client),
             provider,
         })
@@ -110,9 +115,9 @@ impl Reconciler for Controller {
 
         // Any Ok from Cleanup removes the finalizer. Requeue only outside the helper.
         match result {
-            Err(FinalizerError::CleanupFailed(ReconcileError::ProfileInUse)) => {
-                Ok(Action::requeue(RETRY_INTERVAL))
-            }
+            Err(FinalizerError::CleanupFailed(
+                ReconcileError::ProfileInUse | ReconcileError::TemplateInUse,
+            )) => Ok(Action::requeue(RETRY_INTERVAL)),
             Err(FinalizerError::CleanupFailed(ReconcileError::Stale)) => {
                 Ok(Action::requeue(CONFLICT_RETRY_INTERVAL))
             }
@@ -237,6 +242,7 @@ async fn finalize(
     context: &Controller,
 ) -> Result<Action, ReconcileError> {
     let uid = template_uid(template)?;
+    ensure_unreferenced(&context.instance_api, &template.name_any()).await?;
     let mut profiles = context.provider.list_profiles(Some(uid)).await?;
     let names = profiles.take_retired(uid, &[]);
     if !names.is_empty() {
@@ -244,6 +250,26 @@ async fn finalize(
         gc::cleanup_profiles(template, context, names, &in_use).await?;
     }
     Ok(Action::await_change())
+}
+
+async fn ensure_unreferenced(api: &Api<NodeInstance>, name: &str) -> Result<(), ReconcileError> {
+    // Check Kubernetes before touching IAM. A new or terminating NodeInstance
+    // can still need the template even when no EC2 association is visible.
+    let kind = AWSNodeTemplate::kind(&());
+    let mut params = ListParams::default().limit(INSTANCE_PAGE_SIZE);
+    loop {
+        let page = api.list(&params).await?;
+        if page.items.iter().any(|instance| {
+            let reference = &instance.spec.template_ref;
+            reference.kind == kind && reference.name == name
+        }) {
+            return Err(ReconcileError::TemplateInUse);
+        }
+        params.continue_token = page.metadata.continue_.filter(|token| !token.is_empty());
+        if params.continue_token.is_none() {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]

@@ -19,9 +19,13 @@ use kaptain_api::v1alpha1::aws_node_template::{
     AMI, AMIFamily, AWSNodeTemplateStatus, SecurityGroup, Subnet,
 };
 
+use kube::client::Body;
+use kube::{Api, Client};
+use serde_json::json;
+
 use super::gc::protected_profiles;
-use super::refresh_interval;
 use super::status::template_status;
+use super::{ReconcileError, ensure_unreferenced, refresh_interval};
 use crate::controllers::conditions::{
     AMIS_READY, BLOCK_DEVICE_MAPPINGS_READY, INVALID_BLOCK_DEVICE_MAPPING, READY, STATUS_FALSE,
     STATUS_TRUE, UNSUPPORTED_AMI_FAMILY,
@@ -207,6 +211,33 @@ fn invalid_disk_prevents_readiness_until_the_template_is_fixed() {
         condition(&status, BLOCK_DEVICE_MAPPINGS_READY).observed_generation,
         Some(5)
     );
+}
+
+#[tokio::test]
+async fn template_cleanup_waits_for_terminating_instances_on_later_pages() {
+    let service = tower::service_fn(|request: http::Request<Body>| {
+        let next = request
+            .uri()
+            .query()
+            .unwrap_or_default()
+            .contains("continue=next");
+        let page = if next {
+            json!({"items": [{
+                "metadata": {"name": "worker", "deletionTimestamp": "2026-12-21T01:00:00Z"},
+                "spec": {"templateRef": {"kind": "AWSNodeTemplate", "name": "workers"}, "requirements": []}
+            }]})
+        } else {
+            json!({"metadata": {"continue": "next"}, "items": []})
+        };
+        let response = http::Response::new(Body::from(serde_json::to_vec(&page).unwrap()));
+        std::future::ready(Ok::<_, std::convert::Infallible>(response))
+    });
+    let api = Api::all(Client::new(service, "default"));
+    assert!(matches!(
+        ensure_unreferenced(&api, "workers").await,
+        Err(ReconcileError::TemplateInUse)
+    ));
+    ensure_unreferenced(&api, "other").await.unwrap();
 }
 
 #[test]
