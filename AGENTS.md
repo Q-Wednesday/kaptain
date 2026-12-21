@@ -26,7 +26,8 @@ your change.
 
 ## Editing and validation
 
-- Check `git status --short` before editing. Preserve unrelated changes.
+- Follow the [Rust project standards](docs/rust-project-standards.md) when
+  writing or reviewing Rust code.
 - For API changes, regenerate [config/crd](config/crd) from the Rust types and
   commit both together. Update affected [examples](config/samples).
 - When filtering tests, confirm that the intended test ran.

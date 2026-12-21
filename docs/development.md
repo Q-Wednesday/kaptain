@@ -1,6 +1,6 @@
 # Developer guide
 
-This guide covers building KAPTAIN, running checks, and updating generated
+This guide covers building Kaptain, running checks, and updating generated
 manifests. Run all commands from the repository root. For the contribution
 process and commit requirements, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
@@ -73,7 +73,7 @@ Use the smallest test scope that covers the change. For API definitions and
 validation rules, run the schema tests:
 
 ```sh
-cargo test --locked --jobs 1 -p kaptain --test api_schema -- --test-threads=1
+cargo test --locked --jobs 1 -p kaptain-api --test api_schema -- --test-threads=1
 ```
 
 To select one test, add its name before `--`. Confirm that the filter actually
@@ -87,10 +87,11 @@ cargo test --workspace --locked --jobs 1 -- --test-threads=1
 
 ## CRD manifests
 
-Rust API definitions in [src/api](../kaptain/src/api) generate the
-manifests in [config/crd](../config/crd). The standalone generator and consistency
-checks live in [crdgen.rs](../kaptain/src/bin/crdgen.rs). Regenerate manifests after
-changing an API definition, then check that the committed files match:
+Rust API definitions in [kaptain-api](../crates/kaptain-api/src/v1alpha1) generate
+the manifests in [config/crd](../config/crd). The generator and consistency
+checks live in [crdgen.rs](../crates/kaptain-api/src/bin/crdgen.rs). After
+changing an API definition, regenerate the manifests and check that the
+committed files match:
 
 ```sh
 cargo run --locked --jobs 1 --bin crdgen
