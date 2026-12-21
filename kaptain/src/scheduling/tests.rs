@@ -35,6 +35,14 @@ impl<'a> BatchMatches<'a> {
     }
 }
 
+impl PodMatches {
+    fn only_pool(&self, index: usize) -> &PoolMatch {
+        assert_eq!(self.pools.len(), 1);
+        assert_eq!(self.pools[0].index, index);
+        &self.pools[0].selection
+    }
+}
+
 fn machine(arch: &str, zone: &str, capacity_type: CapacityType) -> InstanceType {
     InstanceType {
         name: format!("test-{arch}"),
@@ -227,14 +235,11 @@ affinity:
     assert_eq!(second.eligibility, Eligibility::Matched);
     assert!(Arc::ptr_eq(&first.pools, &second.pools));
     assert_eq!(
-        &*second.pools,
-        &[(
-            0,
-            PoolMatch::Selected {
-                matched: vec![1],
-                deferred: vec![0]
-            }
-        )]
+        second.only_pool(0),
+        &PoolMatch::Selected {
+            matched: vec![1],
+            deferred: vec![0]
+        }
     );
     // Only the branch that still depends on the node hostname fits the larger pod.
     assert_eq!(
@@ -268,15 +273,12 @@ async fn empty_matches_are_cached_and_unrestricted_pods_still_check_taints() {
             Eligibility::Rejected
         );
     }
-    assert_eq!(&*batch.match_pod(&any).await.pools, &[(1, PoolMatch::All)]);
+    assert_eq!(batch.match_pod(&any).await.only_pool(1), &PoolMatch::All);
     let stats = batch.stats();
     assert_eq!((batch.cached_groups(), stats.hits, stats.checks), (2, 1, 0));
 
     let mut uncached = BatchMatches::new(&pools, 0);
-    assert_eq!(
-        &*uncached.match_pod(&any).await.pools,
-        &[(1, PoolMatch::All)]
-    );
+    assert_eq!(uncached.match_pod(&any).await.only_pool(1), &PoolMatch::All);
     assert_eq!(
         (uncached.cached_groups(), uncached.stats().fallbacks),
         (0, 1)
@@ -316,7 +318,7 @@ affinity:
 
     for (spec, matched) in pods.iter().zip([vec![0, 3], vec![1, 2]]) {
         let result = batch.match_pod(spec).await;
-        let [(0, PoolMatch::Indexed(mask))] = result.pools.as_ref() else {
+        let PoolMatch::Indexed(mask) = result.only_pool(0) else {
             panic!("expected one indexed pool");
         };
         assert_eq!(mask.iter().collect::<Vec<_>>(), matched);
@@ -348,8 +350,8 @@ affinity:
     let wrong_team = serde_saphyr::from_str(&spec.replace("platform", "other")).unwrap();
     let mut batch = BatchMatches::new(&pools, usize::MAX);
     assert_eq!(
-        &*batch.match_pod(&accepted).await.pools,
-        &[(0, PoolMatch::All)]
+        batch.match_pod(&accepted).await.only_pool(0),
+        &PoolMatch::All
     );
     for rejected in [&wrong_pool, &wrong_team] {
         assert_eq!(
@@ -434,11 +436,11 @@ affinity:
             .collect();
         let mut batch = BatchMatches::new(&pools, usize::MAX);
         let result = batch.match_pod(&spec).await;
-        match result.pools.as_ref() {
-            [(0, PoolMatch::Indexed(mask))] => {
+        match result.only_pool(0) {
+            PoolMatch::Indexed(mask) => {
                 assert_eq!(mask.iter().collect::<Vec<_>>(), expected, "{expressions}");
             }
-            [(0, PoolMatch::Selected { matched, deferred })] if deferred.is_empty() => {
+            PoolMatch::Selected { matched, deferred } if deferred.is_empty() => {
                 assert_eq!(matched, &expected, "{expressions}");
             }
             other => panic!("unexpected matches for {expressions}: {other:?}"),
@@ -479,7 +481,7 @@ nodeSelector:
     let mut batch = BatchMatches::new(&pools, usize::MAX);
     for (spec, expected) in [(&small, vec![0, 1]), (&large, vec![1])] {
         let result = batch.match_pod(spec).await;
-        let [(0, PoolMatch::Indexed(mask))] = result.pools.as_ref() else {
+        let PoolMatch::Indexed(mask) = result.only_pool(0) else {
             panic!("expected an intersection of architecture and capacity");
         };
         assert_eq!(mask.iter().collect::<Vec<_>>(), expected);
@@ -519,13 +521,10 @@ containers:
     let result = BatchMatches::new(&pools, 0).match_pod(&spec).await;
     assert_eq!(result.eligibility, Eligibility::Deferred);
     assert_eq!(
-        &*result.pools,
-        &[(
-            0,
-            PoolMatch::Selected {
-                matched: vec![],
-                deferred: vec![0]
-            }
-        )]
+        result.only_pool(0),
+        &PoolMatch::Selected {
+            matched: vec![],
+            deferred: vec![0]
+        }
     );
 }

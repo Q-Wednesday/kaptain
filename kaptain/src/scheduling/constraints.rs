@@ -22,7 +22,7 @@ use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
 use super::{Eligibility, OfferingIndex, PoolView, needs_hostname};
-use crate::labels::LABEL_HOSTNAME;
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_ZONE};
 use crate::model::requirements::{self, EXISTS, IN, NOT_IN, matches_selector};
 
 const NODE_NAME_FIELD: &str = "metadata.name";
@@ -128,6 +128,33 @@ impl<'a> PodConstraints<'a> {
 
     pub(super) fn unrestricted(&self) -> bool {
         self.selector.is_empty() && self.required.is_none()
+    }
+
+    // A single conjunction applies independently to each dimension. OR branches
+    // can bind a zone to a machine label even if every current offering matches.
+    pub(super) fn couples_zones(&self) -> bool {
+        self.required.as_ref().is_some_and(|terms| {
+            terms.iter().any(|term| term.deferred)
+                || (terms.len() > 1 && couples_type_and_zone(self.affinity_keys()))
+        })
+    }
+
+    // A daemon can be absent on every current offering but required on a new
+    // type/zone pair. Even a single conjunction can change its placement.
+    pub(super) fn daemon_couples_zones(&self) -> bool {
+        couples_type_and_zone(
+            self.selector
+                .iter()
+                .map(|&(key, _)| key)
+                .chain(self.affinity_keys()),
+        )
+    }
+
+    fn affinity_keys(&self) -> impl Iterator<Item = &str> + Clone {
+        self.required
+            .iter()
+            .flatten()
+            .flat_map(|t| t.expressions.iter().map(|e| e.0))
     }
 
     /// Resolve pool-wide predicates before building or reading the offering index.
@@ -350,6 +377,12 @@ impl<'a> PodConstraints<'a> {
         }
         total
     }
+}
+
+fn couples_type_and_zone<'a>(mut keys: impl Iterator<Item = &'a str> + Clone) -> bool {
+    // Only single-capacity plans can expand across zones.
+    keys.clone().any(|key| key == LABEL_ZONE)
+        && keys.any(|key| !matches!(key, LABEL_ZONE | LABEL_CAPACITY_TYPE))
 }
 
 fn required_terms(spec: &PodSpec) -> Option<&[NodeSelectorTerm]> {
