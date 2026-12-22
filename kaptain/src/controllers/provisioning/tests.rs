@@ -31,8 +31,9 @@ use kube::{Api, Client, ResourceExt};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::time::{Instant, interval};
 
-use super::submission::{NODE_POOL_SNAPSHOT, Pending, acknowledge, current_nominations};
+use super::submission::{Pending, acknowledge, current_nominations};
 use super::{Capacity, PodRequests, Provisioner, batcher, capacity, place, pod, selection};
+use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, LAUNCHED, REGISTERED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };

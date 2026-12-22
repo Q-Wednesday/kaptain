@@ -16,6 +16,7 @@
 
 mod drift;
 mod launch;
+mod metadata;
 mod nodes;
 mod registration;
 mod status;
