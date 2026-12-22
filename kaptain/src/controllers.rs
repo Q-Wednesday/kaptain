@@ -28,7 +28,10 @@ mod provisioning;
 use std::error::Error;
 use std::sync::Arc;
 
-use kube::{Api, Client};
+use k8s_openapi::api::core::v1::Node;
+use kube::api::{Patch, PatchParams};
+use kube::{Api, Client, ResourceExt};
+use serde_json::Value;
 
 use self::instance_type::{CandidateResolver, InstanceCatalog};
 use crate::providers::aws::AWSProvider;
@@ -77,6 +80,24 @@ fn register_with_templates<C: InstanceCatalog>(
     let activity = disruption::register::<C::Template>(manager, kube_client.clone());
     provisioning::register(manager, kube_client.clone(), candidates, activity);
     node_pool::register(manager, kube_client, template_api);
+}
+
+// Merge patches replace whole lists. Reject concurrent changes to taints or finalizers.
+fn versioned_patch(node: &Node, mut patch: Value) -> Result<Value, kube::Error> {
+    let version = node.resource_version().ok_or_else(|| {
+        kube::Error::BuildRequest(kube::core::request::Error::Validation(
+            "missing Node resourceVersion".into(),
+        ))
+    })?;
+    patch["metadata"]["resourceVersion"] = version.into();
+    Ok(patch)
+}
+
+async fn patch_node(api: &Api<Node>, node: &Node, changes: Value) -> Result<(), kube::Error> {
+    let patch = Patch::Merge(versioned_patch(node, changes)?);
+    api.patch(&node.name_any(), &PatchParams::default(), &patch)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

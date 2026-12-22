@@ -25,13 +25,12 @@ use std::sync::Arc;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kaptain_api::v1alpha1::NodeInstance;
-use kube::api::{Patch, PatchParams, PostParams};
+use kube::api::PostParams;
 use kube::runtime::controller::Action;
 use kube::runtime::events::Recorder;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
 use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client, Resource, ResourceExt};
-use serde_json::Value;
 use thiserror::Error;
 
 use self::launch::Launch;
@@ -169,24 +168,7 @@ impl ErrorPolicy for FinalizerError<Error> {
     }
 }
 
-// Merge patches replace whole lists. Reject concurrent changes to taints or finalizers.
-fn versioned_patch(node: &Node, mut patch: Value) -> Result<Value, Error> {
-    let version = node
-        .resource_version()
-        .ok_or(Error::Invalid("missing Node resourceVersion"))?;
-    patch["metadata"]["resourceVersion"] = version.into();
-    Ok(patch)
-}
-
 impl<P: InstanceProvider> Controller<P> {
-    async fn patch_node(&self, node: &Node, changes: Value) -> Result<(), Error> {
-        let patch = Patch::Merge(versioned_patch(node, changes)?);
-        self.node_api
-            .patch(&node.name_any(), &PatchParams::default(), &patch)
-            .await?;
-        Ok(())
-    }
-
     async fn template(&self, ni: &NodeInstance) -> Result<Arc<P::Template>, Error> {
         self.templates
             .get(&ObjectRef::new(&ni.spec.template_ref.name))

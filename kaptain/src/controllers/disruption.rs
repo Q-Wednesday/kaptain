@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Track Pod activity and identify empty nodes in active pools.
+//! Evaluate Empty disruptions per pool, leaving drain and instance cleanup to the finalizer.
 
 mod activity;
+mod budget;
 mod candidate;
 mod empty;
+mod execution;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,7 +28,7 @@ use futures_util::{StreamExt, stream};
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::node_pool::{DisruptionReason, PoolLifecycle};
+use kaptain_api::v1alpha1::node_pool::{DisruptionReason, DisruptionRecord, PoolLifecycle};
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::{Patch, PatchParams};
 use kube::{Api, Client, ResourceExt};
@@ -81,12 +83,21 @@ fn duration(value: &str) -> Option<Duration> {
     (!value.is_negative()).then(|| value.into())
 }
 
+fn history(pool: &NodePool) -> &[DisruptionRecord] {
+    pool.status
+        .as_ref()
+        .map_or(&[], |s| s.disruptions.as_slice())
+}
+
 struct Controller {
     pools: SharedStore<NodePool>,
     instances: SharedStore<NodeInstance>,
     nodes: SharedStore<Node>,
     pods: SharedStore<Pod>,
+    pool_api: Api<NodePool>,
     instance_api: Api<NodeInstance>,
+    node_api: Api<Node>,
+    pod_api: Api<Pod>,
     activity: Activity,
     kind: String,
 }
@@ -103,7 +114,10 @@ pub(super) fn register<T: NodeTemplate>(manager: &mut Manager, client: Client) -
         instances: manager.store(&instance_api),
         nodes: manager.store(&node_api),
         pods: manager.observe(&pod_api, move |store, event| observer.observe(store, event)),
+        pool_api,
         instance_api,
+        node_api,
+        pod_api,
         activity: activity.clone(),
         kind: T::kind(&()).into_owned(),
     };
@@ -133,30 +147,36 @@ impl Controller {
         let active = active_pools::<Empty>(&pools);
         let nodes = self.nodes.ready().await.ok()?.state();
         self.activity.prune(&nodes, Timestamp::now());
-        if active.is_empty() {
+        let pods = if active.is_empty() {
             waiting.clear();
-            return Some(());
-        }
-
+            // Disabled pools may still have interrupted reservations to recover.
+            if pools.iter().all(|pool| history(pool).is_empty()) {
+                return Some(());
+            }
+            Vec::new()
+        } else {
+            self.pods.ready().await.ok()?.state()
+        };
         let instances = self.instances.ready().await.ok()?.state();
-        let pods = self.pods.ready().await.ok()?.state();
         let snapshot = Snapshot::new(&instances, &nodes, &pods);
-        let selection = snapshot.select(&active, &self.activity, waiting, Timestamp::now());
+        let mut selection = snapshot.select(&active, &self.activity, waiting, Timestamp::now());
         self.sync_activity(selection.updates).await;
-        if !selection.candidates.is_empty() {
-            tracing::debug!(
-                count = selection.candidates.len(),
-                "Validated empty node candidates"
-            );
-        }
-        for candidate in selection.candidates {
-            tracing::trace!(
-                node = candidate.node.name_any(),
-                instance = candidate.ni.name_any(),
-                provider_id = candidate.id,
-                idle_since = %candidate.idle,
-                "Validated empty node candidate"
-            );
+        for pool in &pools {
+            let name = pool.name_any();
+            let candidates = selection.by_pool.remove(name.as_str()).unwrap_or_default();
+            if candidates.is_empty() && history(pool).is_empty() {
+                continue;
+            }
+            if let Err(error) = self.reconcile(pool, &snapshot, candidates, waiting).await {
+                if error.is_conflict() {
+                    tracing::debug!(
+                        pool = name,
+                        "Disruption state changed, retrying on the next scan"
+                    );
+                } else {
+                    tracing::warn!(pool = name, %error, "Empty node evaluation failed");
+                }
+            }
         }
         Some(())
     }
@@ -192,6 +212,49 @@ impl Controller {
                 tracing::warn!(instance = ni.name_any(), %error, "Failed to record Pod activity");
             }
         }
+    }
+
+    async fn reconcile(
+        &self,
+        pool: &NodePool,
+        snapshot: &Snapshot<'_>,
+        candidates: Vec<Candidate<'_>>,
+        waiting: &mut HashMap<String, Timestamp>,
+    ) -> Result<(), kube::Error> {
+        let records = self.recover_reservations(pool, snapshot).await?;
+        let plan = budget::plan(pool, Empty::REASON, records, candidates, snapshot);
+        if plan.records == history(pool) {
+            return Ok(());
+        }
+        // A conflicting writer must recompute from the winning pool status.
+        let updated = self.save(pool, &plan.records).await?;
+        // An older CRD may silently prune unknown status fields.
+        if history(&updated) != plan.records {
+            tracing::warn!(
+                pool = pool.name_any(),
+                "NodePool disruption records were not persisted"
+            );
+            return Ok(());
+        }
+        self.execute_plan(&updated, plan, waiting).await
+    }
+
+    async fn save(
+        &self,
+        pool: &NodePool,
+        records: &[DisruptionRecord],
+    ) -> Result<NodePool, kube::Error> {
+        let patch = json!({
+            "metadata": {"resourceVersion": pool.resource_version()},
+            "status": {"disruptions": records}
+        });
+        self.pool_api
+            .patch_status(
+                &pool.name_any(),
+                &PatchParams::default(),
+                &Patch::Merge(patch),
+            )
+            .await
     }
 }
 

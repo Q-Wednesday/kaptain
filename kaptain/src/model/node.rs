@@ -24,10 +24,29 @@ pub(crate) const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 pub(crate) const TAINT_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/uninitialized";
 pub(crate) const TAINT_UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
 pub(crate) const TAINT_UNREGISTERED: &str = "kaptain.sh/unregistered";
-pub(crate) const TAINT_DISRUPTING: &str = "kaptain.sh/disrupting";
+const TAINT_DISRUPTING: &str = "kaptain.sh/disrupting";
 
 fn disruption_taint(t: &Taint) -> bool {
     t.key == TAINT_DISRUPTING && t.effect == NO_SCHEDULE
+}
+
+pub(crate) fn disruption_taints(node: &Node, enable: bool) -> Vec<Taint> {
+    let mut taints = node
+        .spec
+        .as_ref()
+        .and_then(|s| s.taints.clone())
+        .unwrap_or_default();
+    if !enable {
+        taints
+            .retain(|t| !disruption_taint(t) || t.value.as_deref().is_some_and(|v| !v.is_empty()));
+    } else if !taints.iter().any(disruption_taint) {
+        taints.push(Taint {
+            key: TAINT_DISRUPTING.into(),
+            effect: NO_SCHEDULE.into(),
+            ..Default::default()
+        });
+    }
+    taints
 }
 
 pub(crate) fn disrupting(node: &Node) -> bool {

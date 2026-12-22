@@ -38,9 +38,9 @@ pub(super) fn id(ni: &NodeInstance) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-pub(super) fn owned(pool: &NodePool, ni: &NodeInstance) -> bool {
+// Recovery must still recognize the owner if the mutable pool label changed.
+pub(super) fn owned_by(pool: &NodePool, ni: &NodeInstance) -> bool {
     ni.spec.template_ref.kind == pool.spec.template_ref.kind
-        && ni.labels().get(LABEL_NODE_POOL) == pool.metadata.name.as_ref()
         && ni.owner_references().iter().any(|owner| {
             owner.controller == Some(true) && Some(&owner.uid) == pool.metadata.uid.as_ref()
         })
@@ -82,7 +82,7 @@ pub(super) struct Candidate<'a> {
 
 #[derive(Default)]
 pub(super) struct Selection<'a> {
-    pub candidates: Vec<Candidate<'a>>,
+    pub by_pool: HashMap<&'a str, Vec<Candidate<'a>>>,
     pub updates: Vec<(&'a NodeInstance, Timestamp)>,
 }
 
@@ -131,14 +131,13 @@ impl<'a> Snapshot<'a> {
         let previous = std::mem::take(waiting);
         let mut selection = Selection::default();
         for ni in self.instances.values().flatten() {
-            let Some((pool, strategy)) = ni
-                .labels()
-                .get(LABEL_NODE_POOL)
-                .and_then(|name| active.get(name.as_str()))
-            else {
+            let Some(name) = ni.labels().get(LABEL_NODE_POOL) else {
                 continue;
             };
-            if !owned(pool, ni) {
+            let Some((pool, strategy)) = active.get(name.as_str()) else {
+                continue;
+            };
+            if !owned_by(pool, ni) {
                 continue;
             }
             if let Some(last) = activity.pending_update(ni) {
@@ -157,7 +156,7 @@ impl<'a> Snapshot<'a> {
             }
             waiting.insert(uid.clone(), candidate.validating_since);
             if elapsed(candidate.validating_since, now, VALIDATION_DELAY) {
-                selection.candidates.push(candidate);
+                selection.by_pool.entry(name).or_default().push(candidate);
             }
         }
         selection
