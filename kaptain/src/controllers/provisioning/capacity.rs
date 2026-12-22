@@ -33,6 +33,7 @@ use crate::controllers::conditions::{FAILED, RELEASED, has_condition, ready_stat
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::node::provider_id;
+use crate::model::pod::completed;
 use crate::model::resources::{
     Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, Requests, ResourceError, ResourceList,
     ResourceRequests, units,
@@ -40,8 +41,6 @@ use crate::model::resources::{
 use crate::scheduling::{AntiAffinity, DaemonPod, required_anti_affinity};
 
 pub(super) const PLANNED_CAPACITY: &str = "kaptain.sh/planned-capacity";
-const POD_SUCCEEDED: &str = "Succeeded";
-const POD_FAILED: &str = "Failed";
 
 #[derive(Default)]
 pub(super) struct PodRequests(HashMap<ObjectRef<Pod>, (Weak<Pod>, ResourceRequests<String>)>);
@@ -345,13 +344,6 @@ pub(super) fn charge(
         PoolResources::from_machine(name, actual, registered)
     };
     pools.entry(pool.clone()).or_default().charge(machine);
-}
-
-fn completed(pod: &Pod) -> bool {
-    matches!(
-        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
-        Some(POD_SUCCEEDED | POD_FAILED)
-    )
 }
 
 // The Node may arrive before the controller has recorded status.nodeName.

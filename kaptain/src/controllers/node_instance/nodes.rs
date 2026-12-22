@@ -15,58 +15,76 @@
 //! Route Node events and resolve provider IDs from the shared Node watch.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use k8s_openapi::api::core::v1::Node;
 use kaptain_api::v1alpha1::NodeInstance;
-use kube::Api;
 use kube::api::ListParams;
+use kube::core::FinalizerExt;
 use kube::runtime::reflector::{ObjectRef, Store};
+use kube::{Api, ResourceExt};
+use serde::de::DeserializeOwned;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::Error;
+use super::{Error, FINALIZER};
+use crate::controllers::conditions::{READY, has_condition};
 use crate::model::node::provider_id;
 use crate::runtime::{Changes, SharedStore};
 
-const NODE_PAGE_SIZE: u32 = 500;
+const LIST_PAGE_SIZE: u32 = 500;
 
 pub(super) struct Registrations {
     nodes: SharedStore<Node>,
-    // Only uninitialized instances need Node events. The primary watch restores this map.
-    pending: Mutex<HashMap<String, ObjectRef<NodeInstance>>>,
+    // Keep the reverse lookup after initialization so deleting the Node can also retire its NI.
+    instances: Mutex<HashMap<String, ObjectRef<NodeInstance>>>,
     index: Mutex<NodeIndex>,
-    confirmation: AsyncMutex<Option<(Instant, HashSet<String>)>>,
+    confirmation: LiveList,
 }
 
 impl Registrations {
     pub(super) fn new(nodes: SharedStore<Node>) -> Self {
         Self {
             nodes,
-            pending: Mutex::default(),
+            instances: Mutex::default(),
             index: Mutex::default(),
-            confirmation: AsyncMutex::default(),
+            confirmation: LiveList::default(),
         }
     }
 
-    fn pending(&self) -> MutexGuard<'_, HashMap<String, ObjectRef<NodeInstance>>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    fn instances(&self) -> MutexGuard<'_, HashMap<String, ObjectRef<NodeInstance>>> {
+        self.instances.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn track(&self, id: &str, ni: &NodeInstance) {
-        self.pending().insert(id.into(), ObjectRef::from_obj(ni));
+        self.instances().insert(id.into(), ObjectRef::from_obj(ni));
     }
 
-    pub(super) fn for_node(&self, node: &Node) -> Vec<ObjectRef<NodeInstance>> {
+    pub(super) fn for_node(
+        &self,
+        store: &Store<NodeInstance>,
+        node: &Node,
+    ) -> Vec<ObjectRef<NodeInstance>> {
         let Some(id) = provider_id(node) else {
             return Vec::new();
         };
-        self.pending().get(id).cloned().into_iter().collect()
+        let Some(key) = self.instances().get(id).cloned() else {
+            return Vec::new();
+        };
+        // Ignore kubelet heartbeats after registration.
+        if node.metadata.deletion_timestamp.is_none()
+            && node.has_finalizer(FINALIZER)
+            && store.get(&key).is_some_and(|ni| has_condition(&ni, READY))
+        {
+            return Vec::new();
+        }
+        vec![key]
     }
 
     pub(super) fn remove(&self, ni: &NodeInstance) {
         if let Some(id) = ni.status.as_ref().and_then(|s| s.provider_id.as_deref()) {
-            self.pending().remove(id);
+            self.instances().remove(id);
         }
     }
 
@@ -88,22 +106,29 @@ impl Registrations {
             .collect())
     }
 
-    // Only share a live List with callers already waiting when it began.
-    // A later timeout must never reuse an earlier observation of absence.
     pub(super) async fn confirmed_missing(&self, api: &Api<Node>, id: &str) -> Result<bool, Error> {
-        let requested = Instant::now();
-        let mut batch = self.confirmation.lock().await;
-        if batch
-            .as_ref()
-            .is_none_or(|(started, _)| *started < requested)
-        {
-            tokio::task::yield_now().await;
-            let started = Instant::now();
-            *batch = Some((started, live_provider_ids(api).await?));
+        let ids = self.confirmation.keys(api, provider_id).await?;
+        Ok(!ids.contains(id) && self.matching(id).await?.is_empty())
+    }
+
+    pub(super) async fn resolve_node(
+        &self,
+        api: &Api<Node>,
+        id: &str,
+    ) -> Result<Option<Node>, Error> {
+        // Names can be reused. Verify the indexed match against the live Node before any writes.
+        let matches = self.matching(id).await?;
+        match matches.as_slice() {
+            [] if self.confirmed_missing(api, id).await? => Ok(None),
+            [node] => {
+                let live = api.get_opt(&node.name_any()).await?;
+                if live.as_ref().and_then(provider_id) != Some(id) {
+                    return Err(Error::Draining);
+                }
+                Ok(live)
+            }
+            _ => Err(Error::Draining),
         }
-        let missing = batch.as_ref().is_some_and(|(_, ids)| !ids.contains(id));
-        drop(batch);
-        Ok(missing && self.matching(id).await?.is_empty())
     }
 }
 
@@ -144,15 +169,45 @@ impl NodeIndex {
     }
 }
 
-async fn live_provider_ids(api: &Api<Node>) -> Result<HashSet<String>, kube::Error> {
-    let mut params = ListParams::default().limit(NODE_PAGE_SIZE);
-    let mut ids = HashSet::new();
-    loop {
-        let page = api.list(&params).await?;
-        ids.extend(page.items.iter().filter_map(provider_id).map(str::to_owned));
-        let Some(token) = page.metadata.continue_.filter(|t| !t.is_empty()) else {
-            return Ok(ids);
-        };
-        params.continue_token = Some(token);
+#[derive(Default)]
+pub(super) struct LiveList(AsyncMutex<Option<Snapshot>>);
+
+struct Snapshot {
+    started: Instant,
+    keys: Arc<HashSet<String>>,
+}
+
+impl LiveList {
+    // Only callers already waiting when the list began may share its observation of absence.
+    pub(super) async fn keys<K: Clone + Debug + DeserializeOwned>(
+        &self,
+        api: &Api<K>,
+        key: fn(&K) -> Option<&str>,
+    ) -> Result<Arc<HashSet<String>>, kube::Error> {
+        let requested = Instant::now();
+        let mut batch = self.0.lock().await;
+        if let Some(snapshot) = batch.as_ref()
+            && snapshot.started >= requested
+        {
+            return Ok(snapshot.keys.clone());
+        }
+        tokio::task::yield_now().await;
+        let started = Instant::now();
+        let mut params = ListParams::default().limit(LIST_PAGE_SIZE);
+        let mut keys = HashSet::new();
+        loop {
+            let page = api.list(&params).await?;
+            keys.extend(page.items.iter().filter_map(key).map(str::to_owned));
+            let Some(token) = page.metadata.continue_.filter(|t| !t.is_empty()) else {
+                break;
+            };
+            params.continue_token = Some(token);
+        }
+        let keys = Arc::new(keys);
+        *batch = Some(Snapshot {
+            started,
+            keys: keys.clone(),
+        });
+        Ok(keys)
     }
 }

@@ -23,12 +23,12 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
-use kube::api::{Patch, PatchParams};
+use kube::core::{FinalizerExt, PartialObjectMeta};
 use kube::runtime::controller::Action;
 use serde_json::{Value, json};
 
 use self::Registration::{InitializationTimedOut, Matched, Multiple, TimedOut, Waiting};
-use super::{Controller, Error, status};
+use super::{Controller, Error, FINALIZER, status};
 use crate::controllers::conditions::{
     EPHEMERAL_TAINTS_EXIST, LAUNCHED, NODE_NOT_READY, READY, REGISTERED, RESOURCE_NOT_REGISTERED,
     STARTUP_TAINTS_EXIST, has_condition, ready_status, true_since,
@@ -96,11 +96,6 @@ pub(super) fn registration<'a>(
 
 impl Controller {
     pub(super) async fn reconcile_node(&self, ni: &NodeInstance) -> Result<Action, Error> {
-        // These conditions describe initial delivery, not ongoing node health.
-        if has_condition(ni, READY) {
-            self.registrations.remove(ni);
-            return Ok(Action::await_change());
-        }
         let id = ni
             .status
             .as_ref()
@@ -109,6 +104,30 @@ impl Controller {
             .ok_or(Error::Invalid("missing providerID"))?;
         self.registrations.track(id, ni);
         let matches = self.registrations.matching(id).await?;
+        if let [node] = matches.as_slice() {
+            if let Some(name) = ni.status.as_ref().and_then(|s| s.node_name.as_ref())
+                && node.metadata.name.as_ref() != Some(name)
+            {
+                return Err(Error::Invalid("registered node name changed"));
+            }
+            if node.metadata.deletion_timestamp.is_some() {
+                if node.has_finalizer(FINALIZER) {
+                    self.delete_instance(ni).await?;
+                }
+                return Ok(Action::await_change());
+            }
+            // Backfill protection for Nodes registered before the finalizer was introduced.
+            if has_condition(ni, REGISTERED)
+                && let Some(patch) = finalizer_patch(node)
+            {
+                self.patch_node(node, patch).await?;
+                return Ok(Action::await_change());
+            }
+        }
+        // Ready describes initial delivery, not ongoing node health.
+        if has_condition(ni, READY) {
+            return Ok(Action::await_change());
+        }
         let now = Time(Timestamp::now());
         let Some(step) = registration(ni, &matches, &now) else {
             return Ok(Action::requeue(initialization_remaining(ni, &now)));
@@ -157,20 +176,24 @@ impl Controller {
             .await
             .and_then(|catalog| catalog.registration_labels(machine))
             .ok_or(Error::Invalid("launched instance type is unavailable"))?;
-        if let Some(patch) = node_patch(ni, node, labels, initialized) {
-            self.node_api
-                .patch(
-                    &node.name_any(),
-                    &PatchParams::default(),
-                    &Patch::Merge(patch),
-                )
-                .await?;
+        if let Some(patch) = registration_patch(ni, node, labels, initialized) {
+            self.patch_node(node, patch).await?;
         }
         Ok(())
     }
 }
 
-pub(super) fn node_patch(
+fn finalizer_patch(node: &Node) -> Option<Value> {
+    if node.has_finalizer(FINALIZER) {
+        return None;
+    }
+    let mut patch = PartialObjectMeta::<Node>::default();
+    patch.finalizers_mut().extend_from_slice(node.finalizers());
+    patch.add_finalizer(FINALIZER);
+    Some(json!(patch))
+}
+
+pub(super) fn registration_patch(
     ni: &NodeInstance,
     node: &Node,
     mut labels: BTreeMap<String, String>,
@@ -196,16 +219,14 @@ pub(super) fn node_patch(
         .iter()
         .filter(|t| t.key != TAINT_UNREGISTERED || t.effect != NO_EXECUTE)
         .collect();
-    if labels.is_empty() && keep.len() == taints.len() {
-        return None;
+    let mut patch = finalizer_patch(node).unwrap_or_default();
+    if !labels.is_empty() {
+        patch["metadata"]["labels"] = json!(labels);
     }
-    let mut patch =
-        json!({"metadata": {"resourceVersion": node.metadata.resource_version, "labels": labels}});
     if keep.len() != taints.len() {
-        // A merge patch replaces the taint list. resourceVersion protects concurrent edits.
         patch["spec"] = json!({"taints": keep});
     }
-    Some(patch)
+    (!patch.is_null()).then_some(patch)
 }
 
 fn initialization_blocker(ni: &NodeInstance, node: &Node) -> Option<(&'static str, String)> {

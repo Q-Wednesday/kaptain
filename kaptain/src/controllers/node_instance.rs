@@ -12,27 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Drive a NodeInstance from an immutable request through node initialization.
+//! Drive a NodeInstance from an immutable request through node termination.
 
 mod launch;
 mod nodes;
 mod registration;
 mod status;
+mod termination;
 
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::core::v1::{Node, Pod};
+use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
-use kube::api::PostParams;
+use kube::api::{Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::runtime::events::Recorder;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
 use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client, Resource, ResourceExt};
+use serde_json::Value;
 use thiserror::Error;
 
 use self::launch::Launch;
-use self::nodes::Registrations;
+use self::nodes::{LiveList, Registrations};
 use super::conditions::{RELEASED, has_condition};
 use crate::providers::aws::AWSProvider;
 use crate::providers::aws::instance::{InstanceError, Termination};
@@ -44,6 +47,9 @@ pub(super) const ATTEMPT: &str = "kaptain.sh/launch-attempt";
 struct Controller {
     api: Api<NodeInstance>,
     node_api: Api<Node>,
+    pod_api: Api<Pod>,
+    attachment_api: Api<VolumeAttachment>,
+    attachments: LiveList,
     registrations: Arc<Registrations>,
     events: Recorder,
     templates: SharedStore<AWSNodeTemplate>,
@@ -60,6 +66,8 @@ enum Error {
     Record(#[from] serde_json::Error),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("waiting for node drain")]
+    Draining,
     #[error("waiting for EC2 to confirm termination")]
     Terminating,
 }
@@ -74,6 +82,9 @@ pub(super) fn register(
     let registrations = Arc::new(Registrations::new(manager.store(&node_api)));
     let controller = Controller {
         events: Recorder::new(client.clone(), FINALIZER.into()),
+        pod_api: Api::all(client.clone()),
+        attachment_api: Api::all(client.clone()),
+        attachments: LiveList::default(),
         api: Api::all(client),
         node_api: node_api.clone(),
         registrations: registrations.clone(),
@@ -82,7 +93,9 @@ pub(super) fn register(
     };
     manager
         .controller(controller)
-        .watch(&node_api, move |_, node| registrations.for_node(node))
+        .watch(&node_api, move |store, node| {
+            registrations.for_node(store, node)
+        })
         .register();
 }
 
@@ -115,6 +128,9 @@ impl Reconciler for Controller {
         .await;
         // Cleanup must not return Ok while the instance might still exist.
         match result {
+            Err(FinalizerError::CleanupFailed(Error::Draining)) => {
+                Ok(Action::requeue(termination::DRAIN_INTERVAL))
+            }
             Err(FinalizerError::CleanupFailed(Error::Terminating)) => {
                 Ok(Action::requeue(RETRY_INTERVAL))
             }
@@ -127,6 +143,10 @@ impl ErrorPolicy for FinalizerError<Error> {
     fn retry_action(&self) -> Action {
         use FinalizerError::{AddFinalizer, ApplyFailed, CleanupFailed, RemoveFinalizer};
         match self {
+            // A Node can disappear between the live lookup and a patch or delete.
+            CleanupFailed(Error::Kubernetes(kube::Error::Api(s))) if s.is_not_found() => {
+                Action::requeue(termination::DRAIN_INTERVAL)
+            }
             AddFinalizer(e)
             | RemoveFinalizer(e)
             | ApplyFailed(Error::Kubernetes(e))
@@ -136,7 +156,24 @@ impl ErrorPolicy for FinalizerError<Error> {
     }
 }
 
+// Merge patches replace whole lists. Reject concurrent changes to taints or finalizers.
+fn versioned_patch(node: &Node, mut patch: Value) -> Result<Value, Error> {
+    let version = node
+        .resource_version()
+        .ok_or(Error::Invalid("missing Node resourceVersion"))?;
+    patch["metadata"]["resourceVersion"] = version.into();
+    Ok(patch)
+}
+
 impl Controller {
+    async fn patch_node(&self, node: &Node, changes: Value) -> Result<(), Error> {
+        let patch = Patch::Merge(versioned_patch(node, changes)?);
+        self.node_api
+            .patch(&node.name_any(), &PatchParams::default(), &patch)
+            .await?;
+        Ok(())
+    }
+
     async fn template(&self, ni: &NodeInstance) -> Result<Arc<AWSNodeTemplate>, Error> {
         self.templates
             .get(&ObjectRef::new(&ni.spec.template_ref.name))
@@ -172,6 +209,7 @@ impl Controller {
             }
             Cleanup::Instance { id, observed } => (id, observed),
         };
+        let node = self.drain_node(ni).await?;
         match self.provider.terminate_instance(uid(ni)?, &id).await? {
             Termination::InProgress => {
                 if !observed {
@@ -181,7 +219,12 @@ impl Controller {
             }
             // A Fleet ID may not yet be visible. Only trust absence after we saw it in EC2.
             Termination::NotFound if !observed => Err(Error::Terminating),
-            Termination::Terminated | Termination::NotFound => Ok(Action::await_change()),
+            Termination::Terminated | Termination::NotFound => {
+                if let Some(node) = node {
+                    self.release_node(node).await?;
+                }
+                Ok(Action::await_change())
+            }
         }
     }
 }

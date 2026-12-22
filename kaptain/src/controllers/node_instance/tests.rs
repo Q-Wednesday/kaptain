@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -30,8 +31,12 @@ use kube::{Api, Client, ResourceExt};
 use serde_json::{Value, json};
 
 use super::launch::{can_replay, retry_choice};
-use super::registration::{Registration, node_patch, registration};
-use super::{ATTEMPT, Cleanup, FINALIZER, Registrations, cleanup_target, status};
+use super::registration::{Registration, registration, registration_patch};
+use super::termination::{evict_pods, wait_for_volumes};
+use super::{
+    ATTEMPT, Cleanup, Error, FINALIZER, LiveList, Registrations, cleanup_target, status,
+    versioned_patch,
+};
 use crate::controllers::conditions::{
     FAILED, INITIALIZATION_TIMEOUT, INITIALIZED, LAUNCHED, NODE_NOT_READY, READY, REGISTERED,
     REGISTRATION_TIMEOUT, RESOURCE_NOT_REGISTERED, STARTUP_TAINTS_EXIST, STATUS_FALSE, STATUS_TRUE,
@@ -180,10 +185,13 @@ fn registered_node_can_finish_initializing_after_the_deadline() {
 #[test]
 fn registration_requires_one_node_and_removes_only_the_bootstrap_taint() {
     let ni = launched();
-    let node = worker_node();
+    let mut node = worker_node();
+    node.finalizers_mut().push("other".into());
     let labels = [(LABEL_INSTANCE_FAMILY.into(), "g5".into())].into();
-    let patch = node_patch(&ni, &node, labels, false).unwrap();
+    let changes = registration_patch(&ni, &node, labels, false).unwrap();
+    let patch = versioned_patch(&node, changes).unwrap();
     assert_eq!(patch["metadata"]["resourceVersion"], "42");
+    assert_eq!(patch["metadata"]["finalizers"], json!(["other", FINALIZER]));
     assert_eq!(patch["metadata"]["labels"][LABEL_REGISTERED], "true");
     assert_eq!(patch["metadata"]["labels"][LABEL_INSTANCE_FAMILY], "g5");
     assert_eq!(
@@ -198,6 +206,97 @@ fn registration_requires_one_node_and_removes_only_the_bootstrap_taint() {
         registration(&ni, &duplicates, &now),
         Some(Registration::Multiple)
     ));
+}
+
+#[test]
+fn ready_node_deletion_still_enqueues_its_instance() {
+    let (nodes, _writer) = reflector::store();
+    let registrations = Registrations::new(SharedStore::track(nodes).0);
+    let (store, mut writer) = reflector::store();
+    let mut ni = launched();
+    let mut node = worker_node();
+    node.finalizers_mut().push(FINALIZER.into());
+    let now = Time(Timestamp::from_second(1).unwrap());
+    let step = Registration::Matched {
+        node: &node,
+        blocker: None,
+    };
+    ni.status = Some(status::node_status(&ni, &step, &now));
+    registrations.track("aws:///us-east-1a/i-test", &ni);
+    writer.apply_watcher_event(&Event::Apply(ni));
+    assert!(registrations.for_node(&store, &node).is_empty());
+    node.metadata.deletion_timestamp = Some(now);
+    assert_eq!(registrations.for_node(&store, &node)[0].name, "worker");
+}
+
+async fn json_response(value: Value) -> Result<http::Response<Body>, Infallible> {
+    Ok(http::Response::new(Body::from(
+        value.to_string().into_bytes(),
+    )))
+}
+
+#[tokio::test]
+async fn missing_node_waits_for_its_last_attachment_even_if_the_name_is_reused() {
+    let (store, mut writer) = reflector::store();
+    writer.apply_watcher_event(&Event::InitDone);
+    let registrations = Registrations::new(SharedStore::track(store).0);
+    let mut attachment = Some(json!({"spec": {
+        "nodeName": "worker", "attacher": "csi", "source": {"persistentVolumeName": "pv"}
+    }}));
+    let service = tower::service_fn(move |request: http::Request<Body>| {
+        let list = match request.uri().path() {
+            "/api/v1/nodes" => json!({"items": [{
+                "metadata": {"name": "worker"}, "spec": {"providerID": "other"}
+            }]}),
+            "/apis/storage.k8s.io/v1/volumeattachments" => {
+                json!({"items": attachment.take().as_slice()})
+            }
+            path => panic!("unexpected request to {path}"),
+        };
+        json_response(list)
+    });
+    let client = Client::new(service, "default");
+    let nodes = Api::all(client.clone());
+    let node = registrations
+        .resolve_node(&nodes, "aws:///us-east-1a/i-test")
+        .await
+        .unwrap();
+    assert!(node.is_none());
+    let api = Api::all(client);
+    let attachments = LiveList::default();
+    let check = || wait_for_volumes(&api, &attachments, node.as_ref(), Some("worker"));
+    assert!(matches!(check().await, Err(Error::Draining)));
+    check().await.unwrap();
+}
+
+#[tokio::test]
+async fn drain_ignores_daemonsets_and_evicts_workloads_with_empty_dir() {
+    let owner = json!([{"apiVersion":"apps/v1","kind":"DaemonSet","controller":true,"name":"agent","uid":"agent"}]);
+    let mut pods = vec![
+        json!({"metadata":{"name":"csi","namespace":"ns","ownerReferences":owner}}),
+        json!({"metadata":{"name":"agent","namespace":"ns","ownerReferences":owner},
+            "spec":{"containers":[],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]}}),
+        json!({"metadata":{"name":"app","namespace":"ns"},
+            "spec":{"containers":[],"volumes":[{"name":"cache","emptyDir":{}}]}}),
+    ];
+    let service = tower::service_fn(move |request: http::Request<Body>| {
+        let response = match request.uri().path() {
+            "/api/v1/pods" => json!({"items": pods}),
+            "/api/v1/namespaces/ns/pods/app/eviction" => {
+                assert_eq!(request.method(), http::Method::POST);
+                pods.retain(|pod| pod["metadata"]["name"] != "app");
+                json!({"status":"Success"})
+            }
+            path => panic!("unexpected request to {path}"),
+        };
+        json_response(response)
+    });
+    let pods = Api::all(Client::new(service, "default"));
+    assert!(matches!(
+        evict_pods(&pods, "worker").await,
+        Err(Error::Draining)
+    ));
+    evict_pods(&pods, "worker").await.unwrap();
 }
 
 #[tokio::test]
@@ -237,12 +336,7 @@ async fn concurrent_timeouts_share_only_a_fresh_node_list() {
     let count = calls.clone();
     let service = tower::service_fn(move |_: http::Request<Body>| {
         count.fetch_add(1, Ordering::Relaxed);
-        async {
-            let list =
-                json!({"apiVersion":"v1","kind":"NodeList","metadata":{}, "items":[worker_node()]});
-            let body = Body::from(serde_json::to_vec(&list).unwrap());
-            Ok::<_, std::convert::Infallible>(http::Response::new(body))
-        }
+        json_response(json!({"items":[worker_node()]}))
     });
     let api = Api::all(Client::new(service, "default"));
     let (present, absent) = tokio::join!(
@@ -344,7 +438,7 @@ async fn released_launch_reports_failure_and_deletes_only_the_failed_instance() 
             } else {
                 Body::from(body)
             };
-            Ok::<_, std::convert::Infallible>(http::Response::new(response))
+            Ok::<_, Infallible>(http::Response::new(response))
         }
     });
     let client = Client::new(service, "default");

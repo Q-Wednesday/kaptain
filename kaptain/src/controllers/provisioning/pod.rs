@@ -17,19 +17,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::Resource;
-use k8s_openapi::api::apps::v1::DaemonSet;
-use k8s_openapi::api::core::v1::{Node, Pod};
+use k8s_openapi::api::core::v1::Pod;
 use kube::runtime::controller::Action;
 use kube::runtime::reflector::ObjectRef;
-use kube::{Api, Client, ResourceExt};
+use kube::{Api, Client};
 use tokio::sync::mpsc::Sender;
 
 use crate::controllers::conditions::STATUS_FALSE;
+use crate::model::pod::node_local;
 use crate::runtime::{Manager, Reconciler, SharedStore};
 
 const RECHECK_INTERVAL: Duration = Duration::from_secs(10);
-const MIRROR_POD: &str = "kubernetes.io/config.mirror";
 
 struct Controller {
     pod_api: Api<Pod>,
@@ -95,11 +93,7 @@ pub(super) fn provisionable(pod: &Pod) -> bool {
         || !matches!(spec.scheduling_gates.as_deref(), None | Some([]))
         || !matches!(status.nominated_node_name.as_deref(), None | Some(""))
         || !matches!(status.phase.as_deref(), None | Some("Pending"))
-        || pod.annotations().contains_key(MIRROR_POD)
-        || pod.owner_references().iter().any(|owner| {
-            owner.controller == Some(true)
-                && matches!(owner.kind.as_str(), DaemonSet::KIND | Node::KIND)
-        })
+        || node_local(pod)
     {
         return false;
     }
