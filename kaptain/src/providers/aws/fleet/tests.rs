@@ -35,7 +35,7 @@ async fn one_target_keeps_only_real_type_zone_pairs() {
     )
     .await;
     let request = provider
-        .plan_instance(&ni, &template, capacity, 1)
+        .plan_instance(&ni, &template, capacity, 1, None)
         .await
         .unwrap()
         .request
@@ -84,7 +84,7 @@ async fn spot_keeps_both_template_groups_in_the_required_zone() {
     let (provider, ni, template) =
         cached_templates(&["m5.large", "m5.xlarge"], &["us-east-1a"], capacity, 40).await;
     let request = provider
-        .plan_instance(&ni, &template, capacity, 2)
+        .plan_instance(&ni, &template, capacity, 2, None)
         .await
         .unwrap()
         .request
@@ -169,4 +169,37 @@ fn multiple_instances_are_not_an_unknown_outcome() {
         CloudInstance::from_fleet(output, capacity),
         Err(InstanceError::Multiple)
     ));
+}
+
+#[test]
+fn only_identifiable_capacity_failures_block_offerings() {
+    let failure = |code: &str, zone: &str| {
+        let offer = FleetLaunchTemplateOverrides::builder()
+            .instance_type("m5.large".into())
+            .availability_zone(zone)
+            .build();
+        CreateFleetError::builder()
+            .error_code(code)
+            .launch_template_and_overrides(
+                LaunchTemplateAndOverridesResponse::builder()
+                    .overrides(offer)
+                    .build(),
+            )
+            .build()
+    };
+    let errors = [
+        failure(error_code::INSUFFICIENT_INSTANCE_CAPACITY, "us-east-1a"),
+        failure(error_code::THROTTLING, "us-east-1b"),
+        failure(
+            error_code::INSUFFICIENT_FREE_ADDRESSES_IN_SUBNET,
+            "us-east-1c",
+        ),
+        CreateFleetError::builder()
+            .error_code(error_code::UNFULFILLABLE_CAPACITY)
+            .build(),
+    ];
+    assert_eq!(
+        capacity_shortages(&errors, CapacityType::Spot, None),
+        [("m5.large".to_owned(), "us-east-1a".to_owned())]
+    );
 }

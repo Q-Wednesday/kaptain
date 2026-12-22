@@ -241,12 +241,15 @@ impl<P: InstanceProvider> Controller<P> {
         ni: &NodeInstance,
         submission: Submission<'_, P::Identity>,
     ) -> Result<Action, Error> {
-        let (capacity, preferred, number) = match &submission {
-            Submission::Initial(capacity) => (*capacity, true, 1),
-            Submission::Retry(choice) => (choice.capacity, choice.preferred, 2),
-            Submission::Replay { attempt, preferred } => {
-                (attempt.capacity_type, *preferred, attempt.number)
-            }
+        let (capacity, preferred, number, replay) = match submission {
+            Submission::Initial(capacity) => (capacity, true, 1, None),
+            Submission::Retry(choice) => (choice.capacity, choice.preferred, 2, None),
+            Submission::Replay { attempt, preferred } => (
+                attempt.capacity_type,
+                preferred,
+                attempt.number,
+                Some(attempt),
+            ),
         };
         let template = self.template(ni).await?;
         let mut request = Cow::Borrowed(ni);
@@ -254,19 +257,27 @@ impl<P: InstanceProvider> Controller<P> {
             let spec = &mut request.to_mut().spec;
             spec.requirements.append(&mut spec.preferred_requirements);
         }
-        let plan = self
+        let identity = replay.map(|attempt| &attempt.identity);
+        let plan = match self
             .provider
-            .plan_instance(&request, &template, capacity, number)
+            .plan_instance(&request, &template, capacity, number, identity)
             .await
-            .map_err(Error::instance)?;
-        if let Submission::Replay { attempt, .. } = submission
-            && attempt != &plan.attempt
         {
+            Ok(plan) => plan,
+            // A new plan may run out of capacity before a cloud request is sent.
+            Err(error) if replay.is_none() => {
+                return self
+                    .launch_failed(ni.clone(), capacity, number, false, error)
+                    .await;
+            }
+            Err(error) => return Err(Error::instance(error)),
+        };
+        if replay.is_some_and(|attempt| attempt != &plan.attempt) {
             return Err(Error::Invalid(
                 "launch parameters differ from the recorded attempt",
             ));
         }
-        let replayed = matches!(submission, Submission::Replay { .. });
+        let replayed = replay.is_some();
         // Planning can outlast the nomination. Replays still own their original reservation.
         let started = Timestamp::now().as_second();
         if !replayed && started >= nomination::deadline(ni) {
@@ -285,14 +296,18 @@ impl<P: InstanceProvider> Controller<P> {
         let attempt = Launch::attempt(&saved)?;
         match self.provider.create_instance(plan, &attempt).await {
             Ok(instance) => self.created(saved, instance).await,
-            Err(error) => self.launch_failed(saved, &attempt, replayed, error).await,
+            Err(error) => {
+                self.launch_failed(saved, capacity, number, replayed, error)
+                    .await
+            }
         }
     }
 
     async fn launch_failed(
         &self,
         ni: NodeInstance,
-        attempt: &LaunchAttempt<P::Identity>,
+        capacity: CapacityType,
+        number: u32,
         replayed: bool,
         error: P::Error,
     ) -> Result<Action, Error> {
@@ -302,8 +317,8 @@ impl<P: InstanceProvider> Controller<P> {
             return self.waiting(&ni, &message).await;
         }
         let now = Timestamp::now().as_second();
-        let outcome = match retry_choice(&ni, attempt.capacity_type, reason) {
-            Some(choice) if attempt.number == 1 => Launch::Retry {
+        let outcome = match retry_choice(&ni, capacity, reason) {
+            Some(choice) if number == 1 => Launch::Retry {
                 choice,
                 message,
                 after: now + RETRY_INTERVAL.as_secs() as i64,

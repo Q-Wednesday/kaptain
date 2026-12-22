@@ -17,17 +17,17 @@
 use aws_sdk_ec2::operation::create_fleet::builders::CreateFleetInputBuilder;
 use aws_sdk_ec2::operation::create_fleet::{CreateFleetInput, CreateFleetOutput};
 use aws_sdk_ec2::types::{
-    DefaultTargetCapacityType, FleetOnDemandAllocationStrategy, FleetType, InstanceLifecycle,
-    OnDemandOptionsRequest, ResourceType, SpotAllocationStrategy, SpotOptionsRequest,
-    TargetCapacitySpecificationRequest,
+    CreateFleetError, DefaultTargetCapacityType, FleetOnDemandAllocationStrategy, FleetType,
+    InstanceLifecycle, OnDemandOptionsRequest, ResourceType, SpotAllocationStrategy,
+    SpotOptionsRequest, TargetCapacitySpecificationRequest,
 };
 use kaptain_api::v1alpha1::node_instance::PowerState;
 
 use super::instance::InstanceError;
 use super::launch_template::PreparedTemplates;
-use super::tag_specification;
+use super::{AWSProvider, tag_specification};
 use crate::model::instance_type::CapacityType;
-use crate::providers::instance::CloudInstance;
+use crate::providers::instance::{CloudInstance, LaunchFailure};
 
 impl PreparedTemplates {
     pub(super) fn into_fleet(
@@ -58,6 +58,74 @@ impl PreparedTemplates {
                     .build(),
             ),
         }
+    }
+}
+
+// A request-level failure identifies a specific offering only for a single override.
+pub(super) fn single_offering(request: &CreateFleetInputBuilder) -> Option<(String, String)> {
+    let [config] = request.get_launch_template_configs().as_deref()? else {
+        return None;
+    };
+    let [offer] = config.overrides() else {
+        return None;
+    };
+    Some((
+        offer.instance_type()?.as_str().into(),
+        offer.availability_zone()?.into(),
+    ))
+}
+
+fn capacity_shortages(
+    errors: &[CreateFleetError],
+    capacity: CapacityType,
+    single: Option<&(String, String)>,
+) -> Vec<(String, String)> {
+    errors
+        .iter()
+        .filter_map(|error| {
+            if LaunchFailure::from_code(error.error_code()) != LaunchFailure::Capacity
+                || error
+                    .lifecycle()
+                    .is_some_and(|l| l.as_str() != capacity.as_str())
+            {
+                return None;
+            }
+            let offer = error
+                .launch_template_and_overrides()
+                .and_then(|o| o.overrides());
+            let name = offer.and_then(|o| o.instance_type()).map(|t| t.as_str());
+            let zone = offer.and_then(|o| o.availability_zone());
+            match (name, zone) {
+                (Some(name), Some(zone)) if !name.is_empty() && !zone.is_empty() => {
+                    Some((name.into(), zone.into()))
+                }
+                _ => single.cloned(),
+            }
+        })
+        .collect()
+}
+
+impl AWSProvider {
+    pub(super) async fn fleet_result(
+        &self,
+        output: CreateFleetOutput,
+        capacity: CapacityType,
+        single: Option<&(String, String)>,
+    ) -> Result<CloudInstance, InstanceError> {
+        let mut shortages = capacity_shortages(output.errors(), capacity, single);
+        let result = CloudInstance::from_fleet(output, capacity);
+        // A successful instant Fleet can also report failures for other overrides.
+        if let Ok(instance) = &result {
+            shortages.retain(|(name, zone)| {
+                instance
+                    .instance_type
+                    .as_ref()
+                    .is_some_and(|actual| actual != name)
+                    || instance.zone.as_ref().is_some_and(|actual| actual != zone)
+            });
+        }
+        self.record_shortages(capacity, shortages).await;
+        result
     }
 }
 

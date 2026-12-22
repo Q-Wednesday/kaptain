@@ -58,6 +58,8 @@ pub(super) const CLUSTER_TAG: &str = "kaptain.sh/cluster";
 
 #[derive(Debug, Error)]
 pub(crate) enum LaunchTemplateError {
+    #[error("all matching EC2 offerings are temporarily out of capacity")]
+    InsufficientCapacity,
     #[error("{0}")]
     Invalid(&'static str),
     #[error(transparent)]
@@ -139,6 +141,7 @@ impl LaunchSettings {
 }
 
 pub(super) struct PreparedTemplates {
+    pub(super) excluded_overrides: Vec<usize>,
     pub(super) configs: Vec<TemplateConfig>,
     pub(super) tags: BTreeMap<String, String>,
 }
@@ -175,6 +178,7 @@ impl AWSProvider {
         instance: &NodeInstance,
         template: &AWSNodeTemplate,
         capacity: CapacityType,
+        replay: Option<&[usize]>,
     ) -> Result<PreparedTemplates, LaunchTemplateError> {
         let status = ready_status(instance, template)?;
         let catalog = self
@@ -189,7 +193,9 @@ impl AWSProvider {
         let settings = LaunchSettings::new(template, status, cluster)?;
         let plans = plan::build(&catalog, instance, template, status, cluster, capacity)?;
         let mut groups = Vec::with_capacity(plans.len());
-        for plan in plans {
+        let mut excluded_overrides = Vec::new();
+        let mut position = 0;
+        for mut plan in plans {
             let data = plan.template;
             let root = self.image_root(&data.image_id).await?;
             if !root.supports(&data.disks) {
@@ -198,6 +204,27 @@ impl AWSProvider {
                     ?root,
                     "Skipping incompatible AL2023 root volume"
                 );
+                continue;
+            }
+            // The plan order is deterministic and the final Fleet digest still guards replay.
+            plan.overrides.retain(|offer| {
+                let index = position;
+                position += 1;
+                let skip = match replay {
+                    Some(recorded) => recorded.binary_search(&index).is_ok(),
+                    None => offer
+                        .instance_type()
+                        .zip(offer.availability_zone())
+                        .is_some_and(|(machine, zone)| {
+                            catalog.is_unavailable(machine.as_str(), zone, capacity)
+                        }),
+                };
+                if skip {
+                    excluded_overrides.push(index);
+                }
+                !skip
+            });
+            if plan.overrides.is_empty() {
                 continue;
             }
             let key = settings.cache_key(&data);
@@ -214,11 +241,15 @@ impl AWSProvider {
             );
         }
         if groups.is_empty() {
+            if !excluded_overrides.is_empty() {
+                return Err(LaunchTemplateError::InsufficientCapacity);
+            }
             return Err(Invalid(
                 "no launch template has a compatible AL2023 AMI root volume",
             ));
         }
         Ok(PreparedTemplates {
+            excluded_overrides,
             configs: groups,
             tags: settings.tags,
         })

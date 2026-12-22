@@ -32,6 +32,7 @@ use sha2::{Digest, Sha256};
 use self::InstanceError::Invalid;
 pub(super) use self::error::InstanceError;
 use super::error_code::INSTANCE_NOT_FOUND;
+use super::fleet::single_offering;
 use super::launch_template::{CLUSTER_TAG, PreparedTemplates};
 use super::{AWSProvider, add_tag_filters, tag_value};
 use crate::labels::LABEL_NODE_POOL;
@@ -49,6 +50,9 @@ pub(crate) struct FleetIdentity {
     client_token: String,
     templates: Vec<(String, String)>,
     digest: String,
+    // Older attempts used every override. Keep only skipped positions in the annotation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_overrides: Vec<usize>,
 }
 
 impl PreparedTemplates {
@@ -104,6 +108,7 @@ impl PreparedTemplates {
                 client_token: format!("{uid}-{number}"),
                 templates,
                 digest: URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)),
+                excluded_overrides: self.excluded_overrides.clone(),
             },
         })
     }
@@ -180,6 +185,7 @@ impl InstanceProvider for AWSProvider {
         template: &AWSNodeTemplate,
         capacity: CapacityType,
         number: u32,
+        replay: Option<&FleetIdentity>,
     ) -> Result<LaunchPlan<Self>, InstanceError> {
         let uid = instance
             .uid()
@@ -191,7 +197,12 @@ impl InstanceProvider for AWSProvider {
             .filter(|v| !v.is_empty())
             .ok_or(Invalid("missing NodePool label"))?;
         let mut prepared = self
-            .ensure_launch_templates(instance, template, capacity)
+            .ensure_launch_templates(
+                instance,
+                template,
+                capacity,
+                replay.map(|r| r.excluded_overrides.as_slice()),
+            )
             .await?;
         if prepared.tags.get(CLUSTER_TAG).map(String::as_str) != self.cluster_name() {
             return Err(Invalid("launch template belongs to another cluster"));
@@ -217,18 +228,26 @@ impl InstanceProvider for AWSProvider {
         if &plan.attempt != recorded {
             return Err(InstanceError::AttemptChanged);
         }
+        let single = single_offering(&plan.request);
+        let capacity = recorded.capacity_type;
         let result = match plan.request.send_with(&self.ec2).await {
             Ok(output) => {
                 self.invalidate_launch_templates(
                     &recorded.identity.missing_templates(output.errors()),
                 )
                 .await;
-                CloudInstance::from_fleet(output, recorded.capacity_type)
+                self.fleet_result(output, capacity, single.as_ref()).await
             }
             Err(e) => {
-                if LaunchFailure::from_code(e.code()) == LaunchFailure::TemplateNotFound {
-                    self.invalidate_launch_templates(&recorded.identity.template_ids())
-                        .await;
+                match (LaunchFailure::from_code(e.code()), single) {
+                    (LaunchFailure::TemplateNotFound, _) => {
+                        self.invalidate_launch_templates(&recorded.identity.template_ids())
+                            .await;
+                    }
+                    (LaunchFailure::Capacity, Some(offer)) => {
+                        self.record_shortages(capacity, vec![offer]).await;
+                    }
+                    _ => {}
                 }
                 Err(InstanceError::Create(Box::new(e)))
             }

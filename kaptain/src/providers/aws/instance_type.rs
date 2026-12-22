@@ -14,6 +14,7 @@
 
 //! Regional EC2 specifications and the zones and purchase options AWS advertises.
 
+mod availability;
 mod capacity;
 mod labels;
 mod pricing;
@@ -36,6 +37,7 @@ use thiserror::Error;
 pub(crate) use resolver::ResolvedTemplate;
 
 use self::DiscoveryError::InvalidResponse;
+use self::availability::UnavailableOfferings;
 use super::{AWSProvider, filter, sdk_error_message};
 use crate::config::default_vm_memory_overhead_bps;
 use crate::labels::{ARCH_AMD64, ARCH_ARM64};
@@ -60,13 +62,14 @@ pub(crate) enum DiscoveryError {
 type InstanceTypes = BTreeMap<String, InstanceSpec>;
 type Zones = BTreeMap<String, BTreeSet<String>>;
 
-/// Each refresh replaces just its own snapshot. Readers can keep both across a batch.
+/// Each refresh replaces just its own snapshot. Each batch sees a consistent set of offerings.
 #[derive(Clone)]
 pub(crate) struct InstanceTypeCatalog {
     region: String,
     vm_memory_overhead_bps: u16,
     types: Arc<InstanceTypes>,
     spot: Arc<pricing::SpotPrices>,
+    unavailable: UnavailableOfferings,
 }
 
 struct InstanceSpec {
@@ -86,11 +89,6 @@ impl AWSProvider {
     pub(crate) fn with_vm_memory_overhead(mut self, overhead_bps: u16) -> Self {
         self.instance_types.get_mut().vm_memory_overhead_bps = overhead_bps;
         self
-    }
-
-    pub(crate) async fn instance_types(&self) -> Option<InstanceTypeCatalog> {
-        let catalog = self.instance_types.read().await;
-        (!catalog.types.is_empty()).then(|| catalog.clone())
     }
 
     pub(crate) async fn refresh_instance_types(&self) -> Result<(), DiscoveryError> {
@@ -234,6 +232,7 @@ impl InstanceTypeCatalog {
             vm_memory_overhead_bps: default_vm_memory_overhead_bps(),
             types: Arc::default(),
             spot: Arc::default(),
+            unavailable: UnavailableOfferings::default(),
         }
     }
 }
