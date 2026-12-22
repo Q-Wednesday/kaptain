@@ -36,6 +36,7 @@ use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, L
 use crate::runtime::{Changes, SharedStore};
 use crate::scheduling::{PlannedNode, PoolView};
 
+pub(super) const NODE_POOL_SNAPSHOT: &str = "kaptain.sh/nodepool-snapshot";
 const MAX_CREATES: usize = 16;
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_GRACE: Duration = Duration::from_secs(30);
@@ -341,6 +342,10 @@ fn build(
         .labels_mut()
         .insert(LABEL_NODE_POOL.into(), pool_name);
     let annotations = instance.annotations_mut();
+    annotations.insert(
+        NODE_POOL_SNAPSHOT.into(),
+        serde_json::to_string(&pool.spec).expect("serializable NodePool spec"),
+    );
     annotations.insert(NOMINATED_PODS.into(), nominations);
     if !planned_capacity.is_empty() {
         let value = serde_json::to_string(planned_capacity)

@@ -31,7 +31,7 @@ use kube::{Api, Client, ResourceExt};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::time::{Instant, interval};
 
-use super::submission::{Pending, acknowledge, current_nominations};
+use super::submission::{NODE_POOL_SNAPSHOT, Pending, acknowledge, current_nominations};
 use super::{Capacity, PodRequests, Provisioner, batcher, capacity, place, pod, selection};
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, LAUNCHED, REGISTERED, STATUS_FALSE, STATUS_TRUE, set_condition,
@@ -721,9 +721,11 @@ async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows
         submit.await;
     }
     let next = format!("default/{}", plans[16].pods[0].name_any());
+    let snapshot = serde_json::to_string(&pool.spec).unwrap();
     assert_eq!(provisioner.pending.len(), 16);
     assert!(provisioner.pending.values().any(|p| matches!(p,
         Pending::Created(ni, _) if ni.annotations()[NOMINATED_PODS] == next
+            && ni.annotations()[NODE_POOL_SNAPSHOT] == snapshot
     )));
 }
 

@@ -32,6 +32,7 @@ use crate::model::requirements::satisfies;
 use crate::providers::instance::{InstanceProvider, LaunchAttempt, LaunchFailure};
 use crate::runtime::RETRY_INTERVAL;
 
+const NODE_TEMPLATE_SNAPSHOT: &str = "kaptain.sh/nodetemplate-snapshot";
 // A stale attempt can still be recovered by tags, but never resubmitted indefinitely.
 const REPLAY_WINDOW_SECONDS: i64 = 5 * 60;
 // Avoid immediately reprovisioning the same pods when an entire request was rejected.
@@ -286,7 +287,15 @@ impl<P: InstanceProvider> Controller<P> {
             started,
             replayed,
         };
-        let saved = self.record(ni.clone(), &pending).await?;
+        // A replay must keep the original inputs even if the template has since changed.
+        let mut submitted = ni.clone();
+        if !replayed {
+            submitted.annotations_mut().insert(
+                NODE_TEMPLATE_SNAPSHOT.into(),
+                P::template_snapshot(&template),
+            );
+        }
+        let saved = self.record(submitted, &pending).await?;
         if saved.metadata.deletion_timestamp.is_some() {
             return Ok(Action::await_change());
         }
@@ -302,7 +311,7 @@ impl<P: InstanceProvider> Controller<P> {
 
     async fn launch_failed(
         &self,
-        ni: NodeInstance,
+        mut ni: NodeInstance,
         capacity: CapacityType,
         number: u32,
         replayed: bool,
@@ -325,6 +334,7 @@ impl<P: InstanceProvider> Controller<P> {
                 after: now + REJECTION_DELAY_SECONDS,
             },
         };
+        ni.annotations_mut().remove(NODE_TEMPLATE_SNAPSHOT);
         self.record(ni, &outcome).await?;
         Ok(Action::await_change())
     }

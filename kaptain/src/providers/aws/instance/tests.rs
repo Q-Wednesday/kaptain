@@ -22,6 +22,22 @@ use super::super::error_code;
 use super::super::launch_template::tests::cached_templates;
 use super::*;
 
+#[test]
+fn template_snapshot_only_replaces_user_data() {
+    let mut template: AWSNodeTemplate =
+        serde_saphyr::from_str(sample!("awsnodetemplate.yaml")).unwrap();
+    let mut expected = serde_json::json!(template.spec);
+    let script = "#!/bin/sh\necho example";
+    template.spec.user_data = Some(script.into());
+    let snapshot = AWSProvider::template_snapshot(&template);
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(script));
+    expected["userData"] = format!("sha256:{digest}").into();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&snapshot).unwrap(),
+        expected
+    );
+}
+
 #[tokio::test]
 async fn replay_requires_the_recorded_fleet_parameters() {
     let capacity = CapacityType::OnDemand;
