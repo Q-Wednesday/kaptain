@@ -102,6 +102,37 @@ status:
 }
 
 #[test]
+fn replacement_waits_for_uncordon_and_taint_removal() {
+    use k8s_openapi::api::core::v1::Taint;
+
+    use crate::model::node::{NO_SCHEDULE, TAINT_UNSCHEDULABLE};
+
+    let ni = launched();
+    let mut node = worker_node();
+    node.status.as_mut().unwrap().conditions.as_mut().unwrap()[0].status = STATUS_TRUE.into();
+    let now = Time(Timestamp::from_second(1).unwrap());
+    let initialized = |node: &Node| {
+        let nodes = [Arc::new(node.clone())];
+        matches!(
+            registration(&ni, &nodes, &now),
+            Some(Registration::Matched { blocker: None, .. })
+        )
+    };
+    node.spec.as_mut().unwrap().unschedulable = Some(true);
+    assert!(!initialized(&node));
+    let spec = node.spec.as_mut().unwrap();
+    spec.unschedulable = None;
+    spec.taints = Some(vec![Taint {
+        key: TAINT_UNSCHEDULABLE.into(),
+        effect: NO_SCHEDULE.into(),
+        ..Default::default()
+    }]);
+    assert!(!initialized(&node));
+    node.spec.as_mut().unwrap().taints = None;
+    assert!(initialized(&node));
+}
+
+#[test]
 fn registered_node_can_finish_initializing_after_the_deadline() {
     let mut ni = launched();
     ni.spec.startup_taints = serde_saphyr::from_str("[{key: init, effect: NoSchedule}]").unwrap();

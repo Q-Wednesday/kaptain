@@ -40,7 +40,7 @@ use crate::labels::{
 };
 use crate::model::node::{
     NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNINITIALIZED, TAINT_UNREACHABLE,
-    TAINT_UNREGISTERED,
+    TAINT_UNREGISTERED, TAINT_UNSCHEDULABLE,
 };
 use crate::model::resources::units;
 use crate::runtime::RETRY_INTERVAL;
@@ -212,6 +212,14 @@ fn initialization_blocker(ni: &NodeInstance, node: &Node) -> Option<(&'static st
     let Some(status) = ready_status(node) else {
         return Some((NODE_NOT_READY, "Node is not ready".into()));
     };
+    // Keep nominations until both the cordon and its asynchronous taint have cleared.
+    if node
+        .spec
+        .as_ref()
+        .is_some_and(|s| s.unschedulable == Some(true))
+    {
+        return Some((NODE_NOT_READY, "Node is cordoned".into()));
+    }
     for t in node
         .spec
         .as_ref()
@@ -233,7 +241,10 @@ fn initialization_blocker(ni: &NodeInstance, node: &Node) -> Option<(&'static st
         if matches!(
             (t.key.as_str(), t.effect.as_str()),
             (TAINT_NOT_READY, NO_SCHEDULE | NO_EXECUTE)
-                | (TAINT_UNREACHABLE | TAINT_UNINITIALIZED, NO_SCHEDULE)
+                | (
+                    TAINT_UNREACHABLE | TAINT_UNINITIALIZED | TAINT_UNSCHEDULABLE,
+                    NO_SCHEDULE
+                )
         ) {
             return Some((
                 EPHEMERAL_TAINTS_EXIST,
