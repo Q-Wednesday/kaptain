@@ -17,6 +17,7 @@
 mod cluster_version;
 mod conditions;
 mod defaults;
+mod disruption;
 mod instance_type;
 mod node_instance;
 mod node_pool;
@@ -73,7 +74,8 @@ fn register_with_templates<C: InstanceCatalog>(
     catalog: Arc<C>,
 ) {
     let candidates = CandidateResolver::new(catalog, manager.store(&template_api));
-    provisioning::register(manager, kube_client.clone(), candidates);
+    let activity = disruption::register::<C::Template>(manager, kube_client.clone());
+    provisioning::register(manager, kube_client.clone(), candidates, activity);
     node_pool::register(manager, kube_client, template_api);
 }
 

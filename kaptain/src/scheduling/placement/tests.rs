@@ -75,6 +75,7 @@ async fn replicas_consume_only_remaining_capacity_in_a_stable_order() {
         )
         .await;
         assert_eq!((result.ready, result.in_flight), (3, 2));
+        assert_eq!(result.ready_nodes, HashSet::from(["y".into(), "z".into()]));
         assert_eq!(remaining(&result), [&replicas[4], &replicas[5]]);
         assert_eq!(ready["y"], free(0, 0));
         assert_eq!(ready["z"], free(1000, 0));

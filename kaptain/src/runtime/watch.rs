@@ -14,7 +14,7 @@
 
 //! Share one reflector per resource, scope and watch configuration.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_broadcast::{InactiveReceiver, Sender, broadcast};
 use futures_util::{Stream, StreamExt};
@@ -34,14 +34,21 @@ enum Change<K> {
     Deleted(Arc<K>),
 }
 
+type Observer<K> = Box<dyn Fn(&Store<K>, &watcher::Result<Event<K>>) + Send + Sync>;
+
 struct Watch<K: WatchedResource> {
     url: String,
     config: watcher::Config,
     cache: SharedStore<K>,
     events: InactiveReceiver<Change<K>>,
+    observers: Mutex<Vec<Observer<K>>>,
 }
 
 impl<K: WatchedResource> Watch<K> {
+    fn observers(&self) -> MutexGuard<'_, Vec<Observer<K>>> {
+        self.observers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn applied(&self) -> impl Stream<Item = Arc<K>> + 'static {
         self.events
             .activate_cloned()
@@ -99,15 +106,38 @@ impl Manager {
             config,
             cache,
             events: receiver.deactivate(),
+            observers: Mutex::default(),
         });
         self.watches.push(Box::new(watch.clone()));
-        let events = reflector(writer, source).inspect(observe).default_backoff();
-        self.add(forward_events(events, store, sender));
+        let observed = watch.clone();
+        self.add(async move {
+            // Registration ends when the manager starts. Never lock on the event path.
+            let observers = std::mem::take(&mut *observed.observers());
+            let previous = store.clone();
+            let source = source.inspect(move |event| {
+                for update in &observers {
+                    update(&previous, event);
+                }
+            });
+            let events = reflector(writer, source).inspect(observe).default_backoff();
+            forward_events(events, store, sender).await;
+        });
         watch
     }
 
     pub(crate) fn store<K: WatchedResource>(&mut self, api: &Api<K>) -> SharedStore<K> {
         self.watch(api, watcher::Config::default()).cache.clone()
+    }
+
+    /// Compare watch events with the previous object before the reflector replaces it.
+    pub(crate) fn observe<K: WatchedResource>(
+        &mut self,
+        api: &Api<K>,
+        update: impl Fn(&Store<K>, &watcher::Result<Event<K>>) + Send + Sync + 'static,
+    ) -> SharedStore<K> {
+        let watch = self.watch(api, watcher::Config::default());
+        watch.observers().push(Box::new(update));
+        watch.cache.clone()
     }
 }
 

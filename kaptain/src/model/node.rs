@@ -14,7 +14,7 @@
 
 //! Node identity and taints shared by scheduling, bootstrap and registration.
 
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::core::v1::{Node, Taint};
 
 pub(crate) const NO_SCHEDULE: &str = "NoSchedule";
 pub(crate) const NO_EXECUTE: &str = "NoExecute";
@@ -25,6 +25,17 @@ pub(crate) const TAINT_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/u
 pub(crate) const TAINT_UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
 pub(crate) const TAINT_UNREGISTERED: &str = "kaptain.sh/unregistered";
 pub(crate) const TAINT_DISRUPTING: &str = "kaptain.sh/disrupting";
+
+fn disruption_taint(t: &Taint) -> bool {
+    t.key == TAINT_DISRUPTING && t.effect == NO_SCHEDULE
+}
+
+pub(crate) fn disrupting(node: &Node) -> bool {
+    node.spec
+        .as_ref()
+        .and_then(|s| s.taints.as_ref())
+        .is_some_and(|taints| taints.iter().any(disruption_taint))
+}
 
 pub(crate) fn provider_id(node: &Node) -> Option<&str> {
     node.spec

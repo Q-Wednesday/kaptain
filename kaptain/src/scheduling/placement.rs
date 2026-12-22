@@ -16,7 +16,7 @@
 
 mod anti_affinity;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod, PodSpec};
@@ -32,6 +32,7 @@ use crate::model::resources::{Allocatable, Requests, ResourceError};
 #[derive(Default)]
 pub(crate) struct Placement<'a> {
     pub(crate) ready: usize,
+    pub(crate) ready_nodes: HashSet<String>,
     pub(crate) in_flight: usize,
     pub(crate) deferred: usize,
     pub(crate) invalid_requests: usize,
@@ -161,7 +162,12 @@ pub(crate) async fn place<'a>(
             cursors.advance(&key, next);
         }
         match targets.get(next) {
-            Some((_, Target::Ready(_))) => result.ready += 1,
+            Some((name, Target::Ready(_))) => {
+                result.ready += 1;
+                if !result.ready_nodes.contains(*name) {
+                    result.ready_nodes.insert((*name).to_owned());
+                }
+            }
             Some((_, Target::InFlight(_))) => result.in_flight += 1,
             None if uncertain => result.deferred += 1,
             None => result.unplaced.push((pod, key.0)),
