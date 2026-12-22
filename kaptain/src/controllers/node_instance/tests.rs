@@ -24,7 +24,10 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 use kube::client::Body;
+use kube::core::Status;
+use kube::runtime::controller::Action;
 use kube::runtime::events::Recorder;
+use kube::runtime::finalizer::Error as FinalizerError;
 use kube::runtime::reflector;
 use kube::runtime::watcher::Event;
 use kube::{Api, Client, ResourceExt};
@@ -46,7 +49,25 @@ use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_REGISTERED
 use crate::model::instance_type::CapacityType::{OnDemand, Spot};
 use crate::providers::aws::AWSProvider;
 use crate::providers::instance::LaunchFailure::{Capacity, Throttled, Unknown};
-use crate::runtime::SharedStore;
+use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, RETRY_INTERVAL, SharedStore};
+
+#[test]
+fn registration_conflicts_retry_quickly_without_hiding_other_errors() {
+    let failed = |reason| {
+        FinalizerError::ApplyFailed(Error::Kubernetes(kube::Error::Api(
+            Status::failure("update failed", reason).into(),
+        )))
+    };
+    let conflict = failed("Conflict");
+    assert!(conflict.is_conflict());
+    assert_eq!(
+        conflict.retry_action(),
+        Action::requeue(CONFLICT_RETRY_INTERVAL)
+    );
+    let forbidden = failed("Forbidden");
+    assert!(!forbidden.is_conflict());
+    assert_eq!(forbidden.retry_action(), Action::requeue(RETRY_INTERVAL));
+}
 
 fn worker() -> NodeInstance {
     serde_saphyr::from_str(

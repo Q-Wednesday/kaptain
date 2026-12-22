@@ -30,7 +30,7 @@ use crate::labels::LABEL_CAPACITY_TYPE;
 use crate::model::instance_type::CapacityType;
 use crate::model::requirements::satisfies;
 use crate::providers::instance::{InstanceProvider, LaunchAttempt, LaunchFailure};
-use crate::runtime::{ErrorPolicy, RETRY_INTERVAL};
+use crate::runtime::RETRY_INTERVAL;
 
 // A stale attempt can still be recovered by tags, but never resubmitted indefinitely.
 const REPLAY_WINDOW_SECONDS: i64 = 5 * 60;
@@ -162,10 +162,7 @@ impl<P: InstanceProvider> Controller<P> {
             return self.reconcile_node(ni).await;
         }
         match self.advance(ni).await {
-            Err(Error::Kubernetes(e)) => match &e {
-                kube::Error::Api(status) if status.is_conflict() => Ok(e.retry_action()),
-                _ => Err(e.into()),
-            },
+            Err(error @ Error::Kubernetes(_)) => Err(error),
             Err(e) => self.waiting(ni, &e.to_string()).await,
             ok => ok,
         }

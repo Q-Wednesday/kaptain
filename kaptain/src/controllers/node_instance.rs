@@ -144,18 +144,27 @@ impl<P: InstanceProvider> Reconciler for Controller<P> {
 }
 
 impl ErrorPolicy for FinalizerError<Error> {
-    fn retry_action(&self) -> Action {
+    fn kube_error(&self) -> Option<&kube::Error> {
         use FinalizerError::{AddFinalizer, ApplyFailed, CleanupFailed, RemoveFinalizer};
         match self {
-            // A Node can disappear between the live lookup and a patch or delete.
-            CleanupFailed(Error::Kubernetes(kube::Error::Api(s))) if s.is_not_found() => {
-                Action::requeue(termination::DRAIN_INTERVAL)
-            }
             AddFinalizer(e)
             | RemoveFinalizer(e)
             | ApplyFailed(Error::Kubernetes(e))
-            | CleanupFailed(Error::Kubernetes(e)) => e.retry_action(),
-            _ => Action::requeue(RETRY_INTERVAL),
+            | CleanupFailed(Error::Kubernetes(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    fn retry_action(&self) -> Action {
+        match self.kube_error() {
+            // A Node can disappear between the live lookup and a patch or delete.
+            Some(kube::Error::Api(s))
+                if matches!(self, Self::CleanupFailed(_)) && s.is_not_found() =>
+            {
+                Action::requeue(termination::DRAIN_INTERVAL)
+            }
+            Some(error) => error.retry_action(),
+            None => Action::requeue(RETRY_INTERVAL),
         }
     }
 }

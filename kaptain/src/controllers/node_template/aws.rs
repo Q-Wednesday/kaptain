@@ -127,21 +127,24 @@ impl Reconciler for Controller {
 }
 
 impl ErrorPolicy for FinalizerError<ReconcileError> {
-    fn retry_action(&self) -> Action {
+    fn kube_error(&self) -> Option<&kube::Error> {
         use FinalizerError::{AddFinalizer, ApplyFailed, CleanupFailed, RemoveFinalizer};
 
-        let error = match self {
+        match self {
             AddFinalizer(e)
             | RemoveFinalizer(e)
             | ApplyFailed(ReconcileError::Kubernetes(e))
-            | CleanupFailed(ReconcileError::Kubernetes(e)) => e,
-            _ => return Action::requeue(RETRY_INTERVAL),
-        };
-        match error {
-            kube::Error::Api(status) if status.code == StatusCode::NOT_FOUND.as_u16() => {
+            | CleanupFailed(ReconcileError::Kubernetes(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    fn retry_action(&self) -> Action {
+        match self.kube_error() {
+            Some(kube::Error::Api(status)) if status.code == StatusCode::NOT_FOUND.as_u16() => {
                 Action::await_change()
             }
-            kube::Error::Api(status) if status.code == StatusCode::CONFLICT.as_u16() => {
+            Some(kube::Error::Api(status)) if status.code == StatusCode::CONFLICT.as_u16() => {
                 Action::requeue(CONFLICT_RETRY_INTERVAL)
             }
             _ => Action::requeue(RETRY_INTERVAL),
