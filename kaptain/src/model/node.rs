@@ -23,6 +23,7 @@ pub(crate) const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 pub(crate) const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 pub(crate) const TAINT_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/uninitialized";
 pub(crate) const TAINT_UNREGISTERED: &str = "kaptain.sh/unregistered";
+pub(crate) const TAINT_DISRUPTING: &str = "kaptain.sh/disrupting";
 
 pub(crate) fn provider_id(node: &Node) -> Option<&str> {
     node.spec
