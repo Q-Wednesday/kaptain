@@ -297,7 +297,7 @@ spec:
             - templateRef
             type: object
           status:
-            description: Minimal status shared by the initial CRDs; controllers populate it later.
+            description: NodePool readiness and disruptions that count against rolling budgets.
             nullable: true
             properties:
               conditions:
@@ -349,6 +349,37 @@ spec:
                 type: array
                 x-kubernetes-list-map-keys:
                 - type
+                x-kubernetes-list-type: map
+              disruptions:
+                description: >-
+                  Includes in-progress disruptions and completed ones still within a rule's
+                  window.
+                items:
+                  description: One disruption of a NodeInstance, counted once across retries.
+                  properties:
+                    providerID:
+                      description: Provider ID from NodeInstance.status.providerID.
+                      minLength: 1
+                      type: string
+                    reason:
+                      enum:
+                      - Empty
+                      - Drifted
+                      - Cheaper
+                      type: string
+                    startedAt:
+                      description: Original start time, preserved across retries.
+                      format: date-time
+                      type: string
+                  required:
+                  - providerID
+                  - reason
+                  - startedAt
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - providerID
+                - startedAt
                 x-kubernetes-list-type: map
               observedGeneration:
                 format: int64

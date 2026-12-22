@@ -14,13 +14,15 @@
 
 use std::collections::BTreeMap;
 
-use k8s_openapi::{api::core::v1::Taint, apimachinery::pkg::api::resource::Quantity};
+use k8s_openapi::api::core::v1::Taint;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kube::{CustomResource, KubeSchema};
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
+use super::common::nonnegative_quantity;
 pub use super::common::{Requirement, RequirementOperator, ResourceRef};
-use super::common::{ResourceStatus, nonnegative_quantity};
 
 /// Supply constraints, shared commitment references, and lifecycle policy.
 #[expect(
@@ -34,7 +36,7 @@ use super::common::{ResourceStatus, nonnegative_quantity};
     kind = "NodePool",
     plural = "nodepools",
     shortname = "np",
-    status = "ResourceStatus",
+    status = "NodePoolStatus",
     printcolumn(
         name = "Template",
         type_ = "string",
@@ -87,6 +89,34 @@ pub struct NodePoolSpec {
     pub disruption_rules: Vec<DisruptionRule>,
     #[serde(default)]
     pub lifecycle: PoolLifecycle,
+}
+
+/// NodePool readiness and disruptions that count against rolling budgets.
+#[derive(Clone, Debug, Default, Deserialize, KubeSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodePoolStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["type".into()]))]
+    pub conditions: Vec<Condition>,
+    /// Includes in-progress disruptions and completed ones still within a rule's window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["providerID".into(), "startedAt".into()]))]
+    pub disruptions: Vec<DisruptionRecord>,
+}
+
+/// One disruption of a NodeInstance, counted once across retries.
+#[derive(Clone, Debug, Deserialize, KubeSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisruptionRecord {
+    /// Provider ID from NodeInstance.status.providerID.
+    #[serde(rename = "providerID")]
+    #[schemars(length(min = 1))]
+    pub provider_id: String,
+    pub reason: DisruptionReason,
+    /// Original start time, preserved across retries.
+    pub started_at: Time,
 }
 
 /// Labels and taints copied to provisioned nodes.
@@ -156,7 +186,7 @@ pub struct DisruptionRule {
     pub time_zone: String,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 pub enum DisruptionReason {
     Empty,
     Drifted,

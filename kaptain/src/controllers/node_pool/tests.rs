@@ -48,7 +48,7 @@ fn template_with_readiness(generation: i64, state: &str) -> AWSNodeTemplate {
     template
 }
 
-fn condition<'a>(status: &'a ResourceStatus, kind: &str) -> &'a Condition {
+fn condition<'a>(status: &'a NodePoolStatus, kind: &str) -> &'a Condition {
     status
         .conditions
         .iter()
