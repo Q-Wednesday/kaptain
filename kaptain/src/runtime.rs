@@ -74,10 +74,20 @@ pub(crate) trait Reconciler: Send + Sync + 'static {
 }
 
 pub(crate) trait ErrorPolicy: Error + Send + 'static {
+    fn kube_error(&self) -> Option<&kube::Error>;
+
+    fn is_conflict(&self) -> bool {
+        matches!(self.kube_error(), Some(kube::Error::Api(status)) if status.is_conflict())
+    }
+
     fn retry_action(&self) -> Action;
 }
 
 impl ErrorPolicy for kube::Error {
+    fn kube_error(&self) -> Option<&kube::Error> {
+        Some(self)
+    }
+
     fn retry_action(&self) -> Action {
         match self {
             Self::Api(status) if status.is_not_found() => Action::await_change(),
@@ -202,11 +212,16 @@ async fn run_controller<R: Reconciler>(controller: Controller<R::Resource>, reco
         )
         .for_each(|result| async move {
             let Err(error) = result else { return };
-            // A delayed requeue can outlive the object it references.
-            if matches!(error, ControllerError::ObjectNotFound(_)) {
-                return;
+            match &error {
+                // A delayed requeue can outlive the object it references.
+                ControllerError::ObjectNotFound(_) => {}
+                ControllerError::ReconcilerFailed(cause, object) if cause.is_conflict() => {
+                    tracing::debug!(%object, "Kubernetes update conflict, retrying reconciliation");
+                }
+                _ => {
+                    tracing::warn!(kind = %R::Resource::kind(&()), %error, "Reconciliation failed")
+                }
             }
-            tracing::warn!(kind = %R::Resource::kind(&()), %error, "Reconciliation failed");
         })
         .await;
 }
