@@ -22,18 +22,21 @@ use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::v1alpha1::node_instance::NodeInstanceStatus;
 use kube::ResourceExt;
 use kube::core::{FinalizerExt, PartialObjectMeta};
 use kube::runtime::controller::Action;
 use serde_json::{Value, json};
 
 use self::Registration::{InitializationTimedOut, Matched, Multiple, TimedOut, Waiting};
-use super::{Controller, Error, FINALIZER, status};
+use super::{Controller, Error, FINALIZER, drift, status};
 use crate::controllers::conditions::{
     EPHEMERAL_TAINTS_EXIST, LAUNCHED, NODE_NOT_READY, READY, REGISTERED, RESOURCE_NOT_REGISTERED,
     STARTUP_TAINTS_EXIST, has_condition, ready_status, true_since,
 };
-use crate::controllers::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS};
+use crate::controllers::defaults::{
+    INITIALIZATION_TIMEOUT_SECONDS, REFRESH_INTERVAL, REGISTRATION_TIMEOUT_SECONDS,
+};
 use crate::controllers::patch_node;
 use crate::labels::{
     LABEL_CAPACITY_TYPE, LABEL_INITIALIZED, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_REGISTERED,
@@ -98,16 +101,21 @@ pub(super) fn registration<'a>(
 
 impl<P: InstanceProvider> Controller<P> {
     pub(super) async fn reconcile_node(&self, ni: &NodeInstance) -> Result<Action, Error> {
-        let id = ni
+        let status = ni
             .status
             .as_ref()
-            .and_then(|s| s.provider_id.as_deref())
+            .ok_or(Error::Invalid("missing NodeInstance status"))?;
+        let id = status
+            .provider_id
+            .as_deref()
             .filter(|id| !id.is_empty())
             .ok_or(Error::Invalid("missing providerID"))?;
+        // Ready describes initial delivery, not ongoing node health.
+        let ready = has_condition(ni, READY);
         self.registrations.track(id, ni);
         let matches = self.registrations.matching(id).await?;
         if let [node] = matches.as_slice() {
-            if let Some(name) = ni.status.as_ref().and_then(|s| s.node_name.as_ref())
+            if let Some(name) = &status.node_name
                 && node.metadata.name.as_ref() != Some(name)
             {
                 return Err(Error::Invalid("registered node name changed"));
@@ -123,12 +131,14 @@ impl<P: InstanceProvider> Controller<P> {
                 && let Some(patch) = finalizer_patch(node)
             {
                 patch_node(&self.node_api, node, patch).await?;
-                return Ok(Action::await_change());
+                // The Node watch skips finalizer updates for ready instances.
+                if !ready {
+                    return Ok(Action::await_change());
+                }
             }
         }
-        // Ready describes initial delivery, not ongoing node health.
-        if has_condition(ni, READY) {
-            return Ok(Action::await_change());
+        if ready {
+            return self.save_ready(ni, status.clone()).await;
         }
         let now = Time(Timestamp::now());
         let Some(step) = registration(ni, &matches, &now) else {
@@ -137,7 +147,7 @@ impl<P: InstanceProvider> Controller<P> {
         let updated = status::node_status(ni, &step, &now);
         let action = match step {
             Waiting(delay) => Action::requeue(delay),
-            TimedOut if ni.status.as_ref() == Some(&updated) => {
+            TimedOut if status == &updated => {
                 if !self
                     .registrations
                     .confirmed_missing(&self.node_api, id)
@@ -150,16 +160,25 @@ impl<P: InstanceProvider> Controller<P> {
             }
             Matched { node, blocker } => {
                 self.sync_node(ni, node, blocker.is_none()).await?;
-                if blocker.is_some() {
-                    Action::requeue(initialization_remaining(ni, &now))
-                } else {
-                    Action::await_change()
+                if blocker.is_none() {
+                    return self.save_ready(ni, updated).await;
                 }
+                Action::requeue(initialization_remaining(ni, &now))
             }
             _ => Action::await_change(),
         };
         self.save_status(ni, updated).await?;
         Ok(action)
+    }
+
+    async fn save_ready(
+        &self,
+        ni: &NodeInstance,
+        mut status: NodeInstanceStatus,
+    ) -> Result<Action, Error> {
+        drift::update(ni, &self.pools, &mut status.conditions);
+        self.save_status(ni, status).await?;
+        Ok(Action::requeue(REFRESH_INTERVAL))
     }
 
     async fn sync_node(

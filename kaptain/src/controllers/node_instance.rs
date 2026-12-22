@@ -14,6 +14,7 @@
 
 //! Drive a NodeInstance from an immutable request through node termination.
 
+mod drift;
 mod launch;
 mod nodes;
 mod registration;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::PostParams;
 use kube::runtime::controller::Action;
 use kube::runtime::events::Recorder;
@@ -49,6 +50,7 @@ struct Controller<P: InstanceProvider> {
     attachments: LiveList,
     registrations: Arc<Registrations>,
     events: Recorder,
+    pools: SharedStore<NodePool>,
     templates: SharedStore<P::Template>,
     provider: Arc<P>,
 }
@@ -88,6 +90,7 @@ pub(super) fn register<P: InstanceProvider<Template: NodeTemplate>>(
         pod_api: Api::all(client.clone()),
         attachment_api: Api::all(client.clone()),
         attachments: LiveList::default(),
+        pools: manager.store(&Api::all(client.clone())),
         api: Api::all(client),
         node_api: node_api.clone(),
         registrations: registrations.clone(),
