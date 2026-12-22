@@ -30,6 +30,7 @@ use tokio::time::timeout;
 use super::{Controller, Error, FINALIZER, LiveList};
 use crate::model::node::{NO_SCHEDULE, TAINT_DISRUPTING};
 use crate::model::pod::{completed, node_local};
+use crate::providers::instance::InstanceProvider;
 
 pub(super) const DRAIN_INTERVAL: Duration = Duration::from_secs(5);
 const EVICTION_CONCURRENCY: usize = 4;
@@ -41,7 +42,7 @@ fn delete_params(obj: &impl ResourceExt) -> DeleteParams {
     })
 }
 
-impl Controller {
+impl<P: InstanceProvider> Controller<P> {
     // Both deletion entry points converge on the NodeInstance finalizer.
     pub(super) async fn delete_instance(&self, ni: &NodeInstance) -> Result<(), Error> {
         self.api.delete(&ni.name_any(), &delete_params(ni)).await?;

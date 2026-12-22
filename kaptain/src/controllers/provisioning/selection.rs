@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Resolve in-flight NodeInstance nominations from a single cache snapshot.
+//! Select provisionable Pods and account for nominations from a single cache snapshot.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,19 +20,10 @@ use std::sync::Arc;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
-use kaptain_api::v1alpha1::node_instance::PowerState;
-use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 
 use super::pod;
-use crate::controllers::conditions::{
-    FAILED, INITIALIZED, LAUNCHED, READY, REGISTERED, RELEASED, has_condition, true_since,
-};
-use crate::controllers::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS};
-use crate::controllers::node_instance::{ATTEMPT, FINALIZER};
-
-pub(super) const NOMINATED_PODS: &str = "kaptain.sh/nominated-pods";
-const NOMINATION_TIMEOUT_SECONDS: i64 = 15 * 60;
+use crate::controllers::nomination::{active_until, nominated_pods};
 
 #[derive(Default)]
 pub(super) struct Selection<'a> {
@@ -119,59 +110,4 @@ pub(super) fn reservations(instances: &[Arc<NodeInstance>], now: Timestamp) -> S
     }
 
     result
-}
-
-pub(super) fn nominated_pods(instance: &NodeInstance) -> impl Iterator<Item = &str> {
-    instance
-        .annotations()
-        .get(NOMINATED_PODS)
-        .into_iter()
-        .flat_map(|names| names.split(','))
-        .map(str::trim)
-}
-
-// Unconfirmed Kubernetes writes have no creation timestamp yet.
-pub(in crate::controllers) fn nomination_deadline(instance: &NodeInstance) -> i64 {
-    instance
-        .metadata
-        .creation_timestamp
-        .as_ref()
-        .map_or(i64::MAX, |time| {
-            time.0.as_second() + NOMINATION_TIMEOUT_SECONDS
-        })
-}
-
-pub(super) fn active_until(instance: &NodeInstance, now: Timestamp) -> Option<i64> {
-    instance.metadata.name.as_ref()?;
-    let status = instance.status.as_ref();
-    if !matches!(
-        status.and_then(|s| s.power_state),
-        None | Some(PowerState::Starting | PowerState::Running | PowerState::Unknown)
-    ) || [READY, INITIALIZED, FAILED, RELEASED]
-        .into_iter()
-        .any(|kind| has_condition(instance, kind))
-    {
-        return None;
-    }
-    let launched = true_since(instance, LAUNCHED);
-    // The finalizer is observed before planning starts. An outstanding attempt
-    // keeps the nomination even during deletion until cleanup confirms release.
-    let deleting = instance.metadata.deletion_timestamp.is_some();
-    if launched.is_none()
-        && (instance.annotations().contains_key(ATTEMPT)
-            || (!deleting && instance.finalizers().iter().any(|f| f == FINALIZER)))
-    {
-        return Some(i64::MAX);
-    }
-    if deleting {
-        return None;
-    }
-    let expiry = if let Some(registered) = true_since(instance, REGISTERED) {
-        registered + INITIALIZATION_TIMEOUT_SECONDS
-    } else if let Some(launched) = launched {
-        launched + REGISTRATION_TIMEOUT_SECONDS
-    } else {
-        nomination_deadline(instance)
-    };
-    (now.as_second() < expiry).then_some(expiry)
 }

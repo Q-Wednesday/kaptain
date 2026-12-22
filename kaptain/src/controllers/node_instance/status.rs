@@ -33,7 +33,7 @@ use crate::controllers::conditions::{
 use crate::controllers::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
 use crate::model::resources::resource_list;
-use crate::providers::aws::instance::{EC2Instance, InstanceError};
+use crate::providers::instance::{CloudInstance, InstanceProvider};
 use crate::runtime::RETRY_INTERVAL;
 
 // Kubernetes limits the Event note to 1 KiB.
@@ -171,7 +171,7 @@ pub(super) async fn delete_failed(
     Ok(Action::await_change())
 }
 
-fn instance_labels(instance: &EC2Instance) -> impl Iterator<Item = (&'static str, &str)> {
+fn instance_labels(instance: &CloudInstance) -> impl Iterator<Item = (&'static str, &str)> {
     [
         (LABEL_INSTANCE_TYPE, instance.instance_type.as_deref()),
         (LABEL_ZONE, instance.zone.as_deref()),
@@ -181,12 +181,12 @@ fn instance_labels(instance: &EC2Instance) -> impl Iterator<Item = (&'static str
     .filter_map(|(key, value)| Some((key, value?)))
 }
 
-impl Controller {
-    // Persist the Fleet ID even when its response omitted the actual offering.
+impl<P: InstanceProvider> Controller<P> {
+    // Persist the instance ID even when the launch response omitted the actual offering.
     pub(super) async fn created(
         &self,
         mut ni: NodeInstance,
-        instance: EC2Instance,
+        instance: CloudInstance,
     ) -> Result<Action, Error> {
         for (key, value) in instance_labels(&instance) {
             ni.labels_mut().insert(key.into(), value.into());
@@ -231,14 +231,15 @@ impl Controller {
         let instance = self
             .provider
             .get_instance(uid(ni)?, Some(id))
-            .await?
-            .ok_or(Error::Invalid("waiting for EC2 instance visibility"))?;
+            .await
+            .map_err(Error::instance)?
+            .ok_or(Error::Invalid("waiting for instance visibility"))?;
         if instance.power_state == PowerState::Terminated {
             return self
-                .rejected(ni, "EC2 instance terminated before launch completed".into())
+                .rejected(ni, "Instance terminated before launch completed".into())
                 .await;
         }
-        // Fleet can omit labels. Persist the confirmed values before publishing status.
+        // Launch responses can omit labels. Persist the confirmed values before publishing status.
         if instance_labels(&instance)
             .any(|(key, value)| ni.labels().get(key).map(String::as_str) != Some(value))
         {
@@ -247,25 +248,22 @@ impl Controller {
         let (Some(machine), Some(zone), Some(image)) =
             (instance.instance_type, instance.zone, instance.image_id)
         else {
-            return Err(Error::Invalid("EC2 instance details are incomplete"));
+            return Err(Error::Invalid("instance details are incomplete"));
         };
         let template = self.template(ni).await?;
-        let catalog = self
+        let (capacity, allocatable) = self
             .provider
-            .instance_types()
-            .await
-            .ok_or(Error::Invalid("EC2 instance types not ready"))?;
-        let (capacity, allocatable) = catalog
             .launched_resources(&template, &machine)
-            .map_err(InstanceError::from)?;
+            .await
+            .map_err(Error::instance)?;
         let mut status = launch_status(ni, STATUS_TRUE, String::new());
-        status.provider_id = Some(format!("aws:///{zone}/{id}"));
+        status.provider_id = Some(self.provider.provider_id(&zone, id));
         status.image_id = Some(image);
         status.power_state = Some(instance.power_state);
         status.capacity = capacity.resources;
         status.allocatable = resource_list(allocatable);
         self.save_status(ni, status).await?;
-        tracing::info!(node_instance = %ni.name_any(), id, machine, zone, subnet = instance.subnet_id, "Launched EC2 instance");
+        tracing::info!(node_instance = %ni.name_any(), id, machine, zone, subnet = instance.subnet_id, "Launched instance");
         Ok(Action::await_change())
     }
 }

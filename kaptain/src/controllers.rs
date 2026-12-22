@@ -21,6 +21,7 @@ mod instance_type;
 mod node_instance;
 mod node_pool;
 mod node_template;
+mod nomination;
 mod provisioning;
 
 use std::error::Error;

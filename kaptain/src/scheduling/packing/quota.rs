@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 use bit_set::BitSet;
 
 use super::PlannedNode;
-use super::launch::LaunchOptions;
+use super::spec::SpecOptions;
 use crate::model::instance_type::{Capacity, HourlyPrice};
 use crate::scheduling::PoolView;
 
@@ -77,7 +77,7 @@ impl From<&Capacity> for Size {
 pub(super) struct Options {
     pub(super) ids: BitSet,
     pub(super) couples_zones: bool,
-    pub(super) launch: OnceLock<LaunchOptions>,
+    pub(super) spec: OnceLock<SpecOptions>,
     // The maximum covers any provider choice. Each fallback is a real machine size.
     maximum: Size,
     min_cpu: Size,
@@ -120,7 +120,7 @@ impl Options {
         Self {
             ids,
             couples_zones,
-            launch: OnceLock::new(),
+            spec: OnceLock::new(),
             maximum,
             min_cpu,
             min_memory,

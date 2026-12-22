@@ -17,7 +17,7 @@
 mod ami;
 mod disk;
 mod fleet;
-pub(crate) mod instance;
+mod instance;
 mod instance_profile;
 mod instance_type;
 mod launch_template;

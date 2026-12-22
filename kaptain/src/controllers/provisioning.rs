@@ -16,9 +16,9 @@
 
 mod batcher;
 mod capacity;
-mod node_instance;
-mod nomination;
 mod pod;
+mod selection;
+mod submission;
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -32,8 +32,7 @@ use kube::{Api, Client};
 use tokio::sync::mpsc;
 
 use self::capacity::{Capacity, PodRequests};
-use self::node_instance::Pending;
-pub(super) use self::nomination::nomination_deadline;
+use self::submission::Pending;
 use super::instance_type::{CandidateResolver, InstanceCatalog, ResolvedCandidates};
 use crate::runtime::{Manager, SharedStore};
 use crate::scheduling::{BatchMatches, Demand, place};
@@ -92,7 +91,7 @@ async fn run(
         // Binding replaces the unbound pod in this snapshot, so it can never be charged twice.
         let pods = pods.state();
         let now = Timestamp::now();
-        let selection = nomination::select(&pods, &instances, batch, now);
+        let selection = selection::select(&pods, &instances, batch, now);
         if selection.pending.is_empty() && selection.nominated == 0 {
             continue;
         }

@@ -16,6 +16,8 @@
 
 mod error;
 
+use std::collections::BTreeMap;
+
 use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::operation::create_fleet::builders::CreateFleetInputBuilder;
 use aws_sdk_ec2::types::{CreateFleetError, Instance, InstanceLifecycleType, InstanceStateName};
@@ -28,59 +30,25 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use self::InstanceError::Invalid;
-pub(crate) use self::error::{InstanceError, LaunchFailure};
+pub(super) use self::error::InstanceError;
 use super::error_code::INSTANCE_NOT_FOUND;
 use super::launch_template::{CLUSTER_TAG, PreparedTemplates};
 use super::{AWSProvider, add_tag_filters, tag_value};
 use crate::labels::LABEL_NODE_POOL;
-use crate::model::instance_type::CapacityType;
+use crate::model::instance_type::{Capacity, CapacityType};
+use crate::model::resources::Allocatable;
+use crate::providers::instance::{
+    CloudInstance, InstanceProvider, LaunchAttempt, LaunchFailure, LaunchPlan, Termination,
+};
 
 pub(super) const NODE_INSTANCE_TAG: &str = "kaptain.sh/nodeinstance-uid";
 
-/// Persist this before sending. The request itself stays in memory.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LaunchAttempt {
-    pub(crate) number: u32,
+pub(crate) struct FleetIdentity {
     client_token: String,
-    pub(crate) capacity_type: CapacityType,
     templates: Vec<(String, String)>,
     digest: String,
-}
-
-pub(crate) struct LaunchPlan {
-    request: CreateFleetInputBuilder,
-    uid: String,
-    attempt: LaunchAttempt,
-}
-
-impl LaunchPlan {
-    pub(crate) fn attempt(&self) -> &LaunchAttempt {
-        &self.attempt
-    }
-
-    #[cfg(test)]
-    pub(super) fn into_request(self) -> CreateFleetInputBuilder {
-        self.request
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct EC2Instance {
-    pub(crate) id: String,
-    pub(crate) instance_type: Option<String>,
-    pub(crate) zone: Option<String>,
-    pub(crate) image_id: Option<String>,
-    pub(crate) subnet_id: Option<String>,
-    pub(crate) capacity_type: CapacityType,
-    pub(crate) power_state: PowerState,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Termination {
-    NotFound,
-    InProgress,
-    Terminated,
 }
 
 impl PreparedTemplates {
@@ -90,7 +58,7 @@ impl PreparedTemplates {
         uid: &str,
         capacity: CapacityType,
         number: u32,
-    ) -> Result<LaunchAttempt, InstanceError> {
+    ) -> Result<LaunchAttempt<FleetIdentity>, InstanceError> {
         let mut templates = Vec::new();
         let mut overrides = Vec::new();
         for config in &self.configs {
@@ -131,15 +99,17 @@ impl PreparedTemplates {
             serde_json::to_vec(&input).expect("Fleet identity contains only strings and lists");
         Ok(LaunchAttempt {
             number,
-            client_token: format!("{uid}-{number}"),
             capacity_type: capacity,
-            templates,
-            digest: URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)),
+            identity: FleetIdentity {
+                client_token: format!("{uid}-{number}"),
+                templates,
+                digest: URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)),
+            },
         })
     }
 }
 
-impl LaunchAttempt {
+impl FleetIdentity {
     fn template_ids(&self) -> Vec<&str> {
         self.templates.iter().map(|(id, _)| id.as_str()).collect()
     }
@@ -166,14 +136,51 @@ impl LaunchAttempt {
     }
 }
 
-impl AWSProvider {
-    pub(crate) async fn plan_instance(
+impl InstanceProvider for AWSProvider {
+    type Template = AWSNodeTemplate;
+    type Request = CreateFleetInputBuilder;
+    type Identity = FleetIdentity;
+    type Error = InstanceError;
+
+    fn provider_id(&self, zone: &str, id: &str) -> String {
+        format!("aws:///{zone}/{id}")
+    }
+
+    fn instance_id(provider_id: &str) -> Option<&str> {
+        provider_id.rsplit_once('/').map(|(_, id)| id)
+    }
+
+    async fn launched_resources(
+        &self,
+        template: &AWSNodeTemplate,
+        machine: &str,
+    ) -> Result<(Capacity, Allocatable), InstanceError> {
+        let catalog = self
+            .instance_types()
+            .await
+            .ok_or(Invalid("EC2 instance types not ready"))?;
+        Ok(catalog.launched_resources(template, machine)?)
+    }
+
+    async fn registration_labels(&self, machine: &str) -> Option<BTreeMap<String, String>> {
+        self.instance_types().await?.registration_labels(machine)
+    }
+
+    fn launch_failure(error: &InstanceError, replayed: bool) -> LaunchFailure {
+        // A rejected API call cannot rule out an earlier accepted request.
+        if replayed && !matches!(error, InstanceError::Rejected(_)) {
+            return LaunchFailure::Unknown;
+        }
+        error.failure().unwrap_or(LaunchFailure::Unknown)
+    }
+
+    async fn plan_instance(
         &self,
         instance: &NodeInstance,
         template: &AWSNodeTemplate,
         capacity: CapacityType,
         number: u32,
-    ) -> Result<LaunchPlan, InstanceError> {
+    ) -> Result<LaunchPlan<Self>, InstanceError> {
         let uid = instance
             .uid()
             .filter(|v| !v.is_empty())
@@ -192,7 +199,7 @@ impl AWSProvider {
         prepared.tags.insert(NODE_INSTANCE_TAG.into(), uid.clone());
         prepared.tags.insert(LABEL_NODE_POOL.into(), pool.clone());
         let attempt = prepared.launch_attempt(self.region(), &uid, capacity, number)?;
-        let request = prepared.into_fleet(capacity, &attempt.client_token);
+        let request = prepared.into_fleet(capacity, &attempt.identity.client_token);
         Ok(LaunchPlan {
             request,
             uid,
@@ -202,23 +209,25 @@ impl AWSProvider {
 
     /// Send only the recorded attempt. An empty lookup after a lost response is
     /// inconclusive, so never issue a second Fleet request here.
-    pub(crate) async fn create_instance(
+    async fn create_instance(
         &self,
-        plan: LaunchPlan,
-        recorded: &LaunchAttempt,
-    ) -> Result<EC2Instance, InstanceError> {
-        if plan.attempt() != recorded {
+        plan: LaunchPlan<Self>,
+        recorded: &LaunchAttempt<FleetIdentity>,
+    ) -> Result<CloudInstance, InstanceError> {
+        if &plan.attempt != recorded {
             return Err(InstanceError::AttemptChanged);
         }
         let result = match plan.request.send_with(&self.ec2).await {
             Ok(output) => {
-                self.invalidate_launch_templates(&recorded.missing_templates(output.errors()))
-                    .await;
-                EC2Instance::from_fleet(output, recorded.capacity_type)
+                self.invalidate_launch_templates(
+                    &recorded.identity.missing_templates(output.errors()),
+                )
+                .await;
+                CloudInstance::from_fleet(output, recorded.capacity_type)
             }
             Err(e) => {
                 if LaunchFailure::from_code(e.code()) == LaunchFailure::TemplateNotFound {
-                    self.invalidate_launch_templates(&recorded.template_ids())
+                    self.invalidate_launch_templates(&recorded.identity.template_ids())
                         .await;
                 }
                 Err(InstanceError::Create(Box::new(e)))
@@ -240,11 +249,11 @@ impl AWSProvider {
 
     /// Look up an ID directly, or find the instance by ownership after a lost response.
     /// None means not visible at this time, not proof that CreateFleet failed.
-    pub(crate) async fn get_instance(
+    async fn get_instance(
         &self,
         uid: &str,
         id: Option<&str>,
-    ) -> Result<Option<EC2Instance>, InstanceError> {
+    ) -> Result<Option<CloudInstance>, InstanceError> {
         let cluster = self.cluster_name().ok_or(Invalid("missing clusterName"))?;
         if uid.is_empty() || id == Some("") {
             return Err(Invalid("empty NodeInstance UID or instance ID"));
@@ -271,7 +280,7 @@ impl AWSProvider {
                 Err(e) => return Err(InstanceError::Describe(Box::new(e))),
             };
             for item in reservation.instances.unwrap_or_default() {
-                let instance = EC2Instance::from_ec2(item, cluster, uid, id)?;
+                let instance = CloudInstance::from_ec2(item, cluster, uid, id)?;
                 // EC2 can still return terminated instances for an hour.
                 if id.is_none() && instance.power_state == PowerState::Terminated {
                     continue;
@@ -286,11 +295,7 @@ impl AWSProvider {
     }
 
     /// Recheck ownership immediately before termination. The caller waits for release.
-    pub(crate) async fn terminate_instance(
-        &self,
-        uid: &str,
-        id: &str,
-    ) -> Result<Termination, InstanceError> {
+    async fn terminate_instance(&self, uid: &str, id: &str) -> Result<Termination, InstanceError> {
         let Some(instance) = self.get_instance(uid, Some(id)).await? else {
             return Ok(Termination::NotFound);
         };
@@ -307,7 +312,7 @@ impl AWSProvider {
     }
 }
 
-impl EC2Instance {
+impl CloudInstance {
     fn from_ec2(
         instance: Instance,
         cluster: &str,

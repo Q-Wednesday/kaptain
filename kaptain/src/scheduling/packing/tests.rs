@@ -140,7 +140,7 @@ async fn packing_counts_daemons_once_and_preserves_only_real_offerings() {
             .await;
         assert_eq!((plan.nodes.len(), plan.rejected), (1, 2));
         assert_eq!(plan.nodes[0].pods, [&small, &east]);
-        let (spec, _) = plan.nodes[0].launch(&pools);
+        let (spec, _) = plan.nodes[0].to_spec(&pools);
         assert_eq!(spec.requests[RESOURCE_CPU].0, "2000m");
         assert_eq!(spec.requests[RESOURCE_PODS].0, "3");
         assert_eq!(plan.nodes[0].options.ids.iter().collect::<Vec<_>>(), [0]);
@@ -221,7 +221,7 @@ async fn launch_keeps_both_zones_regardless_of_the_cheapest_offering() {
         let plan = BatchMatches::new(&pools, usize::MAX)
             .pack(vec![demand(&job)], &AntiAffinity::default())
             .await;
-        let (spec, reserved) = plan.nodes[0].launch(&pools);
+        let (spec, reserved) = plan.nodes[0].to_spec(&pools);
         assert_eq!(values(&spec, LABEL_INSTANCE_TYPE), ["type-2", "type-4"]);
         let mut zones = values(&spec, LABEL_ZONE).to_vec();
         zones.sort_unstable();
@@ -253,7 +253,7 @@ async fn truncating_types_drops_an_unreachable_zone_and_its_reservation() {
     let plan = BatchMatches::new(&pools, usize::MAX)
         .pack(vec![demand(&job)], &AntiAffinity::default())
         .await;
-    let (spec, reserved) = plan.nodes[0].launch(&pools);
+    let (spec, reserved) = plan.nodes[0].to_spec(&pools);
     assert_eq!(values(&spec, LABEL_INSTANCE_TYPE).len(), 100);
     assert_eq!(values(&spec, LABEL_ZONE), ["east"]);
     assert_eq!(reserved[RESOURCE_CPU].0, "2");
@@ -280,7 +280,7 @@ affinity:
         let plan = BatchMatches::new(&pools, usize::MAX)
             .pack(vec![demand(&job)], &AntiAffinity::default())
             .await;
-        let (spec, _) = plan.nodes[0].launch(&pools);
+        let (spec, _) = plan.nodes[0].to_spec(&pools);
         assert_eq!(values(&spec, LABEL_ZONE), expected);
     }
 }
@@ -312,7 +312,7 @@ affinity:
         .await;
     assert_eq!(plan.nodes[0].pods.len(), 2);
     assert_eq!(plan.nodes[0].options.ids.len(), 3);
-    let (spec, _) = plan.nodes[0].launch(&pools);
+    let (spec, _) = plan.nodes[0].to_spec(&pools);
     assert_eq!(values(&spec, LABEL_INSTANCE_TYPE), ["type-2", "type-4"]);
     assert_eq!(values(&spec, LABEL_ZONE), ["east"]);
 }
@@ -342,7 +342,7 @@ async fn only_daemons_that_can_change_overhead_restrict_zones() {
         let plan = BatchMatches::new(&pools, usize::MAX)
             .pack(vec![demand(&job)], &AntiAffinity::default())
             .await;
-        let (spec, _) = plan.nodes[0].launch(&pools);
+        let (spec, _) = plan.nodes[0].to_spec(&pools);
         assert_eq!(values(&spec, LABEL_ZONE), expected);
         assert_eq!(spec.requests[RESOURCE_CPU].0, "500m");
     }
@@ -360,7 +360,7 @@ async fn launch_constraints_never_recombine_unavailable_offerings() {
     let plan = BatchMatches::new(&pools, usize::MAX)
         .pack(vec![demand(&job)], &AntiAffinity::default())
         .await;
-    let (spec, reserved) = plan.nodes[0].launch(&pools);
+    let (spec, reserved) = plan.nodes[0].to_spec(&pools);
     assert_eq!(values(&spec, LABEL_INSTANCE_TYPE), ["type-2", "type-4"]);
     assert_eq!(values(&spec, LABEL_ZONE), ["east"]);
     assert_eq!(values(&spec, LABEL_CAPACITY_TYPE), ["spot"]);
@@ -398,7 +398,7 @@ async fn launch_keeps_raw_memory_constraints_separate_from_node_capacity() {
     let plan = BatchMatches::new(&pools, usize::MAX)
         .pack(vec![demand(&job)], &AntiAffinity::default())
         .await;
-    let (spec, reserved) = plan.nodes[0].launch(&pools);
+    let (spec, reserved) = plan.nodes[0].to_spec(&pools);
     assert!(
         spec.requirements
             .iter()

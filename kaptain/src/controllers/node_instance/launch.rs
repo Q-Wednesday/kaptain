@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Persist the attempt before submitting Fleet. A replay can only reuse that attempt.
+//! Persist the attempt before submitting a launch request. A replay can only reuse that attempt.
 
 use std::borrow::Cow;
 
@@ -20,15 +20,16 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 use kube::runtime::controller::Action;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::{ATTEMPT, Controller, Error, status, uid};
 use crate::controllers::conditions::{FAILED, LAUNCHED, RELEASED, has_condition};
-use crate::controllers::provisioning::nomination_deadline;
+use crate::controllers::nomination;
 use crate::labels::LABEL_CAPACITY_TYPE;
 use crate::model::instance_type::CapacityType;
 use crate::model::requirements::satisfies;
-use crate::providers::aws::instance::{InstanceError, LaunchAttempt, LaunchFailure};
+use crate::providers::instance::{InstanceProvider, LaunchAttempt, LaunchFailure};
 use crate::runtime::{ErrorPolicy, RETRY_INTERVAL};
 
 // A stale attempt can still be recovered by tags, but never resubmitted indefinitely.
@@ -37,11 +38,11 @@ const REPLAY_WINDOW_SECONDS: i64 = 5 * 60;
 const REJECTION_DELAY_SECONDS: i64 = 3 * 60;
 const NOMINATION_EXPIRED: &str = "NodeInstance nomination expired before launch";
 
-enum Submission<'a> {
+enum Submission<'a, T> {
     Initial(CapacityType),
     Retry(Choice),
     Replay {
-        attempt: &'a LaunchAttempt,
+        attempt: &'a LaunchAttempt<T>,
         preferred: bool,
     },
 }
@@ -54,9 +55,9 @@ pub(super) struct Choice {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
-pub(super) enum Launch {
+pub(super) enum Launch<T> {
     Pending {
-        attempt: LaunchAttempt,
+        attempt: LaunchAttempt<T>,
         preferred: bool,
         started: i64,
         replayed: bool,
@@ -79,8 +80,8 @@ pub(super) enum Launch {
     },
 }
 
-impl Launch {
-    fn attempt(ni: &NodeInstance) -> Result<LaunchAttempt, Error> {
+impl<T: DeserializeOwned> Launch<T> {
+    fn attempt(ni: &NodeInstance) -> Result<LaunchAttempt<T>, Error> {
         match Self::read(ni)? {
             Some(Self::Pending { attempt, .. }) => Ok(attempt),
             _ => Err(Error::Invalid("missing recorded launch attempt")),
@@ -124,7 +125,7 @@ pub(super) fn retry_choice(
     current: CapacityType,
     reason: LaunchFailure,
 ) -> Option<Choice> {
-    // Dropping only a capacity preference would repeat the same Fleet request.
+    // Dropping only a capacity preference would repeat the same launch request.
     let has_placement_preference = ni
         .spec
         .preferred_requirements
@@ -149,7 +150,7 @@ pub(super) fn can_replay(started: i64, now: i64, replayed: bool) -> bool {
             .contains(&now.saturating_sub(started))
 }
 
-impl Controller {
+impl<P: InstanceProvider> Controller<P> {
     pub(super) async fn apply(&self, ni: &NodeInstance) -> Result<Action, Error> {
         if has_condition(ni, RELEASED) {
             if has_condition(ni, FAILED) {
@@ -172,8 +173,8 @@ impl Controller {
 
     async fn advance(&self, ni: &NodeInstance) -> Result<Action, Error> {
         let now = Timestamp::now().as_second();
-        let launch = Launch::read(ni)?;
-        // No Fleet request is outstanding before the first attempt or after a
+        let launch = Launch::<P::Identity>::read(ni)?;
+        // No launch request is outstanding before the first attempt or after a
         // confirmed rejection. Neither may block a pod indefinitely during planning.
         if matches!(launch, None | Some(Launch::Retry { .. })) {
             if ni.status.as_ref().is_some_and(|s| s.provider_id.is_some()) {
@@ -181,7 +182,7 @@ impl Controller {
                     "providerID already exists without a launch record",
                 ));
             }
-            if now >= nomination_deadline(ni) {
+            if now >= nomination::deadline(ni) {
                 return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
             }
         }
@@ -199,7 +200,12 @@ impl Controller {
                 started,
                 replayed,
             }) => {
-                if let Some(found) = self.provider.get_instance(uid(ni)?, None).await? {
+                if let Some(found) = self
+                    .provider
+                    .get_instance(uid(ni)?, None)
+                    .await
+                    .map_err(Error::instance)?
+                {
                     return self.created(ni.clone(), found).await;
                 }
                 if can_replay(started, now, replayed) {
@@ -212,7 +218,7 @@ impl Controller {
                     )
                     .await
                 } else {
-                    self.waiting(ni, "Waiting for EC2 to confirm the launch")
+                    self.waiting(ni, "Waiting for the provider to confirm the launch")
                         .await
                 }
             }
@@ -230,7 +236,11 @@ impl Controller {
         }
     }
 
-    async fn submit(&self, ni: &NodeInstance, submission: Submission<'_>) -> Result<Action, Error> {
+    async fn submit(
+        &self,
+        ni: &NodeInstance,
+        submission: Submission<'_, P::Identity>,
+    ) -> Result<Action, Error> {
         let (capacity, preferred, number) = match &submission {
             Submission::Initial(capacity) => (*capacity, true, 1),
             Submission::Retry(choice) => (choice.capacity, choice.preferred, 2),
@@ -247,20 +257,23 @@ impl Controller {
         let plan = self
             .provider
             .plan_instance(&request, &template, capacity, number)
-            .await?;
+            .await
+            .map_err(Error::instance)?;
         if let Submission::Replay { attempt, .. } = submission
-            && attempt != plan.attempt()
+            && attempt != &plan.attempt
         {
-            return Err(InstanceError::AttemptChanged.into());
+            return Err(Error::Invalid(
+                "launch parameters differ from the recorded attempt",
+            ));
         }
         let replayed = matches!(submission, Submission::Replay { .. });
         // Planning can outlast the nomination. Replays still own their original reservation.
         let started = Timestamp::now().as_second();
-        if !replayed && started >= nomination_deadline(ni) {
+        if !replayed && started >= nomination::deadline(ni) {
             return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
         }
         let pending = Launch::Pending {
-            attempt: plan.attempt().clone(),
+            attempt: plan.attempt.clone(),
             preferred,
             started,
             replayed,
@@ -279,18 +292,15 @@ impl Controller {
     async fn launch_failed(
         &self,
         ni: NodeInstance,
-        attempt: &LaunchAttempt,
+        attempt: &LaunchAttempt<P::Identity>,
         replayed: bool,
-        error: InstanceError,
+        error: P::Error,
     ) -> Result<Action, Error> {
         let message = error.to_string();
-        // A rejected API call cannot rule out an earlier accepted request.
-        if replayed && !matches!(error, InstanceError::Rejected(_)) {
+        let reason = P::launch_failure(&error, replayed);
+        if reason == LaunchFailure::Unknown {
             return self.waiting(&ni, &message).await;
         }
-        let Some(reason) = error.failure().filter(|r| *r != LaunchFailure::Unknown) else {
-            return self.waiting(&ni, &message).await;
-        };
         let now = Timestamp::now().as_second();
         let outcome = match retry_choice(&ni, attempt.capacity_type, reason) {
             Some(choice) if attempt.number == 1 => Launch::Retry {

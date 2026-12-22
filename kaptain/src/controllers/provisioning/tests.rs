@@ -31,13 +31,13 @@ use kube::{Api, Client, ResourceExt};
 use tokio::sync::{OnceCell, mpsc};
 use tokio::time::{Instant, interval};
 
-use super::node_instance::{Pending, acknowledge, current_nominations};
-use super::{Capacity, PodRequests, Provisioner, batcher, capacity, nomination, place, pod};
+use super::submission::{Pending, acknowledge, current_nominations};
+use super::{Capacity, PodRequests, Provisioner, batcher, capacity, place, pod, selection};
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, LAUNCHED, REGISTERED, STATUS_FALSE, STATUS_TRUE, set_condition,
 };
 use crate::controllers::instance_type::PoolResources;
-use crate::controllers::node_instance::{ATTEMPT, FINALIZER};
+use crate::controllers::nomination::{ATTEMPT, FINALIZER, NOMINATED_PODS};
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::instance_type::InstanceType;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
@@ -102,7 +102,7 @@ fn only_current_unschedulable_pods_survive_batching() {
         writer.apply_watcher_event(&Event::Apply(pod));
     }
     let pods = store.state();
-    let selection = nomination::select(&pods, &[], batch, Timestamp::UNIX_EPOCH);
+    let selection = selection::select(&pods, &[], batch, Timestamp::UNIX_EPOCH);
     assert_eq!(selection.pending.len(), 1);
     assert_eq!(
         selection.pending[0].metadata.name.as_deref(),
@@ -201,7 +201,7 @@ fn competing_nominations_block_creation_but_have_no_unique_reservation() {
     let (instances, mut writer) = reflector::store();
     let pods = pods.state();
     let select = |instances: &[Arc<NodeInstance>]| {
-        let selection = nomination::select(&pods, instances, keys.clone(), Timestamp::UNIX_EPOCH);
+        let selection = selection::select(&pods, instances, keys.clone(), Timestamp::UNIX_EPOCH);
         (
             selection
                 .pending
@@ -225,12 +225,12 @@ fn competing_nominations_block_creation_but_have_no_unique_reservation() {
     let current = instances.state();
     assert_eq!(select(&current), (keys[2..].to_vec(), 2));
     assert_eq!(
-        nomination::reservations(&current, Timestamp::UNIX_EPOCH).reservation(&job),
+        selection::reservations(&current, Timestamp::UNIX_EPOCH).reservation(&job),
         None
     );
     writer.apply_watcher_event(&Event::Delete(node));
     assert_eq!(
-        nomination::reservations(&instances.state(), Timestamp::UNIX_EPOCH).reservation(&job),
+        selection::reservations(&instances.state(), Timestamp::UNIX_EPOCH).reservation(&job),
         Some("worker")
     );
     writer.apply_watcher_event(&Event::Init);
@@ -249,7 +249,7 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     let mut nominated = |node: &NodeInstance, elapsed| {
         let now = Timestamp::from_second(elapsed).unwrap();
         writer.apply_watcher_event(&Event::Apply(node.clone()));
-        nomination::select(&pods.state(), &instances.state(), vec![key.clone()], now).nominated
+        selection::select(&pods.state(), &instances.state(), vec![key.clone()], now).nominated
     };
     assert_eq!(nominated(&node, 0), 1);
     node.status.get_or_insert_default().power_state = Some(PowerState::Unknown);
@@ -350,7 +350,7 @@ async fn registration_keeps_daemon_reservation_until_binding() {
     instance.spec.requests = serde_saphyr::from_str("{cpu: 600m, memory: 1Gi, pods: '2'}").unwrap();
     let instances = [Arc::new(instance)];
     let pods = [Arc::new(job())];
-    let selection = nomination::select(&pods, &instances, vec![], now);
+    let selection = selection::select(&pods, &instances, vec![], now);
     let mut cache = PodRequests::default();
     let before = Capacity::snapshot(&[], &instances, &selection, now, &[], &mut cache).await;
     let free = &before.in_flight["worker"];
@@ -399,7 +399,7 @@ spec:
     let nodes = [worker()];
     let with_agent = [pods[0].clone(), Arc::new(agent)];
     for (snapshot, cpu) in [(pods.as_slice(), 1200), (with_agent.as_slice(), 1150)] {
-        let selection = nomination::select(snapshot, &instances, vec![], now);
+        let selection = selection::select(snapshot, &instances, vec![], now);
         let capacity =
             Capacity::snapshot(&nodes, &instances, &selection, now, &sets, &mut cache).await;
         assert_eq!(capacity.pools, before.pools);
@@ -442,7 +442,7 @@ async fn binding_during_a_batch_charges_the_pod_once_and_refreshes_requests() {
         (resized, (1000, 9)),
         (pods.state(), (1800, 10)),
     ] {
-        let selection = nomination::select(&snapshot, &instances, vec![], now);
+        let selection = selection::select(&snapshot, &instances, vec![], now);
         let capacity =
             Capacity::snapshot(&nodes, &instances, &selection, now, &[], &mut cache).await;
         let free = &capacity.nodes["registered"];
@@ -532,7 +532,7 @@ async fn stopped_and_deleting_instances_hold_quota_until_release() {
         let snapshot = Capacity::snapshot(
             &[],
             &[Arc::new(instance.clone())],
-            &nomination::Selection::default(),
+            &selection::Selection::default(),
             Timestamp::UNIX_EPOCH,
             &[],
             &mut PodRequests::default(),
@@ -573,7 +573,7 @@ spec:
     let api = unschedulable("api");
     let pods = [Arc::new(resident)];
     let now = Timestamp::UNIX_EPOCH;
-    let selection = nomination::select(&pods, &[], vec![], now);
+    let selection = selection::select(&pods, &[], vec![], now);
     let mut capacity = Capacity::snapshot(
         &nodes,
         &[],
@@ -723,7 +723,7 @@ async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows
     let next = format!("default/{}", plans[16].pods[0].name_any());
     assert_eq!(provisioner.pending.len(), 16);
     assert!(provisioner.pending.values().any(|p| matches!(p,
-        Pending::Created(ni, _) if ni.annotations()[nomination::NOMINATED_PODS] == next
+        Pending::Created(ni, _) if ni.annotations()[NOMINATED_PODS] == next
     )));
 }
 
