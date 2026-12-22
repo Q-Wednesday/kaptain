@@ -32,6 +32,9 @@ pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
     type Identity: Clone + Eq + Serialize + DeserializeOwned + Send + Sync;
     type Error: Error + Send + Sync + 'static;
 
+    /// Serialize the template spec with sensitive inputs redacted.
+    fn template_snapshot(template: &Self::Template) -> String;
+
     /// A replay must reproduce the recorded request independently of current shortages.
     fn plan_instance(
         &self,

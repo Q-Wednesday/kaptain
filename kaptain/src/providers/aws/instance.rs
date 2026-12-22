@@ -179,6 +179,15 @@ impl InstanceProvider for AWSProvider {
         error.failure().unwrap_or(LaunchFailure::Unknown)
     }
 
+    fn template_snapshot(template: &AWSNodeTemplate) -> String {
+        let mut spec = template.spec.clone();
+        spec.user_data = spec.user_data.map(|script| {
+            let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(script));
+            format!("sha256:{digest}")
+        });
+        serde_json::to_string(&spec).expect("serializable AWSNodeTemplate spec")
+    }
+
     async fn plan_instance(
         &self,
         instance: &NodeInstance,
