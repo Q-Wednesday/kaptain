@@ -1,102 +1,68 @@
-# Kaptain Rust Project Standards
+# Kaptain Rust standards
 
-## Rust style and naming
+## Style and naming
 
-### Formatting
-
-All Rust code must be formatted with `rustfmt` and pass Clippy without warnings.
-
-### Imports
-
-Imports should appear in the following order, with a blank line between groups.
-
-1. Standard library
-2. External crates
-3. Local modules
-
-Production code should use explicit imports. Test modules may use `use super::*`.
-
-### Naming conventions
-
-- Cargo packages use `kebab-case`, as in `kaptain-api`. The corresponding
-  crate name in Rust is `kaptain_api`.
-- Modules, files, functions, and variables use `snake_case`.
-- Types, traits, and enum variants use `UpperCamelCase`.
-- Constants and statics use `SCREAMING_SNAKE_CASE`.
-
-Type names retain established cloud provider acronyms in uppercase, as in
-`AWSProvider` and `AWSNodeTemplate`. Names should include units when the type
-alone leaves them unclear, as in `memory_mib` and `elapsed_ms`.
-
-### Control flow
-
-Functions should use early returns or `let ... else` when doing so reduces
-nesting and makes the main execution path easier to follow.
+- Format with `rustfmt` and keep Clippy warning-free.
+- Group imports by standard library, external crates, then local modules.
+  Leave a blank line between groups. Use explicit imports in production
+  code. Tests may use `use super::*`.
+- Use `kebab-case` for Cargo packages (`kaptain-api`) and `snake_case` for
+  crate names (`kaptain_api`), modules, files, functions, and variables.
+- Use `UpperCamelCase` for types, traits, and enum variants. Preserve cloud
+  acronyms such as `AWS` in `AWSProvider`. Use `SCREAMING_SNAKE_CASE` for constants
+  and statics.
+- Include units when the type leaves them unclear, as in `memory_mib` or `elapsed_ms`.
+- Prefer early returns or `let ... else` when they reduce nesting.
 
 ## Module layout
 
-- Use `name.rs` for a module and `name/` for its children. For example,
-  [provisioning.rs](../kaptain/src/controllers/provisioning.rs) coordinates
-  a batch and [provisioning/capacity.rs](../kaptain/src/controllers/provisioning/capacity.rs)
-  accounts for available capacity.
-- Keep helpers and constants in the module that owns them. Move shared
-  definitions to the nearest common parent when a second caller needs them.
-- Keep implementation details private. Expose only the entry points a caller
-  needs, using `pub(super)` or `pub(crate)` for internal interfaces.
+- Put a module in `name.rs` and its children in `name/`.
+- Declare `#[cfg(test)] mod tests;` in the owning module and place unit tests
+  in a separate file, as in [config/tests.rs](../kaptain/src/config/tests.rs).
+  Put integration tests in the package's `tests/` directory.
+- Keep helpers and constants private to their owner. When modules share them,
+  use the nearest common parent and the narrowest visibility that works
+  (`pub(super)` or `pub(crate)`).
 
-## Component boundaries
+## Cloud providers
 
-### Cloud providers
+Keep SDK calls, resource discovery, and provider ID handling in the provider.
+Reuse the NodePool, provisioning, and NodeInstance controllers across clouds.
 
-Keep cloud SDK calls and resource discovery in provider-specific code.
-Reuse the shared NodePool, provisioning, and NodeInstance controllers across providers.
+| Trait | Implement on | Responsibility |
+| --- | --- | --- |
+| [`NodeTemplate`](../kaptain/src/controllers/node_template.rs) | Template CR | Expose status conditions. |
+| [`InstanceCatalog`](../kaptain/src/controllers/instance_type.rs) | Provider | Set `Template` to the template CR type and resolve it into [`InstanceType`](../kaptain/src/model/instance_type.rs) candidates. |
+| [`InstanceProvider`](../kaptain/src/providers/instance.rs) | Provider | Plan, create, look up, and terminate instances. |
 
-- Implement [`NodeTemplate`](../kaptain/src/controllers/node_template.rs) on
-  the provider's template CR to expose its status conditions.
-- Implement [`InstanceCatalog`](../kaptain/src/controllers/instance_type.rs)
-  on the provider. Set `InstanceCatalog::Template` to that CR type and resolve
-  each template into shared [`InstanceType`](../kaptain/src/model/instance_type.rs)
-  candidates.
-- Implement [`InstanceProvider`](../kaptain/src/providers/instance.rs) for
-  instance creation, lookup, and termination. Keep provider IDs and SDK
-  request details in the provider. The NodeInstance controller owns retries,
-  registration, draining, and finalization.
+`CandidateResolver` handles pool eligibility, limits, and DaemonSet overhead.
+The NodeInstance controller owns retries, registration, draining, and finalization.
 
-Keep pool eligibility, limits, and DaemonSet overhead in the shared
-`CandidateResolver` so each provider uses the same scheduling rules.
+## Kubernetes APIs and status
 
-## Kubernetes APIs
-
-- Define each resource, its spec, status, and resource-specific types in one
-  [versioned module](../crates/kaptain-api/src/v1alpha1). Re-export the resource
-  and spec from [v1alpha1.rs](../crates/kaptain-api/src/v1alpha1.rs).
-  Keep shared types such as `ResourceRef` in `common.rs`.
-- Derive `CustomResource` and `KubeSchema` on the spec. Declare validation
-  in Rust and [regenerate the CRDs](development.md#crd-manifests). Use
-  `camelCase` on the wire and explicit renames for Kubernetes spellings
+- Use [one module per resource](../crates/kaptain-api/src/v1alpha1) for its
+  spec, status, and supporting types. Put shared types in `common.rs` and
+  re-export each resource and spec from [v1alpha1.rs](../crates/kaptain-api/src/v1alpha1.rs).
+- Derive `CustomResource` and `KubeSchema` on the spec. Define validation in Rust.
+  Serialize fields as `camelCase` with explicit renames for Kubernetes spellings
   such as [`providerID`](../crates/kaptain-api/src/v1alpha1/node_instance.rs).
-- Update conditions by type with the [condition helpers](../kaptain/src/controllers/conditions.rs).
-  Set `observedGeneration` to the generation evaluated. Preserve
-  `lastTransitionTime` when only the reason, message, or generation changes.
-  Skip status writes when nothing changed.
+- Use the [condition helpers](../kaptain/src/controllers/conditions.rs) to
+  update each condition by type. Set `observedGeneration` to the generation
+  evaluated. Change `lastTransitionTime` only when the condition's status
+  changes. Skip writes when the resource status is unchanged.
 
-## Error handling and logging
+## Errors and logging
 
-- Use `thiserror` for errors callers need to distinguish. Add context at the
-  failing operation and preserve the source with `#[source]` or `#[from]`,
-  as in [ConfigError](../kaptain/src/config.rs).
-- Log with `tracing` at the point that decides how to handle a failure. Use
-  structured fields for resource names and errors. Avoid logging the same
-  error at every layer or including credentials and raw request bodies.
+- Use `thiserror` when callers need to distinguish failures. Add operation
+  context and preserve the cause with `#[source]` or `#[from]`, as in
+  [`ConfigError`](../kaptain/src/config.rs).
+- Log failures once where they are handled. Use structured `tracing` fields
+  for resource names and errors. Omit credentials and raw request bodies.
 
 ## Testing
 
-- Put unit tests in a separate file such as [config/tests.rs](../kaptain/src/config/tests.rs)
-  and declare `#[cfg(test)] mod tests;` in the owning module. Use a package's
-  `tests/` directory for tests of its public interface.
-- Test observable behavior and regressions. For a controller, useful cases
-  include recovery after a failed lookup and an unchanged status on retry.
-  Check error codes and causes without matching full SDK messages.
-- Cover public schema guarantees in [api_schema.rs](../crates/kaptain-api/tests/api_schema.rs).
-  Avoid repeating those assertions in controller tests. Keep tests that need
-  live credentials [opt-in](development.md#checks-and-tests).
+- Test observable behavior and regressions. Useful controller cases include
+  recovery after a failed lookup and stable status on retry.
+- Check error codes and causes without matching full SDK messages.
+- Test schema guarantees once in [api_schema.rs](../crates/kaptain-api/tests/api_schema.rs).
+  Keep [tests requiring credentials](development.md#checks-and-tests) opt-in.
