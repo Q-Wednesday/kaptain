@@ -89,6 +89,45 @@ fn launched() -> NodeInstance {
     ni
 }
 
+#[tokio::test]
+async fn drift_tracks_template_ref_changes_without_affecting_readiness() {
+    use kaptain_api::v1alpha1::NodePool;
+    use kube::Resource;
+
+    use super::drift;
+    use crate::controllers::conditions::{
+        DRIFTED, NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE, STATUS_UNKNOWN, TEMPLATE_REF_CHANGED,
+        condition_status, set_ready,
+    };
+    use crate::controllers::tests::synced;
+
+    let mut pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
+    pool.metadata.uid = Some("pool".into());
+    let mut ni = worker();
+    ni.owner_references_mut()
+        .push(pool.controller_owner_ref(&()).unwrap());
+    let now = Time(Timestamp::UNIX_EPOCH);
+    let mut conditions = Vec::new();
+    set_ready(&mut conditions, STATUS_TRUE, String::new(), 1, &now);
+
+    for (uid, name, state, reason) in [
+        ("pool", "new", STATUS_TRUE, TEMPLATE_REF_CHANGED),
+        ("pool", "default", STATUS_FALSE, NO_DRIFT_DETECTED),
+        ("other", "default", STATUS_UNKNOWN, NODE_POOL_UNAVAILABLE),
+    ] {
+        pool.metadata.uid = Some(uid.into());
+        pool.spec.template_ref.name = name.into();
+        drift::update(&ni, &synced([pool.clone()]), &mut conditions);
+        let condition = current_condition(&conditions, DRIFTED, Some(1)).unwrap();
+        assert_eq!(condition.status, state);
+        assert_eq!(condition.reason, reason);
+        assert_eq!(condition_status(&conditions, READY, Some(1)), STATUS_TRUE);
+    }
+    let previous = conditions.clone();
+    drift::update(&ni, &synced([pool]), &mut conditions);
+    assert_eq!(conditions, previous);
+}
+
 #[test]
 fn registration_deadline_survives_reconciliation_and_keeps_ec2_cleanup() {
     let mut ni = launched();
