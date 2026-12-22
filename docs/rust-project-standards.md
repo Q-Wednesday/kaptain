@@ -42,7 +42,7 @@ TODO
 ### Cloud providers
 
 Keep cloud SDK calls and resource discovery in provider-specific code.
-Reuse the shared NodePool and provisioning controllers across providers.
+Reuse the shared NodePool, provisioning, and NodeInstance controllers across providers.
 
 - Implement [`NodeTemplate`](../kaptain/src/controllers/node_template.rs) on
   the provider's template CR to expose its status conditions.
@@ -50,6 +50,10 @@ Reuse the shared NodePool and provisioning controllers across providers.
   on the provider. Set `InstanceCatalog::Template` to that CR type and resolve
   each template into shared [`InstanceType`](../kaptain/src/model/instance_type.rs)
   candidates.
+- Implement [`InstanceProvider`](../kaptain/src/providers/instance.rs) for
+  instance creation, lookup, and termination. Keep provider IDs and SDK
+  request details in the provider. The NodeInstance controller owns retries,
+  registration, draining, and finalization.
 
 Keep pool eligibility, limits, and DaemonSet overhead in the shared
 `CandidateResolver` so each provider uses the same scheduling rules.

@@ -23,20 +23,7 @@ use thiserror::Error;
 
 use super::super::launch_template::LaunchTemplateError;
 use super::super::{error_code, sdk_error_message};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LaunchFailure {
-    Capacity,
-    SubnetFull,
-    TemplateNotFound,
-    AccessDenied,
-    Throttled,
-    QuotaExceeded,
-    InvalidRequest,
-    /// Fleet returned no instances but the override failures have no single known cause.
-    Rejected,
-    Unknown,
-}
+use crate::providers::instance::LaunchFailure;
 
 impl LaunchFailure {
     pub(super) fn from_code(code: Option<&str>) -> Self {

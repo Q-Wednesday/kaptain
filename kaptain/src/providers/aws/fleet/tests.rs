@@ -22,6 +22,7 @@ use super::super::instance::NODE_INSTANCE_TAG;
 use super::super::launch_template::tests::cached_templates;
 use super::*;
 use crate::labels::LABEL_NODE_POOL;
+use crate::providers::instance::InstanceProvider;
 
 #[tokio::test]
 async fn one_target_keeps_only_real_type_zone_pairs() {
@@ -37,7 +38,7 @@ async fn one_target_keeps_only_real_type_zone_pairs() {
         .plan_instance(&ni, &template, capacity, 1)
         .await
         .unwrap()
-        .into_request()
+        .request
         .build()
         .unwrap();
     assert_eq!(request.r#type(), Some(&FleetType::Instant));
@@ -86,7 +87,7 @@ async fn spot_keeps_both_template_groups_in_the_required_zone() {
         .plan_instance(&ni, &template, capacity, 2)
         .await
         .unwrap()
-        .into_request()
+        .request
         .build()
         .unwrap();
     assert_eq!(
@@ -128,7 +129,7 @@ fn instance_id_takes_precedence_over_failed_overrides() {
     let output = CreateFleetOutput::builder().errors(error);
     let capacity = CapacityType::OnDemand;
     assert!(matches!(
-        EC2Instance::from_fleet(output.clone().build(), capacity),
+        CloudInstance::from_fleet(output.clone().build(), capacity),
         Err(InstanceError::Rejected(errors)) if errors.len() == 1
     ));
 
@@ -147,7 +148,7 @@ fn instance_id_takes_precedence_over_failed_overrides() {
         .instances(CreateFleetInstance::builder().instance_ids("").build())
         .instances(instance)
         .build();
-    let launched = EC2Instance::from_fleet(mixed, capacity).unwrap();
+    let launched = CloudInstance::from_fleet(mixed, capacity).unwrap();
     assert_eq!(launched.id, "i-demo");
     assert_eq!(launched.zone.as_deref(), Some("us-east-1b"));
 }
@@ -156,7 +157,7 @@ fn instance_id_takes_precedence_over_failed_overrides() {
 fn multiple_instances_are_not_an_unknown_outcome() {
     let capacity = CapacityType::OnDemand;
     assert!(matches!(
-        EC2Instance::from_fleet(CreateFleetOutput::builder().build(), capacity),
+        CloudInstance::from_fleet(CreateFleetOutput::builder().build(), capacity),
         Err(InstanceError::Unknown)
     ));
     let multiple = CreateFleetInstance::builder()
@@ -165,7 +166,7 @@ fn multiple_instances_are_not_an_unknown_outcome() {
         .build();
     let output = CreateFleetOutput::builder().instances(multiple).build();
     assert!(matches!(
-        EC2Instance::from_fleet(output, capacity),
+        CloudInstance::from_fleet(output, capacity),
         Err(InstanceError::Multiple)
     ));
 }

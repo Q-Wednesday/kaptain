@@ -29,9 +29,9 @@ use kube::runtime::reflector::{ObjectRef, Store};
 use kube::{Api, Resource, ResourceExt};
 use tokio::time::{Instant, timeout};
 
-use super::nomination::{self, NOMINATED_PODS};
 use super::{Provisioner, capacity, pod};
 use crate::controllers::instance_type::PoolResources;
+use crate::controllers::nomination::{self, NOMINATED_PODS};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::runtime::{Changes, SharedStore};
 use crate::scheduling::{PlannedNode, PoolView};
@@ -328,7 +328,7 @@ fn build(
     let pool = pools[plan.pool].pool;
     let pool_name = pool.name_any();
     let name = instance_name(&pool_name, &nominations, exists);
-    let (spec, planned_capacity) = plan.launch(pools);
+    let (spec, planned_capacity) = plan.to_spec(pools);
     let mut instance = NodeInstance::new(&name, spec);
     if let Some(node) = &pool.spec.node {
         let mut labels = node.labels.clone();

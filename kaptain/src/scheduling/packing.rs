@@ -14,8 +14,8 @@
 
 //! Pack unplaced pods into batch-local node plans. IDs stay paired with their pool snapshot.
 
-mod launch;
 mod quota;
+mod spec;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, hash_map::Entry};

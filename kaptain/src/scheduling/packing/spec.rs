@@ -35,37 +35,37 @@ const MAX_VALUES: usize = 100;
 // Instance type names by (zone, capacity type), all with the same DaemonSet overhead.
 type Availability<'a> = BTreeMap<(&'a str, &'static str), BTreeSet<&'a str>>;
 
-pub(super) struct LaunchOptions {
+pub(super) struct SpecOptions {
     requirements: Vec<Requirement>,
     overhead: Allocatable,
     planned_capacity: ResourceList,
 }
 
 impl PlannedNode<'_> {
-    pub(crate) fn launch(&self, pools: &[PoolView<'_>]) -> (NodeInstanceSpec, &ResourceList) {
+    pub(crate) fn to_spec(&self, pools: &[PoolView<'_>]) -> (NodeInstanceSpec, &ResourceList) {
         let pool = pools[self.pool];
         // Replicas share the same options, but each node has its own workload sum.
-        let launch = self
+        let options = self
             .options
-            .launch
-            .get_or_init(|| LaunchOptions::new(pool, &self.options));
-        let mut total = launch.overhead.clone();
+            .spec
+            .get_or_init(|| SpecOptions::new(pool, &self.options));
+        let mut total = options.overhead.clone();
         self.requests.add_to(&mut total);
         let requests = resource_list(total);
         let node = pool.pool.spec.node.as_ref();
         let spec = NodeInstanceSpec {
             template_ref: pool.pool.spec.template_ref.clone(),
-            requirements: launch.requirements.clone(),
+            requirements: options.requirements.clone(),
             preferred_requirements: Vec::new(),
             requests,
             taints: node.map(|n| n.taints.clone()).unwrap_or_default(),
             startup_taints: node.map(|n| n.startup_taints.clone()).unwrap_or_default(),
         };
-        (spec, &launch.planned_capacity)
+        (spec, &options.planned_capacity)
     }
 }
 
-impl LaunchOptions {
+impl SpecOptions {
     fn new(pool: PoolView<'_>, options: &Options) -> Self {
         let first = Self::cheapest_offering(pool, &options.ids);
         let overhead = pool

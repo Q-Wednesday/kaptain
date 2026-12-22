@@ -27,10 +27,11 @@ use kaptain_api::v1alpha1::node_instance::PowerState;
 use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 
-use super::nomination::{Selection, active_until};
 use super::pod;
+use super::selection::Selection;
 use crate::controllers::conditions::{FAILED, RELEASED, has_condition, ready_status};
 use crate::controllers::instance_type::PoolResources;
+use crate::controllers::nomination::active_until;
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::node::provider_id;
 use crate::model::pod::completed;

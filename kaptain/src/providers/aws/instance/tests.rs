@@ -31,13 +31,14 @@ async fn replay_requires_the_recorded_fleet_parameters() {
         .plan_instance(&ni, &template, capacity, 1)
         .await
         .unwrap();
-    let record = serde_json::to_string(plan.attempt()).unwrap();
-    let recorded: LaunchAttempt = serde_json::from_str(&record).unwrap();
+    let record = serde_json::to_value(&plan.attempt).unwrap();
+    assert_eq!(record["clientToken"], "ni-uid-1");
+    let recorded: LaunchAttempt<FleetIdentity> = serde_json::from_value(record).unwrap();
     let replay = provider
         .plan_instance(&ni, &template, capacity, 1)
         .await
         .unwrap();
-    assert_eq!(replay.attempt(), &recorded);
+    assert_eq!(replay.attempt, recorded);
 
     template.status.as_mut().unwrap().subnets[1].id = "subnet-new".into();
     let changed = provider
@@ -58,7 +59,10 @@ fn only_explicit_capacity_failures_allow_fallback() {
         failure(error_code::UNFULFILLABLE_CAPACITY),
     ];
     let rejected = InstanceError::Rejected(errors);
-    assert_eq!(rejected.failure(), Some(LaunchFailure::Capacity));
+    assert_eq!(
+        AWSProvider::launch_failure(&rejected, true),
+        LaunchFailure::Capacity
+    );
 
     let mixed = InstanceError::Rejected(vec![
         failure(error_code::INSUFFICIENT_INSTANCE_CAPACITY),
@@ -67,8 +71,8 @@ fn only_explicit_capacity_failures_allow_fallback() {
     assert_eq!(mixed.failure(), Some(LaunchFailure::Rejected));
     let timeout = SdkError::timeout_error(std::io::Error::other("lost response"));
     assert_eq!(
-        InstanceError::Create(Box::new(timeout)).failure(),
-        Some(LaunchFailure::Unknown)
+        AWSProvider::launch_failure(&InstanceError::Create(Box::new(timeout)), false),
+        LaunchFailure::Unknown
     );
 }
 
@@ -87,11 +91,11 @@ fn lookup_requires_both_ownership_tags_even_by_id() {
         .build();
     for (cluster, uid) in [("other", "ni-uid"), ("demo", "other")] {
         assert!(matches!(
-            EC2Instance::from_ec2(instance.clone(), cluster, uid, Some("i-demo")),
+            CloudInstance::from_ec2(instance.clone(), cluster, uid, Some("i-demo")),
             Err(InstanceError::Ownership(_))
         ));
     }
-    assert!(EC2Instance::from_ec2(instance, "demo", "ni-uid", Some("i-demo")).is_ok());
+    assert!(CloudInstance::from_ec2(instance, "demo", "ni-uid", Some("i-demo")).is_ok());
 }
 
 #[tokio::test]
@@ -103,7 +107,7 @@ async fn mixed_errors_only_invalidate_the_missing_template() {
         .plan_instance(&ni, &template, capacity, 1)
         .await
         .unwrap();
-    let attempt = plan.attempt();
+    let attempt = &plan.attempt.identity;
     let ids = attempt.template_ids();
     assert_eq!(ids.len(), 2);
     let missing = FleetLaunchTemplateSpecification::builder()

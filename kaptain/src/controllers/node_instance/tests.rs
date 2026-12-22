@@ -44,7 +44,8 @@ use crate::controllers::conditions::{
 };
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_REGISTERED, LABEL_ZONE};
 use crate::model::instance_type::CapacityType::{OnDemand, Spot};
-use crate::providers::aws::instance::LaunchFailure::{Capacity, Throttled, Unknown};
+use crate::providers::aws::AWSProvider;
+use crate::providers::instance::LaunchFailure::{Capacity, Throttled, Unknown};
 use crate::runtime::SharedStore;
 
 fn worker() -> NodeInstance {
@@ -85,7 +86,7 @@ fn registration_deadline_survives_reconciliation_and_keeps_ec2_cleanup() {
     assert_eq!(condition.status, STATUS_FALSE);
     ni.status = Some(updated);
     assert!(
-        matches!(cleanup_target(&ni).unwrap(), Cleanup::Instance { id, observed: true } if id == "i-test")
+        matches!(cleanup_target::<AWSProvider>(&ni).unwrap(), Cleanup::Instance { id, observed: true } if id == "i-test")
     );
 }
 
@@ -411,7 +412,7 @@ async fn released_launch_reports_failure_and_deletes_only_the_failed_instance() 
         r#"{"state":"created","id":"i-test"}"#.into(),
     );
     assert!(matches!(
-        cleanup_target(&ni).unwrap(),
+        cleanup_target::<AWSProvider>(&ni).unwrap(),
         Cleanup::Instance {
             observed: false,
             ..
@@ -423,7 +424,10 @@ async fn released_launch_reports_failure_and_deletes_only_the_failed_instance() 
         "terminated".into(),
     ));
     assert!(has_condition(&ni, FAILED));
-    assert!(matches!(cleanup_target(&ni).unwrap(), Cleanup::Released));
+    assert!(matches!(
+        cleanup_target::<AWSProvider>(&ni).unwrap(),
+        Cleanup::Released
+    ));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let service = tower::service_fn(move |request: http::Request<Body>| {

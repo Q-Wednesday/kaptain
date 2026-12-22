@@ -43,6 +43,7 @@ use crate::model::node::{
     TAINT_UNREGISTERED, TAINT_UNSCHEDULABLE,
 };
 use crate::model::resources::units;
+use crate::providers::instance::InstanceProvider;
 use crate::runtime::RETRY_INTERVAL;
 
 pub(super) enum Registration<'a> {
@@ -77,7 +78,7 @@ pub(super) fn registration<'a>(
                 Matched { node, blocker }
             })
         }
-        // Once registered, a missing or ambiguous Node must never trigger EC2 cleanup.
+        // Once registered, a missing or ambiguous Node must never trigger instance cleanup.
         _ if expired => Some(InitializationTimedOut),
         _ if has_condition(ni, REGISTERED) => None,
         [] => {
@@ -94,7 +95,7 @@ pub(super) fn registration<'a>(
     }
 }
 
-impl Controller {
+impl<P: InstanceProvider> Controller<P> {
     pub(super) async fn reconcile_node(&self, ni: &NodeInstance) -> Result<Action, Error> {
         let id = ni
             .status
@@ -143,7 +144,7 @@ impl Controller {
                 {
                     return Ok(Action::requeue(RETRY_INTERVAL));
                 }
-                // Never set Released here. The finalizer still owns a live EC2 instance.
+                // Never set Released here. The finalizer still owns a live instance.
                 return status::delete_failed(&self.api, &self.events, ni, REGISTERED).await;
             }
             Matched { node, blocker } => {
@@ -172,9 +173,8 @@ impl Controller {
             .ok_or(Error::Invalid("missing launched instance type"))?;
         let labels = self
             .provider
-            .instance_types()
+            .registration_labels(machine)
             .await
-            .and_then(|catalog| catalog.registration_labels(machine))
             .ok_or(Error::Invalid("launched instance type is unavailable"))?;
         if let Some(patch) = registration_patch(ni, node, labels, initialized) {
             self.patch_node(node, patch).await?;

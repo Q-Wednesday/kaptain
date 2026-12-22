@@ -23,10 +23,11 @@ use aws_sdk_ec2::types::{
 };
 use kaptain_api::v1alpha1::node_instance::PowerState;
 
-use super::instance::{EC2Instance, InstanceError};
+use super::instance::InstanceError;
 use super::launch_template::PreparedTemplates;
 use super::tag_specification;
 use crate::model::instance_type::CapacityType;
+use crate::providers::instance::CloudInstance;
 
 impl PreparedTemplates {
     pub(super) fn into_fleet(
@@ -60,7 +61,7 @@ impl PreparedTemplates {
     }
 }
 
-impl EC2Instance {
+impl CloudInstance {
     pub(super) fn from_fleet(
         output: CreateFleetOutput,
         capacity: CapacityType,

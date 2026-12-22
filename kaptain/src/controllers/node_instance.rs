@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
-use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kaptain_api::v1alpha1::NodeInstance;
 use kube::api::{Patch, PatchParams, PostParams};
 use kube::runtime::controller::Action;
 use kube::runtime::events::Recorder;
@@ -37,14 +37,12 @@ use thiserror::Error;
 use self::launch::Launch;
 use self::nodes::{LiveList, Registrations};
 use super::conditions::{RELEASED, has_condition};
-use crate::providers::aws::AWSProvider;
-use crate::providers::aws::instance::{InstanceError, Termination};
+use super::node_template::NodeTemplate;
+use super::nomination::{ATTEMPT, FINALIZER};
+use crate::providers::instance::{InstanceProvider, Termination};
 use crate::runtime::{ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler, SharedStore};
 
-pub(super) const FINALIZER: &str = "kaptain.sh/nodeinstance";
-pub(super) const ATTEMPT: &str = "kaptain.sh/launch-attempt";
-
-struct Controller {
+struct Controller<P: InstanceProvider> {
     api: Api<NodeInstance>,
     node_api: Api<Node>,
     pod_api: Api<Pod>,
@@ -52,8 +50,8 @@ struct Controller {
     attachments: LiveList,
     registrations: Arc<Registrations>,
     events: Recorder,
-    templates: SharedStore<AWSNodeTemplate>,
-    provider: Arc<AWSProvider>,
+    templates: SharedStore<P::Template>,
+    provider: Arc<P>,
 }
 
 #[derive(Debug, Error)]
@@ -61,22 +59,28 @@ enum Error {
     #[error(transparent)]
     Kubernetes(#[from] kube::Error),
     #[error(transparent)]
-    Instance(#[from] InstanceError),
+    Instance(Box<dyn std::error::Error + Send + Sync>),
     #[error("invalid launch record: {0}")]
     Record(#[from] serde_json::Error),
     #[error("{0}")]
     Invalid(&'static str),
     #[error("waiting for node drain")]
     Draining,
-    #[error("waiting for EC2 to confirm termination")]
+    #[error("waiting for the provider to confirm termination")]
     Terminating,
 }
 
-pub(super) fn register(
+impl Error {
+    fn instance(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Instance(Box::new(error))
+    }
+}
+
+pub(super) fn register<P: InstanceProvider<Template: NodeTemplate>>(
     manager: &mut Manager,
     client: Client,
-    template_api: &Api<AWSNodeTemplate>,
-    provider: Arc<AWSProvider>,
+    template_api: &Api<P::Template>,
+    provider: Arc<P>,
 ) {
     let node_api = Api::all(client.clone());
     let registrations = Arc::new(Registrations::new(manager.store(&node_api)));
@@ -106,7 +110,7 @@ fn uid(ni: &NodeInstance) -> Result<&str, Error> {
         .ok_or(Error::Invalid("missing NodeInstance UID"))
 }
 
-impl Reconciler for Controller {
+impl<P: InstanceProvider> Reconciler for Controller<P> {
     type Resource = NodeInstance;
     type Error = FinalizerError<Error>;
 
@@ -115,7 +119,7 @@ impl Reconciler for Controller {
     }
 
     fn should_enqueue(ni: &NodeInstance) -> bool {
-        ni.spec.template_ref.kind == AWSNodeTemplate::kind(&())
+        ni.spec.template_ref.kind == P::Template::kind(&())
     }
 
     async fn reconcile(&self, ni: Arc<NodeInstance>) -> Result<Action, Self::Error> {
@@ -165,7 +169,7 @@ fn versioned_patch(node: &Node, mut patch: Value) -> Result<Value, Error> {
     Ok(patch)
 }
 
-impl Controller {
+impl<P: InstanceProvider> Controller<P> {
     async fn patch_node(&self, node: &Node, changes: Value) -> Result<(), Error> {
         let patch = Patch::Merge(versioned_patch(node, changes)?);
         self.node_api
@@ -174,16 +178,20 @@ impl Controller {
         Ok(())
     }
 
-    async fn template(&self, ni: &NodeInstance) -> Result<Arc<AWSNodeTemplate>, Error> {
+    async fn template(&self, ni: &NodeInstance) -> Result<Arc<P::Template>, Error> {
         self.templates
             .get(&ObjectRef::new(&ni.spec.template_ref.name))
             .await
-            .map_err(|_| Error::Invalid("AWSNodeTemplate cache is unavailable"))?
-            .ok_or(Error::Invalid("AWSNodeTemplate not found"))
+            .map_err(|_| Error::Invalid("NodeTemplate cache is unavailable"))?
+            .ok_or(Error::Invalid("NodeTemplate not found"))
     }
 
     // Keep resourceVersion: only the winner can submit the recorded attempt.
-    async fn record(&self, mut ni: NodeInstance, launch: &Launch) -> Result<NodeInstance, Error> {
+    async fn record(
+        &self,
+        mut ni: NodeInstance,
+        launch: &Launch<P::Identity>,
+    ) -> Result<NodeInstance, Error> {
         ni.annotations_mut()
             .insert(ATTEMPT.into(), serde_json::to_string(launch)?);
         Ok(self
@@ -194,14 +202,15 @@ impl Controller {
 
     async fn cleanup(&self, ni: &NodeInstance) -> Result<Action, Error> {
         self.registrations.remove(ni);
-        let (id, observed) = match cleanup_target(ni)? {
+        let (id, observed) = match cleanup_target::<P>(ni)? {
             Cleanup::Released => return Ok(Action::await_change()),
             Cleanup::Pending => {
                 // One empty lookup cannot disprove a launch.
                 let instance = self
                     .provider
                     .get_instance(uid(ni)?, None)
-                    .await?
+                    .await
+                    .map_err(Error::instance)?
                     .ok_or(Error::Terminating)?;
                 self.record(ni.clone(), &Launch::Terminating { id: instance.id })
                     .await?;
@@ -210,14 +219,19 @@ impl Controller {
             Cleanup::Instance { id, observed } => (id, observed),
         };
         let node = self.drain_node(ni).await?;
-        match self.provider.terminate_instance(uid(ni)?, &id).await? {
+        match self
+            .provider
+            .terminate_instance(uid(ni)?, &id)
+            .await
+            .map_err(Error::instance)?
+        {
             Termination::InProgress => {
                 if !observed {
                     self.record(ni.clone(), &Launch::Terminating { id }).await?;
                 }
                 Err(Error::Terminating)
             }
-            // A Fleet ID may not yet be visible. Only trust absence after we saw it in EC2.
+            // A new instance ID may not be visible until the provider confirms it.
             Termination::NotFound if !observed => Err(Error::Terminating),
             Termination::Terminated | Termination::NotFound => {
                 if let Some(node) = node {
@@ -235,20 +249,18 @@ enum Cleanup {
     Instance { id: String, observed: bool },
 }
 
-fn cleanup_target(ni: &NodeInstance) -> Result<Cleanup, Error> {
+fn cleanup_target<P: InstanceProvider>(ni: &NodeInstance) -> Result<Cleanup, Error> {
     if has_condition(ni, RELEASED) {
         return Ok(Cleanup::Released);
     }
     if let Some(provider_id) = ni.status.as_ref().and_then(|s| s.provider_id.as_deref()) {
-        let (_, id) = provider_id
-            .rsplit_once('/')
-            .ok_or(Error::Invalid("invalid providerID"))?;
+        let id = P::instance_id(provider_id).ok_or(Error::Invalid("invalid providerID"))?;
         return Ok(Cleanup::Instance {
             id: id.to_owned(),
             observed: true,
         });
     }
-    Ok(match Launch::read(ni)? {
+    Ok(match Launch::<P::Identity>::read(ni)? {
         None | Some(Launch::Rejected { .. } | Launch::Retry { .. }) => Cleanup::Released,
         Some(Launch::Pending { .. }) => Cleanup::Pending,
         Some(Launch::Created { id }) => Cleanup::Instance {
