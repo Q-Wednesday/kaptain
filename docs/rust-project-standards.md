@@ -35,7 +35,14 @@ nesting and makes the main execution path easier to follow.
 
 ## Module layout
 
-TODO
+- Use `name.rs` for a module and `name/` for its children. For example,
+  [provisioning.rs](../kaptain/src/controllers/provisioning.rs) coordinates
+  a batch and [provisioning/capacity.rs](../kaptain/src/controllers/provisioning/capacity.rs)
+  accounts for available capacity.
+- Keep helpers and constants in the module that owns them. Move shared
+  definitions to the nearest common parent when a second caller needs them.
+- Keep implementation details private. Expose only the entry points a caller
+  needs, using `pub(super)` or `pub(crate)` for internal interfaces.
 
 ## Component boundaries
 
@@ -60,12 +67,36 @@ Keep pool eligibility, limits, and DaemonSet overhead in the shared
 
 ## Kubernetes APIs
 
-TODO
+- Define each resource, its spec, status, and resource-specific types in one
+  [versioned module](../crates/kaptain-api/src/v1alpha1). Re-export the resource
+  and spec from [v1alpha1.rs](../crates/kaptain-api/src/v1alpha1.rs).
+  Keep shared types such as `ResourceRef` in `common.rs`.
+- Derive `CustomResource` and `KubeSchema` on the spec. Declare validation
+  in Rust and [regenerate the CRDs](development.md#crd-manifests). Use
+  `camelCase` on the wire and explicit renames for Kubernetes spellings
+  such as [`providerID`](../crates/kaptain-api/src/v1alpha1/node_instance.rs).
+- Update conditions by type with the [condition helpers](../kaptain/src/controllers/conditions.rs).
+  Set `observedGeneration` to the generation evaluated. Preserve
+  `lastTransitionTime` when only the reason, message, or generation changes.
+  Skip status writes when nothing changed.
 
 ## Error handling and logging
 
-TODO
+- Use `thiserror` for errors callers need to distinguish. Add context at the
+  failing operation and preserve the source with `#[source]` or `#[from]`,
+  as in [ConfigError](../kaptain/src/config.rs).
+- Log with `tracing` at the point that decides how to handle a failure. Use
+  structured fields for resource names and errors. Avoid logging the same
+  error at every layer or including credentials and raw request bodies.
 
 ## Testing
 
-TODO
+- Put unit tests in a separate file such as [config/tests.rs](../kaptain/src/config/tests.rs)
+  and declare `#[cfg(test)] mod tests;` in the owning module. Use a package's
+  `tests/` directory for tests of its public interface.
+- Test observable behavior and regressions. For a controller, useful cases
+  include recovery after a failed lookup and an unchanged status on retry.
+  Check error codes and causes without matching full SDK messages.
+- Cover public schema guarantees in [api_schema.rs](../crates/kaptain-api/tests/api_schema.rs).
+  Avoid repeating those assertions in controller tests. Keep tests that need
+  live credentials [opt-in](development.md#checks-and-tests).
