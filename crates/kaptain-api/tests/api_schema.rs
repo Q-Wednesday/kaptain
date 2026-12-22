@@ -161,6 +161,31 @@ fn omitted_and_empty_disruption_rules_have_distinct_meanings() {
 }
 
 #[test]
+fn node_pool_status_tracks_each_disruption_start() {
+    let crd = NodePool::crd();
+    let mut value = sample::<NodePool>(POOL);
+    value["status"] = json!({
+        "observedGeneration": 2,
+        "disruptions": [{
+            "providerID": "example:///instance",
+            "reason": "Empty",
+            "startedAt": "2026-01-01T00:00:00Z"
+        }]
+    });
+    assert!(accepts::<NodePoolSpec>(&crd, &value));
+    let pool: NodePool = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(pool.status).unwrap(), value["status"]);
+
+    // A reused instance can be disrupted more than once.
+    let definition = schema(&crd);
+    let records = &definition["properties"]["status"]["properties"]["disruptions"];
+    assert_eq!(
+        records["x-kubernetes-list-map-keys"],
+        json!(["providerID", "startedAt"])
+    );
+}
+
+#[test]
 fn commitments_require_one_nonnull_variant_and_positive_amounts() {
     let crd = AWSCommitment::crd();
     let original = sample::<AWSCommitment>(COMMITMENTS.split("\n---\n").next().unwrap());

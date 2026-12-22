@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
-use kaptain_api::v1alpha1::{NodePool, common::ResourceStatus};
+use kaptain_api::v1alpha1::{NodePool, node_pool::NodePoolStatus};
 use kube::api::PostParams;
 use kube::runtime::controller::Action;
 use kube::runtime::reflector::{ObjectRef, Store};
@@ -104,7 +104,7 @@ enum TemplateResolution<T> {
 async fn resolve_template<T: NodeTemplate>(
     pool: &NodePool,
     template_store: &SharedStore<T>,
-) -> (ResourceStatus, Action) {
+) -> (NodePoolStatus, Action) {
     let template_kind = T::kind(&());
     let reference = &pool.spec.template_ref;
     let name = &reference.name;
