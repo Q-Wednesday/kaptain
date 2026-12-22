@@ -36,15 +36,13 @@ use serde_json::{Value, json};
 use super::launch::{can_replay, retry_choice};
 use super::registration::{Registration, registration, registration_patch};
 use super::termination::{evict_pods, wait_for_volumes};
-use super::{
-    ATTEMPT, Cleanup, Error, FINALIZER, LiveList, Registrations, cleanup_target, status,
-    versioned_patch,
-};
+use super::{ATTEMPT, Cleanup, Error, FINALIZER, LiveList, Registrations, cleanup_target, status};
 use crate::controllers::conditions::{
     FAILED, INITIALIZATION_TIMEOUT, INITIALIZED, LAUNCHED, NODE_NOT_READY, READY, REGISTERED,
     REGISTRATION_TIMEOUT, RESOURCE_NOT_REGISTERED, STARTUP_TAINTS_EXIST, STATUS_FALSE, STATUS_TRUE,
     current_condition, has_condition,
 };
+use crate::controllers::versioned_patch;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_REGISTERED, LABEL_ZONE};
 use crate::model::instance_type::CapacityType::{OnDemand, Spot};
 use crate::providers::aws::AWSProvider;

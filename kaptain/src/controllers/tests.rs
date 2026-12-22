@@ -108,7 +108,7 @@ async fn shared_controllers_watch_the_selected_template_kind() {
     assert!(expected.is_empty(), "missing lists: {expected:?}");
 }
 
-fn synced<K: WatchedResource>(objects: impl IntoIterator<Item = K>) -> SharedStore<K> {
+pub(super) fn synced<K: WatchedResource>(objects: impl IntoIterator<Item = K>) -> SharedStore<K> {
     let (store, mut writer) = reflector::store();
     for obj in objects {
         writer.apply_watcher_event(&Event::InitApply(obj));

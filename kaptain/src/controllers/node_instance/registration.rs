@@ -34,6 +34,7 @@ use crate::controllers::conditions::{
     STARTUP_TAINTS_EXIST, has_condition, ready_status, true_since,
 };
 use crate::controllers::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS};
+use crate::controllers::patch_node;
 use crate::labels::{
     LABEL_CAPACITY_TYPE, LABEL_INITIALIZED, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_REGISTERED,
     LABEL_ZONE,
@@ -121,7 +122,7 @@ impl<P: InstanceProvider> Controller<P> {
             if has_condition(ni, REGISTERED)
                 && let Some(patch) = finalizer_patch(node)
             {
-                self.patch_node(node, patch).await?;
+                patch_node(&self.node_api, node, patch).await?;
                 return Ok(Action::await_change());
             }
         }
@@ -177,7 +178,7 @@ impl<P: InstanceProvider> Controller<P> {
             .await
             .ok_or(Error::Invalid("launched instance type is unavailable"))?;
         if let Some(patch) = registration_patch(ni, node, labels, initialized) {
-            self.patch_node(node, patch).await?;
+            patch_node(&self.node_api, node, patch).await?;
         }
         Ok(())
     }

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use futures_util::{TryStreamExt, stream};
 use http::StatusCode;
-use k8s_openapi::api::core::v1::{Node, Pod, Taint};
+use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::api::{DeleteParams, EvictParams, ListParams, Preconditions};
@@ -28,7 +28,8 @@ use serde_json::json;
 use tokio::time::timeout;
 
 use super::{Controller, Error, FINALIZER, LiveList};
-use crate::model::node::{NO_SCHEDULE, TAINT_DISRUPTING};
+use crate::controllers::patch_node;
+use crate::model::node::{disrupting, disruption_taints};
 use crate::model::pod::{completed, node_local};
 use crate::providers::instance::InstanceProvider;
 
@@ -77,24 +78,12 @@ impl<P: InstanceProvider> Controller<P> {
             .spec
             .as_ref()
             .ok_or(Error::Invalid("missing Node spec"))?;
-        let disrupting = spec
-            .taints
-            .iter()
-            .flatten()
-            .any(|t| t.key == TAINT_DISRUPTING && t.effect == NO_SCHEDULE);
-        if disrupting && spec.unschedulable == Some(true) {
+        if disrupting(node) && spec.unschedulable == Some(true) {
             return Ok(());
         }
-        let mut taints = spec.taints.clone().unwrap_or_default();
-        if !disrupting {
-            taints.push(Taint {
-                key: TAINT_DISRUPTING.into(),
-                effect: NO_SCHEDULE.into(),
-                ..Default::default()
-            });
-        }
+        let taints = disruption_taints(node, true);
         let patch = json!({"spec": {"unschedulable": true, "taints": taints}});
-        self.patch_node(node, patch).await?;
+        patch_node(&self.node_api, node, patch).await?;
         tracing::info!(node = %node.name_any(), "Cordoned node for termination");
         Err(Error::Draining)
     }
@@ -109,7 +98,7 @@ impl<P: InstanceProvider> Controller<P> {
         }
         if node.remove_finalizer(FINALIZER) {
             let patch = json!({"metadata": {"finalizers": node.finalizers()}});
-            self.patch_node(&node, patch).await?;
+            patch_node(&self.node_api, &node, patch).await?;
         }
         Ok(())
     }
