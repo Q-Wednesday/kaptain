@@ -32,12 +32,14 @@ pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
     type Identity: Clone + Eq + Serialize + DeserializeOwned + Send + Sync;
     type Error: Error + Send + Sync + 'static;
 
+    /// A replay must reproduce the recorded request independently of current shortages.
     fn plan_instance(
         &self,
         instance: &NodeInstance,
         template: &Self::Template,
         capacity: CapacityType,
         number: u32,
+        replay: Option<&Self::Identity>,
     ) -> impl Future<Output = Result<LaunchPlan<Self>, Self::Error>> + Send;
 
     fn create_instance(

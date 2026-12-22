@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_sdk_ec2::primitives::DateTime;
 use aws_sdk_ec2::types::{
@@ -350,4 +352,51 @@ fn bottlerocket_reserves_memory_for_the_configured_pod_limit() {
         )
         .unwrap();
     assert_eq!(allocatable[RESOURCE_MEMORY], 7002 << 20);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_shortage_extends_expiry_without_rebuilding_candidates() {
+    let mut provider = provider();
+    *provider.instance_types.get_mut() = launch_catalog();
+    let mut template = template(&["us-east-1a", "us-east-1b"]);
+    template.metadata.resource_version = Some("1".into());
+    let resolve = async |cached| {
+        provider
+            .instance_types()
+            .await
+            .unwrap()
+            .resolve(&template, cached)
+            .unwrap()
+    };
+    let shortage = || {
+        provider.record_shortages(
+            CapacityType::Spot,
+            vec![("m5.large".into(), "us-east-1a".into())],
+        )
+    };
+    let original = resolve(None).await;
+    let all = original.types.clone();
+    shortage().await;
+    let filtered = resolve(Some(original)).await;
+    let offered = |name: &str, zone: &str, capacity| {
+        filtered.types.iter().any(|m| {
+            m.name == name
+                && m.offerings
+                    .iter()
+                    .any(|o| o.zone == zone && o.capacity_type == capacity)
+        })
+    };
+    assert!(!offered("m5.large", "us-east-1a", CapacityType::Spot));
+    assert!(offered("m5.large", "us-east-1b", CapacityType::Spot));
+    assert!(offered("m5.large", "us-east-1a", CapacityType::OnDemand));
+    assert!(offered("c5.large", "us-east-1a", CapacityType::Spot));
+
+    tokio::time::advance(Duration::from_hours(1)).await;
+    shortage().await;
+    tokio::time::advance(Duration::from_hours(5)).await;
+    let previous = filtered.types.clone();
+    let cached = resolve(Some(filtered)).await;
+    assert!(Arc::ptr_eq(&previous, &cached.types));
+    tokio::time::advance(Duration::from_hours(1)).await;
+    assert_eq!(resolve(Some(cached)).await.types, all);
 }

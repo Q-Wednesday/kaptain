@@ -309,7 +309,7 @@ async fn only_groups_large_enough_for_the_ami_survive() {
     let (provider, ni, t) =
         cached_templates(&["m5.large", "m5.xlarge"], &["us-east-1a"], capacity, 42).await;
     let groups = provider
-        .ensure_launch_templates(&ni, &t, capacity)
+        .ensure_launch_templates(&ni, &t, capacity, None)
         .await
         .unwrap()
         .configs;
@@ -320,7 +320,9 @@ async fn only_groups_large_enough_for_the_ami_survive() {
     assert_eq!(only.instance_type().unwrap().as_str(), "m5.xlarge");
     let ni = instance_for(&["m5.large"], &["us-east-1a"], capacity);
     assert!(matches!(
-        provider.ensure_launch_templates(&ni, &t, capacity).await,
+        provider
+            .ensure_launch_templates(&ni, &t, capacity, None)
+            .await,
         Err(Invalid(_))
     ));
 }

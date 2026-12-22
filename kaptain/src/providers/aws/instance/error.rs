@@ -26,7 +26,7 @@ use super::super::{error_code, sdk_error_message};
 use crate::providers::instance::LaunchFailure;
 
 impl LaunchFailure {
-    pub(super) fn from_code(code: Option<&str>) -> Self {
+    pub(in crate::providers::aws) fn from_code(code: Option<&str>) -> Self {
         match code.unwrap_or_default() {
             error_code::INSUFFICIENT_INSTANCE_CAPACITY | error_code::UNFULFILLABLE_CAPACITY => {
                 Self::Capacity
@@ -101,6 +101,9 @@ pub(crate) enum InstanceError {
 impl InstanceError {
     pub(crate) fn failure(&self) -> Option<LaunchFailure> {
         match self {
+            Self::Prepare(LaunchTemplateError::InsufficientCapacity) => {
+                Some(LaunchFailure::Capacity)
+            }
             Self::Create(error) => Some(LaunchFailure::from_code(error.code())),
             Self::Rejected(errors) => Some(LaunchFailure::for_overrides(errors)),
             Self::Unknown | Self::Recovery { .. } => Some(LaunchFailure::Unknown),

@@ -31,6 +31,7 @@ pub(crate) struct ResolvedTemplate {
     version: Option<String>,
     specs: Weak<InstanceTypes>,
     prices: Weak<pricing::SpotPrices>,
+    shortage_revision: u64,
     pub(crate) types: Arc<[InstanceType]>,
 }
 
@@ -69,7 +70,7 @@ impl InstanceTypeCatalog {
         .ok_or(Invalid("cannot resolve launched instance resources"))
     }
 
-    /// Reuse a template only while its spec, resolved status and both catalog snapshots match.
+    /// Reuse a template only while its spec, resolved status and regional snapshots match.
     pub(crate) fn resolve(
         &self,
         template: &AWSNodeTemplate,
@@ -79,19 +80,28 @@ impl InstanceTypeCatalog {
         // Weak references let an old regional snapshot be freed between batches.
         let specs = Arc::downgrade(&self.types);
         let prices = Arc::downgrade(&self.spot);
+        let shortage_revision = self.unavailable.revision;
         if let Some(entry) = cached
             && version.is_some()
             && entry.version == *version
             && entry.specs.ptr_eq(&specs)
             && entry.prices.ptr_eq(&prices)
+            && entry.shortage_revision == shortage_revision
         {
             return Ok(entry);
         }
-        let machines = self.candidates(template, self.types.iter(), |machine, _, _| machine)?;
+        let mut machines = self.candidates(template, self.types.iter(), |machine, _, _| machine)?;
+        machines.retain_mut(|machine| {
+            machine.offerings.retain(|offer| {
+                !self.is_unavailable(&machine.name, &offer.zone, offer.capacity_type)
+            });
+            !machine.offerings.is_empty()
+        });
         let entry = ResolvedTemplate {
             version: version.clone(),
             specs,
             prices,
+            shortage_revision,
             types: machines.into(),
         };
         let types = &entry.types;
@@ -109,7 +119,7 @@ impl InstanceTypeCatalog {
         Ok(entry)
     }
 
-    /// Re-resolve only the allowed types, keeping the AMI and disk sizes for launch.
+    /// Launch applies shortages after matching requirements, so replay can use the original exclusions.
     pub(in crate::providers::aws) fn launch_candidates<'t>(
         &self,
         template: &'t AWSNodeTemplate,
