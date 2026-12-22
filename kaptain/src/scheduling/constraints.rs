@@ -23,7 +23,9 @@ use kube::ResourceExt;
 
 use super::{Eligibility, OfferingIndex, PoolView, needs_hostname};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_ZONE};
-use crate::model::node::{NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREACHABLE};
+use crate::model::node::{
+    NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREACHABLE, TAINT_UNSCHEDULABLE,
+};
 use crate::model::requirements::{self, EXISTS, IN, NOT_IN, matches_selector};
 
 const NODE_NAME_FIELD: &str = "metadata.name";
@@ -32,7 +34,6 @@ const EQUAL: &str = "Equal";
 const TAINT_DISK_PRESSURE: &str = "node.kubernetes.io/disk-pressure";
 const TAINT_MEMORY_PRESSURE: &str = "node.kubernetes.io/memory-pressure";
 const TAINT_PID_PRESSURE: &str = "node.kubernetes.io/pid-pressure";
-const TAINT_UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
 const TAINT_NETWORK_UNAVAILABLE: &str = "node.kubernetes.io/network-unavailable";
 
 pub(super) enum MatchResult {

@@ -22,6 +22,7 @@ pub(crate) const NO_EXECUTE: &str = "NoExecute";
 pub(crate) const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 pub(crate) const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 pub(crate) const TAINT_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/uninitialized";
+pub(crate) const TAINT_UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
 pub(crate) const TAINT_UNREGISTERED: &str = "kaptain.sh/unregistered";
 
 pub(crate) fn provider_id(node: &Node) -> Option<&str> {
