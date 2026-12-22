@@ -33,7 +33,7 @@ use crate::controllers::conditions::{FAILED, RELEASED, has_condition, ready_stat
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::nomination::active_until;
 use crate::labels::LABEL_NODE_POOL;
-use crate::model::node::provider_id;
+use crate::model::node::{disrupting, provider_id};
 use crate::model::pod::completed;
 use crate::model::resources::{
     Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, Requests, ResourceError, ResourceList,
@@ -204,6 +204,7 @@ impl Capacity {
             return;
         };
         if node.metadata.deletion_timestamp.is_some()
+            || disrupting(node)
             || node
                 .spec
                 .as_ref()

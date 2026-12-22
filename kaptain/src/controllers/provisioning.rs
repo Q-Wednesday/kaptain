@@ -33,6 +33,7 @@ use tokio::sync::mpsc;
 
 use self::capacity::{Capacity, PodRequests};
 use self::submission::Pending;
+use super::disruption::Activity;
 use super::instance_type::{CandidateResolver, InstanceCatalog, ResolvedCandidates};
 use crate::runtime::{Manager, SharedStore};
 use crate::scheduling::{BatchMatches, Demand, place};
@@ -54,6 +55,7 @@ pub(super) fn register(
     manager: &mut Manager,
     kube_client: Client,
     candidates: CandidateResolver<impl InstanceCatalog>,
+    activity: Activity,
 ) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
     let api = Api::all(kube_client.clone());
@@ -66,13 +68,14 @@ pub(super) fn register(
         api,
         pending: HashMap::new(),
     };
-    manager.add(run(rx, provisioner, candidates));
+    manager.add(run(rx, provisioner, candidates, activity));
 }
 
 async fn run(
     mut rx: mpsc::Receiver<ObjectRef<Pod>>,
     mut provisioner: Provisioner,
     mut candidates: CandidateResolver<impl InstanceCatalog>,
+    activity: Activity,
 ) {
     let mut requests = PodRequests::default();
     while let Some(batch) = batcher::next(&mut rx).await {
@@ -120,6 +123,7 @@ async fn run(
             MATCH_CACHE_BYTES,
         )
         .await;
+        activity.nominate(placement.ready_nodes);
         let unplaced = placement.unplaced.len();
         let (templates, pools, offerings) = if unplaced == 0 {
             (0, 0, 0)

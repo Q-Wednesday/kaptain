@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::networking::v1::ServiceCIDR;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::jiff::Timestamp;
@@ -79,6 +80,8 @@ async fn shared_controllers_watch_the_selected_template_kind() {
     let client = Client::new(service, "default");
     let mut manager = Manager::default();
     let templates = Api::<ServiceCIDR>::all(client.clone());
+    // The disruption controller adds another observer to the same Pod watch.
+    manager.observe(&Api::<Pod>::all(client.clone()), |_, _| {});
     register_with_templates(
         &mut manager,
         client,
