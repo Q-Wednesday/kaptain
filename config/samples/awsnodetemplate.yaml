@@ -14,7 +14,7 @@ spec:
   amiFamily: AL2023
   amiSelectorTerms:
     # For Kind use amiId from the kaptain-dev-fixtures ConfigMap.
-    - id: ami-0123456789abcdef0
+    - id: ami-placeholder
     # Alternatively, replace all IDs with a single alias.
     # - alias: al2023@latest
   blockDeviceMappings:

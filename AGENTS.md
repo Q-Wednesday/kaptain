@@ -1,48 +1,25 @@
-# AGENTS.md
-
-This guide helps coding agents and contributors find the relevant code,
-validate changes, and prepare pull requests in this repository.
-
-## Core commands
-
-Run commands from the workspace root. Choose the smallest check that covers
-your change.
-
-| Task | Command |
-| --- | --- |
-| Check formatting | `cargo fmt --all -- --check` |
-| Run a specific test | `cargo test --locked --jobs 1 -p <package> <test_name> -- --test-threads=1` |
-| Test API schemas | `cargo test --locked --jobs 1 -p kaptain-api --test api_schema -- --test-threads=1` |
-| Regenerate CRDs | `cargo run --locked --jobs 1 --bin crdgen` |
-| Check generated CRDs | `cargo run --locked --jobs 1 --bin crdgen -- --check` |
+# Kaptain coding agent guide
 
 ## Repository map
 
-- [kaptain/src/app.rs](kaptain/src/app.rs) handles application startup.
-- [kaptain/src/controllers](kaptain/src/controllers) reconciles Kubernetes resources.
-- [kaptain/src/providers](kaptain/src/providers) contains cloud provider integrations.
-- [crates/kaptain-api/src](crates/kaptain-api/src) defines the custom resources
-  and includes the CRD generator.
+- [app.rs](kaptain/src/app.rs) initializes the process. [controllers.rs](kaptain/src/controllers.rs)
+  registers resource controllers with the [runtime](kaptain/src/runtime).
+- [Controllers](kaptain/src/controllers) reconcile Kubernetes resources.
+  [Scheduling](kaptain/src/scheduling) evaluates placement against the
+  [shared model](kaptain/src/model).
+- [Providers](kaptain/src/providers) implement cloud operations.
+- [kaptain-api](crates/kaptain-api/src) owns the Rust API types and CRD generator.
 
-## Editing and validation
+## Working on a change
 
-- Follow the [Rust project standards](docs/rust-project-standards.md) when
-  writing or reviewing Rust code.
-- For API changes, regenerate [config/crd](config/crd) from the Rust types and
-  commit both together. Update affected [examples](config/samples).
-- When filtering tests, confirm that the intended test ran.
-- For documentation changes, verify affected links, commands, and examples.
-
-## Pull requests
-
-- Aim for at most 500 new lines of implementation code per PR to keep reviews
-  focused. Exclude tests and documentation from this target. For larger changes,
-  consider splitting the work or explain why the changes belong together.
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md). Use `git commit -s` and keep one
-  signed-off commit per PR unless maintainers request otherwise. Amend that
-  commit for review fixes.
-- Write a concise English title using `feat: summary`, `fix: summary`,
-  `doc: summary`, or `chore: summary`. For example, `fix: clear stale subnet IDs`.
-- Use the [repository template](.github/PULL_REQUEST_TEMPLATE.md) when opening
-  or updating a PR. Answer each section in English, explain skipped checks,
-  and mark only completed checklist items.
+- Follow the [Rust project standards](docs/rust-project-standards.md). Check
+  the owning module and its tests before adding an abstraction.
+- For API changes, [regenerate the CRDs](docs/development.md#crd-manifests)
+  from the Rust types. Include both in the diff and update affected
+  [samples](config/samples).
+- Run the smallest relevant [developer checks](docs/development.md#checks-and-tests)
+  from the workspace root. Confirm a filtered test actually ran. For docs,
+  verify affected links, commands, and examples.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for PR scope, English titles,
+  and signed commits. Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md)
+  when creating or updating a PR. Report what ran and explain skipped checks.

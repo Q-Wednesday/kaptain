@@ -1,59 +1,42 @@
-# kaptain
+# Kaptain
 
-A next-generation Kubernetes node autoscaler and Karpenter alternative.
+Kaptain is a Kubernetes node autoscaler written in Rust. When Pods cannot
+be scheduled, Kaptain works out what capacity is missing and provisions
+nodes that fit the workload.
 
-## Status
+Kaptain is in early development. The current provider launches Amazon Linux
+2023 (AL2023) nodes on AWS. Longer-term goals include a common provisioning
+model across clouds, CPU performance-aware instance selection, and custom
+placement policies.
 
-Early development. Rust definitions and generated CRDs cover NodePool,
-AWSCommitment, and AWSNodeTemplate. The AWSNodeTemplate controller resolves
-subnets and security groups. The NodePool controller reports whether
-`spec.templateRef` points to an existing AWSNodeTemplate that is not being
-deleted. Check `TemplateRefResolved` in `kubectl get np -o yaml`. A resolved
-template can still have `Ready=False` or `Ready=Unknown`. Kaptain rechecks
-resolved references every five minutes and retries missing or deleting
-templates and lookup failures every 30 seconds. Both controllers share one
-template watch and cache. Changes enqueue the pools that reference that template.
-If the watch fails, NodePools report `TemplateRefResolved=Unknown` until the
-watch recovers or a new list completes. After a relist, Kaptain rechecks
-references even when the new list is empty.
+## How it works
+
+1. **Define the available capacity.** A [NodePool](config/samples/nodepool.yaml)
+   sets requirements and limits. It references an
+   [AWSNodeTemplate](config/samples/awsnodetemplate.yaml) that resolves
+   networking, AMIs, the instance profile, and disk configuration.
+2. **Plan new nodes.** Kaptain accounts for existing and in-flight capacity,
+   then packs remaining unschedulable Pods onto candidate nodes. It creates
+   one `NodeInstance` per planned node.
+3. **Launch and track each node.** The AWS provider requests an instance
+   through EC2 Fleet. Kaptain matches the Kubernetes Node by `providerID`,
+   tracks registration and readiness, and handles draining and instance
+   termination on deletion.
+
+The [AWSCommitment API](crates/kaptain-api/src/v1alpha1/aws_commitment.rs)
+is defined, but commitments do not yet influence instance selection.
 
 ## Getting started
 
-Install Rust with [rustup](https://rustup.rs/). The current baseline is Rust
-1.100.1 with edition 2024. Local development uses the stable toolchain; CI is
-pinned to 1.100.1.
+[Run Kaptain locally with Kind and Cloudemu](docs/development.md#local-development-with-cloudemu)
+to try template resolution without an AWS account. Cloudemu uses real Kind
+workers by default and supports KWOK for simulated Nodes.
 
-```sh
-cargo run --locked --jobs 1 -p kaptain -- --version
-```
+## Contributing
 
-Expected output:
-
-```text
-kaptain 0.1.0
-```
-
-Start the controllers with an AWS profile and a kubeconfig, or with the
-corresponding in-cluster identities:
-
-```sh
-cargo run --locked --jobs 1 -p kaptain -- --config config/samples/kaptain-config.yaml
-```
-
-The configuration selects `cloudProvider: aws`. AWS credentials and region use
-the SDK's standard configuration chain, including shared profiles, IRSA, and
-EKS Pod Identity. The NodePool controller needs permission to list and watch
-`nodepools` and `awsnodetemplates`, and to update `nodepools/status`.
-
-## Development
-
-```sh
-cargo fmt --all -- --check
-cargo check --locked --jobs 1 -p kaptain
-```
-
-See the [development guide](docs/development.md) for validation and resource
-limits, and the [contribution guide](CONTRIBUTING.md) for signed commits.
+- [Developer guide](docs/development.md) — build, test, and generate CRDs.
+- [Rust project standards](docs/rust-project-standards.md) — module boundaries and API conventions.
+- [Contribution guide](CONTRIBUTING.md) — report issues and submit changes.
 
 ## License
 

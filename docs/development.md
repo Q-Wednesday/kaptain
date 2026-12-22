@@ -1,121 +1,126 @@
 # Developer guide
 
-This guide covers building Kaptain, running checks, and updating generated
-manifests. Run all commands from the repository root. For the contribution
-process and commit requirements, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+Run commands from the Kaptain workspace root unless a step names another
+repository. See [CONTRIBUTING.md](../CONTRIBUTING.md) for the PR process.
 
-## Prerequisites
+## Build and check the CLI
 
-- Git.
-- Rust 1.100.1 or newer, installed with [rustup](https://rustup.rs/).
-- A native C compiler and linker. On Ubuntu and Debian, install `build-essential`.
+Install Git, [Rust](https://rustup.rs/), a C compiler, and a linker
+(`build-essential` on Debian or Ubuntu). [rust-toolchain.toml](../rust-toolchain.toml)
+selects stable Rust with rustfmt and Clippy. Keep the minimum Rust version in
+[Cargo.toml](../Cargo.toml) and the [CI toolchain](../.github/workflows/presubmit.yml)
+in sync.
 
-[rust-toolchain.toml](../rust-toolchain.toml) selects the stable toolchain with
-rustfmt and Clippy. The workspace [Cargo.toml](../Cargo.toml) declares the minimum
-Rust version, and [presubmit](../.github/workflows/presubmit.yml) pins its CI
-toolchain. Update the workspace baseline and CI toolchain together when changing
-the supported compiler version.
-
-The current API schema tests and CRD generator run without a Kubernetes cluster
-or cloud credentials.
-
-## Build and run
-
-The root [Cargo.toml](../Cargo.toml) defines the workspace. The main application
-package lives in [kaptain/](../kaptain), with its own
-[Cargo.toml](../kaptain/Cargo.toml).
+Check the binary without a cluster or cloud credentials.
 
 ```sh
 cargo build --locked --jobs 1 -p kaptain
-cargo run --locked --jobs 1 -p kaptain
+cargo run --locked --jobs 1 -p kaptain -- --version
 ```
 
 ## Local development with Cloudemu
 
-Use an existing Kind cluster with Docker, kubectl and RKO installed. Both
-scripts use the current kubectl context. Set `KIND_CLUSTER_NAME` (default
-`kind`) to the same cluster's Kind name for image loading.
+Install Docker, kind, kubectl, [RKO](https://github.com/kaptain-sh/rko), and jq.
+Cloudemu supplies the AWS endpoints and profile. No AWS credentials are needed.
 
-Run `./kaptain-dev/dev.sh up` once from the
-[Cloudemu repository](https://github.com/kaptain-sh/cloudemu/tree/development/kaptain-dev#start-cloudemu-once).
-If the prebuilt image is inaccessible or Kind cannot load the multi-platform
-image, follow Cloudemu's local build instructions.
+### 1. Select the cluster in both terminals
 
-From Kaptain, run the commands below. For a custom cluster, first change the
-sample's discovery tags to your cluster name and its role to `<name>-node`.
+You can reuse your own Kind development cluster with one control plane. Set
+`KUBECONFIG` to the absolute path of its kubeconfig. This example uses a
+cluster named `kind`, so the expected context is `kind-kind`.
+
+```sh
+export KIND_CLUSTER_NAME=kind
+kubectl config current-context
+```
+
+For a different name, set `KIND_CLUSTER_NAME` in both terminals and check for
+`kind-<name>`. Set `clusterName` in the [dev manifest](../config/dev/kaptain-kind.yaml)
+to that cluster name. In the [template sample](../config/samples/awsnodetemplate.yaml),
+set both `kaptain.sh/discovery` tags to the same name and `role` to `<name>-node`.
+
+### 2. Start Cloudemu
+
+From the [Cloudemu repository](https://github.com/kaptain-sh/cloudemu/tree/development/kaptain-dev#start-cloudemu-once),
+start the worker controller and leave it running in the first terminal.
+
+```sh
+./kaptain-dev/dev.sh up
+```
+
+By default, the controller creates privileged Kind workers on the Docker host.
+Use a trusted image on Linux with Go 1.25+, `flock`, and Docker support for
+`image save --platform`. To simulate Nodes and Pod status with KWOK instead,
+start Cloudemu with `./kaptain-dev/dev.sh up --kwok`. Choose one backend per cluster.
+
+### 3. Deploy Kaptain and check template resolution
+
+In the second terminal, run the Kaptain script to install the CRDs and deploy
+the controller with RKO. Repeat this command after Kaptain code changes.
 
 ```sh
 ./hack/local-kind-dev.sh up
-kubectl apply -f config/samples/awsnodetemplate.yaml
+```
+
+Replace `ami-placeholder` with the AMI ID from Cloudemu as you apply the
+sample. This leaves the local file unchanged.
+
+```sh
+ami=$(kubectl -n kaptain-system get configmap kaptain-dev-fixtures \
+  -o jsonpath='{.data.aws\.json}' | jq -er '.amiId') &&
+  sed "s/ami-placeholder/$ami/" config/samples/awsnodetemplate.yaml | kubectl apply -f -
+kubectl wait --for=condition=Ready awsnodetemplate/aws-default --timeout=120s
 kubectl get awsnodetemplate aws-default -o yaml
 ```
 
-Check the `SubnetsReady` and `SecurityGroupsReady` conditions. Repeat
-`./hack/local-kind-dev.sh up` after Kaptain code changes.
+If the wait times out, check `status.conditions` for subnet, security group,
+AMI, instance profile, or block device errors. This check only resolves the
+template. Provisioning also requires an eligible NodePool and unschedulable Pods.
 
-`./hack/local-kind-dev.sh down` removes Kaptain and keeps the shared namespace,
-CRDs and Cloudemu resources. Run `./kaptain-dev/dev.sh down` in Cloudemu
-when you have finished with the lab.
+### 4. Clean up
 
-## Formatting and linting
+Remove any test workloads and pools first. Delete the sample while Kaptain
+is still running so it can finish cleanup.
+
+```sh
+kubectl delete awsnodetemplate aws-default
+```
+
+Follow the [Cloudemu shutdown order](https://github.com/kaptain-sh/cloudemu/tree/development/kaptain-dev#stop-the-environment)
+for the selected backend. Run each script from its own repository root.
+
+- **Kind workers** — Press Ctrl-C in the first terminal. Keep Kaptain running
+  while `./kaptain-dev/dev.sh down` waits for the workers to drain, then run
+  `./hack/local-kind-dev.sh down`.
+- **KWOK** — Run `./hack/local-kind-dev.sh down` first, then `./kaptain-dev/dev.sh down`.
+
+Both paths leave the Kind cluster and Kaptain CRDs in place.
+
+## Checks and tests
+
+Run the checks relevant to your change. Replace `config::tests` with the
+module or test name you want to run.
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked --jobs 1 -- -D warnings
-```
-
-Run `cargo fmt --all` to apply formatting changes. Clippy warnings fail the
-presubmit check.
-
-## Tests
-
-Use the smallest test scope that covers the change. For API definitions and
-validation rules, run the schema tests:
-
-```sh
+cargo test --locked --jobs 1 -p kaptain --lib config::tests -- --test-threads=1
 cargo test --locked --jobs 1 -p kaptain-api --test api_schema -- --test-threads=1
 ```
 
-To select one test, add its name before `--`. Confirm that the filter actually
-runs tests; a successful run with zero tests does not validate the change.
-
-For broader changes, run the complete Rust test suite:
-
-```sh
-cargo test --workspace --locked --jobs 1 -- --test-threads=1
-```
+See [presubmit](../.github/workflows/presubmit.yml) for the full CI checks.
+[Client tests](../kaptain/tests/clients.rs) require credentials and are opt-in.
 
 ## CRD manifests
 
-Rust API definitions in [kaptain-api](../crates/kaptain-api/src/v1alpha1) generate
-the manifests in [config/crd](../config/crd). The generator and consistency
-checks live in [crdgen.rs](../crates/kaptain-api/src/bin/crdgen.rs). After
-changing an API definition, regenerate the manifests and check that the
-committed files match:
+[crdgen](../crates/kaptain-api/src/bin/crdgen.rs) generates [config/crd](../config/crd)
+from the [Rust API types](../crates/kaptain-api/src/v1alpha1). After changing
+a type, regenerate the manifests and check for drift.
 
 ```sh
 cargo run --locked --jobs 1 --bin crdgen
 cargo run --locked --jobs 1 --bin crdgen -- --check
 ```
 
-Use `--output-dir PATH` to write manifests to another directory. Commit generated
-YAML with the corresponding Rust definitions, and update affected
-[examples](../config/samples). Do not edit generated manifests by hand.
-
-## Documentation
-
-Build the Rust API documentation with:
-
-```sh
-cargo doc --workspace --no-deps --locked --jobs 1
-```
-
-## Presubmit
-
-The [presubmit workflow](../.github/workflows/presubmit.yml) runs formatting,
-Clippy, tests, CRD generation and consistency checks, documentation, and a CLI
-smoke check. Its workflow file is the reference for the complete set of commands.
-
-The examples above limit build and test concurrency. On shared hosts, check
-available resources before resource-intensive validation and use container or
-cgroup limits for the whole job; worker counts alone do not bound memory use.
+Use `-- --output-dir PATH` to generate into another directory. Commit generated
+YAML with the corresponding Rust definitions and update affected
+[samples](../config/samples). Do not edit generated manifests by hand.
