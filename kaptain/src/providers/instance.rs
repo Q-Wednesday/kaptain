@@ -26,6 +26,8 @@ use crate::model::instance_type::{Capacity, CapacityType};
 use crate::model::resources::Allocatable;
 use crate::runtime::WatchedResource;
 
+pub(crate) const NODE_TEMPLATE_SNAPSHOT: &str = "kaptain.sh/nodetemplate-snapshot";
+
 pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
     type Template: WatchedResource;
     type Request: Send;

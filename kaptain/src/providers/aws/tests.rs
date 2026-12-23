@@ -16,10 +16,13 @@ use aws_sdk_ec2::config::http::HttpResponse;
 use aws_sdk_ec2::error::{ErrorMetadata, SdkError};
 use aws_sdk_ec2::operation::describe_subnets::DescribeSubnetsError;
 use http::StatusCode;
+use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kube::ResourceExt;
 
 use super::*;
+use crate::providers::instance::{InstanceProvider, NODE_TEMPLATE_SNAPSHOT};
 
-pub(crate) fn drift_fixture() -> (AWSProvider, kaptain_api::v1alpha1::AWSNodeTemplate) {
+pub(crate) fn drift_fixture(ni: &mut NodeInstance) -> (AWSProvider, AWSNodeTemplate) {
     use super::instance_type::tests::{ami_condition, launch_catalog, provider, template};
     use crate::runtime::conditions::STATUS_TRUE;
 
@@ -29,6 +32,10 @@ pub(crate) fn drift_fixture() -> (AWSProvider, kaptain_api::v1alpha1::AWSNodeTem
     template.metadata.name = Some("default".into());
     template.metadata.generation = Some(1);
     template.status.as_mut().unwrap().conditions = vec![ami_condition(1, STATUS_TRUE)];
+    ni.annotations_mut().insert(
+        NODE_TEMPLATE_SNAPSHOT.into(),
+        AWSProvider::template_snapshot(&template),
+    );
     (provider, template)
 }
 
