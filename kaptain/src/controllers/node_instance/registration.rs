@@ -29,7 +29,7 @@ use kube::runtime::controller::Action;
 use serde_json::{Value, json};
 
 use self::Registration::{InitializationTimedOut, Matched, Multiple, TimedOut, Waiting};
-use super::{Controller, Error, FINALIZER, drift, status};
+use super::{Controller, Error, FINALIZER, drift, metadata, status};
 use crate::controllers::conditions::{
     EPHEMERAL_TAINTS_EXIST, LAUNCHED, NODE_NOT_READY, READY, REGISTERED, RESOURCE_NOT_REGISTERED,
     STARTUP_TAINTS_EXIST, has_condition, ready_status, true_since,
@@ -138,7 +138,7 @@ impl<P: InstanceProvider> Controller<P> {
             }
         }
         if ready {
-            return self.save_ready(ni, status.clone()).await;
+            return self.save_ready(ni, status.clone(), &matches).await;
         }
         let now = Time(Timestamp::now());
         let Some(step) = registration(ni, &matches, &now) else {
@@ -161,7 +161,7 @@ impl<P: InstanceProvider> Controller<P> {
             Matched { node, blocker } => {
                 self.sync_node(ni, node, blocker.is_none()).await?;
                 if blocker.is_none() {
-                    return self.save_ready(ni, updated).await;
+                    return self.save_ready(ni, updated, &matches).await;
                 }
                 Action::requeue(initialization_remaining(ni, &now))
             }
@@ -175,9 +175,15 @@ impl<P: InstanceProvider> Controller<P> {
         &self,
         ni: &NodeInstance,
         mut status: NodeInstanceStatus,
+        nodes: &[Arc<Node>],
     ) -> Result<Action, Error> {
-        drift::update(ni, &self.pools, &mut status.conditions);
-        self.save_status(ni, status).await?;
+        let pool = metadata::resolve_pool(ni, &self.pools);
+        drift::update(ni, pool.as_deref(), &mut status.conditions);
+        // A status write changes resourceVersion. Sync labels on its watch event.
+        let status_updated = self.save_status(ni, status).await?;
+        if !status_updated && let ([node], Some(pool)) = (nodes, pool) {
+            self.sync_pool_labels(ni, node, &pool).await?;
+        }
         Ok(Action::requeue(REFRESH_INTERVAL))
     }
 

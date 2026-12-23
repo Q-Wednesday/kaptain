@@ -38,6 +38,8 @@ use crate::providers::aws::AWSProvider;
 use crate::runtime::Manager;
 use crate::{CloudProvider, Config};
 
+const NODE_POOL_SNAPSHOT: &str = "kaptain.sh/nodepool-snapshot";
+
 /// Run the resource controllers until shutdown.
 ///
 /// # Errors
@@ -82,11 +84,11 @@ fn register_with_templates<C: InstanceCatalog>(
     node_pool::register(manager, kube_client, template_api);
 }
 
-// Merge patches replace whole lists. Reject concurrent changes to taints or finalizers.
-fn versioned_patch(node: &Node, mut patch: Value) -> Result<Value, kube::Error> {
-    let version = node.resource_version().ok_or_else(|| {
+// Reject concurrent changes to metadata used to build the patch.
+fn versioned_patch(resource: &impl ResourceExt, mut patch: Value) -> Result<Value, kube::Error> {
+    let version = resource.resource_version().ok_or_else(|| {
         kube::Error::BuildRequest(kube::core::request::Error::Validation(
-            "missing Node resourceVersion".into(),
+            "missing resourceVersion".into(),
         ))
     })?;
     patch["metadata"]["resourceVersion"] = version.into();

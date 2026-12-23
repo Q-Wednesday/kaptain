@@ -21,8 +21,8 @@ use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::client::Body;
 use kube::core::Status;
 use kube::runtime::controller::Action;
@@ -34,6 +34,7 @@ use kube::{Api, Client, ResourceExt};
 use serde_json::{Value, json};
 
 use super::launch::{can_replay, retry_choice};
+use super::metadata::label_update;
 use super::registration::{Registration, registration, registration_patch};
 use super::termination::{evict_pods, wait_for_volumes};
 use super::{ATTEMPT, Cleanup, Error, FINALIZER, LiveList, Registrations, cleanup_target, status};
@@ -42,7 +43,7 @@ use crate::controllers::conditions::{
     REGISTRATION_TIMEOUT, RESOURCE_NOT_REGISTERED, STARTUP_TAINTS_EXIST, STATUS_FALSE, STATUS_TRUE,
     current_condition, has_condition,
 };
-use crate::controllers::versioned_patch;
+use crate::controllers::{NODE_POOL_SNAPSHOT, versioned_patch};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_REGISTERED, LABEL_ZONE};
 use crate::model::instance_type::CapacityType::{OnDemand, Spot};
 use crate::providers::aws::AWSProvider;
@@ -91,10 +92,9 @@ fn launched() -> NodeInstance {
 
 #[tokio::test]
 async fn drift_tracks_template_ref_changes_without_affecting_readiness() {
-    use kaptain_api::v1alpha1::NodePool;
     use kube::Resource;
 
-    use super::drift;
+    use super::{drift, metadata};
     use crate::controllers::conditions::{
         DRIFTED, NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE, STATUS_UNKNOWN, TEMPLATE_REF_CHANGED,
         condition_status, set_ready,
@@ -117,14 +117,15 @@ async fn drift_tracks_template_ref_changes_without_affecting_readiness() {
     ] {
         pool.metadata.uid = Some(uid.into());
         pool.spec.template_ref.name = name.into();
-        drift::update(&ni, &synced([pool.clone()]), &mut conditions);
+        let owner = metadata::resolve_pool(&ni, &synced([pool.clone()]));
+        drift::update(&ni, owner.as_deref(), &mut conditions);
         let condition = current_condition(&conditions, DRIFTED, Some(1)).unwrap();
         assert_eq!(condition.status, state);
         assert_eq!(condition.reason, reason);
         assert_eq!(condition_status(&conditions, READY, Some(1)), STATUS_TRUE);
     }
     let previous = conditions.clone();
-    drift::update(&ni, &synced([pool]), &mut conditions);
+    drift::update(&ni, None, &mut conditions);
     assert_eq!(conditions, previous);
 }
 
@@ -163,6 +164,67 @@ status:
 "#,
     )
     .unwrap()
+}
+
+#[test]
+fn pool_labels_patch_only_changes_since_the_snapshot() {
+    let mut ni = worker();
+    let mut snapshot = json!({
+        "templateRef": {"kind": "AWSNodeTemplate", "name": "original"},
+        "node": {"labels": {"team": "old", "retire": "yes", "stable": "v1", LABEL_ZONE: "az1"},
+                 "taints": [{"key": "dedicated", "effect": "NoSchedule"}]}
+    });
+    ni.annotations_mut()
+        .insert(NODE_POOL_SNAPSHOT.into(), snapshot.to_string());
+    let pool = NodePool::new(
+        "workers",
+        serde_json::from_value(json!({
+            "templateRef": ni.spec.template_ref,
+            "node": {"labels": {"team": "new", "example.com/app": "api", "stable": "v1",
+                                LABEL_ZONE: "az2", LABEL_CAPACITY_TYPE: "spot"}}
+        }))
+        .unwrap(),
+    );
+    let update = label_update(&ni, &pool).unwrap();
+    assert_eq!(
+        Value::Object(update.patch),
+        json!({"team": "new", "retire": null, "example.com/app": "api"})
+    );
+    snapshot["node"]["labels"] = json!({
+        "team": "new", "example.com/app": "api", "stable": "v1", LABEL_ZONE: "az1"
+    });
+    assert_eq!(
+        serde_json::from_str::<Value>(&update.snapshot).unwrap(),
+        snapshot
+    );
+    ni.annotations_mut()
+        .insert(NODE_POOL_SNAPSHOT.into(), update.snapshot);
+    assert!(label_update(&ni, &pool).is_none());
+}
+
+#[test]
+fn pool_labels_added_after_launch_can_be_removed_again() {
+    let mut ni = worker();
+    let spec = json!({"templateRef": ni.spec.template_ref});
+    let mut pool = NodePool::new("workers", serde_json::from_value(spec.clone()).unwrap());
+    pool.spec
+        .node
+        .get_or_insert_default()
+        .labels
+        .insert("team".into(), "backend".into());
+    assert!(label_update(&ni, &pool).is_none());
+    ni.annotations_mut()
+        .insert(NODE_POOL_SNAPSHOT.into(), spec.to_string());
+    let added = label_update(&ni, &pool).unwrap();
+    assert_eq!(Value::Object(added.patch), json!({"team": "backend"}));
+    ni.annotations_mut()
+        .insert(NODE_POOL_SNAPSHOT.into(), added.snapshot);
+    pool.spec.node = None;
+    let removed = label_update(&ni, &pool).unwrap();
+    assert_eq!(Value::Object(removed.patch), json!({"team": null}));
+    ni.annotations_mut()
+        .insert(NODE_POOL_SNAPSHOT.into(), removed.snapshot);
+    assert!(label_update(&ni, &pool).is_none());
 }
 
 #[test]

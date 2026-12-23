@@ -35,3 +35,15 @@ pub(crate) const LABEL_INSTANCE_FAMILY: &str = "kaptain.sh/instance-family";
 pub(crate) const LABEL_INSTANCE_SIZE: &str = "kaptain.sh/instance-size";
 pub(crate) const LABEL_INSTANCE_CATEGORY: &str = "kaptain.sh/instance-category";
 pub(crate) const LABEL_INSTANCE_GENERATION: &str = "kaptain.sh/instance-generation";
+
+pub(crate) fn is_custom_node_label(key: &str) -> bool {
+    if key.starts_with(KAPTAIN_LABEL_PREFIX) {
+        return false;
+    }
+    let Some((domain, _)) = key.split_once('/') else {
+        return true;
+    };
+    !matches!(domain, "kubernetes.io" | "k8s.io")
+        && !domain.ends_with(".kubernetes.io")
+        && !domain.ends_with(".k8s.io")
+}

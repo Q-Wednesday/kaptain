@@ -23,7 +23,7 @@ use serde_json::json;
 
 use super::LaunchTemplateError::{self, Invalid};
 use super::{LaunchTemplates, mime};
-use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL};
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, is_custom_node_label};
 use crate::model::instance_type::CapacityType;
 use crate::model::node::{NO_EXECUTE, TAINT_UNREGISTERED};
 
@@ -99,7 +99,7 @@ impl Cluster {
         script: Option<&str>,
     ) -> Result<String, LaunchTemplateError> {
         let mut labels = instance.labels().clone();
-        labels.retain(|key, _| allowed_label(key));
+        labels.retain(|key, _| key == LABEL_NODE_POOL || is_custom_node_label(key));
         labels.insert(LABEL_CAPACITY_TYPE.into(), capacity.as_str().into());
         let labels = labels
             .iter()
@@ -135,16 +135,4 @@ impl Cluster {
         });
         mime::render(&config, script)
     }
-}
-
-fn allowed_label(key: &str) -> bool {
-    if key.starts_with(KAPTAIN_LABEL_PREFIX) {
-        return key == LABEL_NODE_POOL;
-    }
-    let Some((domain, _)) = key.split_once('/') else {
-        return true;
-    };
-    !matches!(domain, "kubernetes.io" | "k8s.io")
-        && !domain.ends_with(".kubernetes.io")
-        && !domain.ends_with(".k8s.io")
 }

@@ -14,41 +14,17 @@
 
 //! Report drift independently of readiness and disruption budgets.
 
-use std::sync::Arc;
-
-use futures_util::FutureExt;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
-use kube::ResourceExt;
-use kube::runtime::reflector::ObjectRef;
 
 use crate::controllers::conditions::{
     DRIFTED, NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN,
     TEMPLATE_REF_CHANGED, set_condition,
 };
-use crate::runtime::SharedStore;
 
-fn resolve_pool(ni: &NodeInstance, pools: &SharedStore<NodePool>) -> Option<Arc<NodePool>> {
-    let owner = ni
-        .owner_references()
-        .iter()
-        .find(|r| r.controller == Some(true))?;
-    let key = ObjectRef::from_owner_ref(None, owner, ())?;
-    // Drift must not delay the first Ready update while the pool cache is syncing.
-    let store = pools.ready().now_or_never()?.ok()?;
-    store.get(&key).filter(|pool| {
-        pool.metadata.uid.as_ref() == Some(&owner.uid) && pool.metadata.deletion_timestamp.is_none()
-    })
-}
-
-pub(super) fn update(
-    ni: &NodeInstance,
-    pools: &SharedStore<NodePool>,
-    conditions: &mut Vec<Condition>,
-) {
-    let pool = resolve_pool(ni, pools);
-    let (state, reason, message) = check(ni, pool.as_deref());
+pub(super) fn update(ni: &NodeInstance, pool: Option<&NodePool>, conditions: &mut Vec<Condition>) {
+    let (state, reason, message) = check(ni, pool);
     set_condition(
         conditions,
         DRIFTED,

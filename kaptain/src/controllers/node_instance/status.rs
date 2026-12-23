@@ -196,19 +196,21 @@ impl<P: InstanceProvider> Controller<P> {
         Ok(Action::await_change())
     }
 
+    /// Returns true if the controller wrote a new status.
     pub(super) async fn save_status(
         &self,
         ni: &NodeInstance,
         status: NodeInstanceStatus,
-    ) -> Result<(), Error> {
-        if ni.status.as_ref() != Some(&status) {
-            let mut updated = ni.clone();
-            updated.status = Some(status);
-            self.api
-                .replace_status(&ni.name_any(), &PostParams::default(), &updated)
-                .await?;
+    ) -> Result<bool, Error> {
+        if ni.status.as_ref() == Some(&status) {
+            return Ok(false);
         }
-        Ok(())
+        let mut updated = ni.clone();
+        updated.status = Some(status);
+        self.api
+            .replace_status(&ni.name_any(), &PostParams::default(), &updated)
+            .await?;
+        Ok(true)
     }
 
     pub(super) async fn waiting(&self, ni: &NodeInstance, message: &str) -> Result<Action, Error> {

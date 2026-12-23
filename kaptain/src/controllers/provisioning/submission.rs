@@ -30,13 +30,13 @@ use kube::{Api, Resource, ResourceExt};
 use tokio::time::{Instant, timeout};
 
 use super::{Provisioner, capacity, pod};
+use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::nomination::{self, NOMINATED_PODS};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::runtime::{Changes, SharedStore};
 use crate::scheduling::{PlannedNode, PoolView};
 
-pub(super) const NODE_POOL_SNAPSHOT: &str = "kaptain.sh/nodepool-snapshot";
 const MAX_CREATES: usize = 16;
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_GRACE: Duration = Duration::from_secs(30);
