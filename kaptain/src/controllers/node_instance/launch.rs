@@ -29,7 +29,8 @@ use crate::controllers::nomination;
 use crate::labels::LABEL_CAPACITY_TYPE;
 use crate::model::instance_type::CapacityType;
 use crate::model::requirements::satisfies;
-use crate::providers::instance::{InstanceProvider, LaunchAttempt, LaunchFailure};
+use crate::providers::drift::DriftProvider;
+use crate::providers::instance::{LaunchAttempt, LaunchFailure};
 use crate::runtime::RETRY_INTERVAL;
 
 const NODE_TEMPLATE_SNAPSHOT: &str = "kaptain.sh/nodetemplate-snapshot";
@@ -151,7 +152,7 @@ pub(super) fn can_replay(started: i64, now: i64, replayed: bool) -> bool {
             .contains(&now.saturating_sub(started))
 }
 
-impl<P: InstanceProvider> Controller<P> {
+impl<P: DriftProvider> Controller<P> {
     pub(super) async fn apply(&self, ni: &NodeInstance) -> Result<Action, Error> {
         if has_condition(ni, RELEASED) {
             if has_condition(ni, FAILED) {

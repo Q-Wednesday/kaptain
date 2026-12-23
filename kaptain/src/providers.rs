@@ -15,4 +15,5 @@
 //! Cloud provider implementations.
 
 pub(crate) mod aws;
+pub(crate) mod drift;
 pub(crate) mod instance;

@@ -68,7 +68,7 @@ fn registration_conflicts_retry_quickly_without_hiding_other_errors() {
     assert_eq!(forbidden.retry_action(), Action::requeue(RETRY_INTERVAL));
 }
 
-fn worker() -> NodeInstance {
+pub(super) fn worker() -> NodeInstance {
     serde_saphyr::from_str(
         r#"
 metadata: {name: worker, uid: worker-uid, generation: 1, resourceVersion: "7"}
@@ -88,54 +88,6 @@ fn launched() -> NodeInstance {
     status.conditions[0].last_transition_time = Time(Timestamp::UNIX_EPOCH);
     ni.status = Some(status);
     ni
-}
-
-#[tokio::test]
-async fn drift_tracks_template_and_image_changes_without_affecting_readiness() {
-    use kube::Resource;
-
-    use super::{drift, metadata};
-    use crate::controllers::conditions::{
-        DRIFTED, IMAGE_CHANGED, IMAGE_UNRESOLVED, NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE,
-        STATUS_UNKNOWN, TEMPLATE_REF_CHANGED, condition_status, set_ready,
-    };
-    use crate::controllers::tests::synced;
-    use crate::providers::instance::ImageStatus::{Changed, Current, Unknown};
-
-    let mut pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
-    pool.metadata.uid = Some("pool".into());
-    let mut ni = worker();
-    ni.owner_references_mut()
-        .push(pool.controller_owner_ref(&()).unwrap());
-    let now = Time(Timestamp::UNIX_EPOCH);
-    let mut conditions = Vec::new();
-    set_ready(&mut conditions, STATUS_TRUE, String::new(), 1, &now);
-
-    let resolve = |pool| metadata::resolve_pool(&ni, &synced([pool]));
-    pool.spec.template_ref = ni.spec.template_ref.clone();
-    let current = resolve(pool.clone());
-    pool.spec.template_ref.name = "new".into();
-    let changed = resolve(pool.clone());
-    pool.metadata.uid = Some("other".into());
-    let missing = resolve(pool);
-
-    for (owner, image, state, reason) in [
-        (&changed, None, STATUS_TRUE, TEMPLATE_REF_CHANGED),
-        (&current, Some(Changed), STATUS_TRUE, IMAGE_CHANGED),
-        (&current, Some(Unknown), STATUS_UNKNOWN, IMAGE_UNRESOLVED),
-        (&current, Some(Current), STATUS_FALSE, NO_DRIFT_DETECTED),
-        (&missing, None, STATUS_UNKNOWN, NODE_POOL_UNAVAILABLE),
-    ] {
-        let lookup = async { image.expect("unexpected image lookup") };
-        drift::update(&ni, owner.as_deref(), lookup, &mut conditions).await;
-        let condition = current_condition(&conditions, DRIFTED, Some(1)).unwrap();
-        assert_eq!(condition.status, state);
-        assert_eq!(condition.reason, reason);
-        assert_eq!(condition_status(&conditions, READY, Some(1)), STATUS_TRUE);
-    }
-    let previous = conditions.clone();
-    drift::update(&ni, None, async { Changed }, &mut conditions).await;
-    assert_eq!(conditions, previous);
 }
 
 #[test]
@@ -195,7 +147,9 @@ fn pool_labels_patch_only_changes_since_the_snapshot() {
         }))
         .unwrap(),
     );
-    let update = node_update(&ni, &pool, &[]).unwrap();
+    let mut node = Node::default();
+    node.labels_mut().insert("retire".into(), "yes".into());
+    let update = node_update(&ni, &pool, &node).unwrap();
     assert_eq!(
         update.patch,
         json!({"metadata": {"labels": {"team": "new", "retire": null, "example.com/app": "api"}}})
@@ -209,12 +163,13 @@ fn pool_labels_patch_only_changes_since_the_snapshot() {
     );
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), update.snapshot);
-    assert!(node_update(&ni, &pool, &[]).is_none());
+    assert!(node_update(&ni, &pool, &node).is_none());
 }
 
 #[test]
 fn pool_labels_added_after_launch_can_be_removed_again() {
     let mut ni = worker();
+    let mut node = Node::default();
     let spec = json!({"templateRef": ni.spec.template_ref});
     let mut pool = NodePool::new("workers", serde_json::from_value(spec.clone()).unwrap());
     pool.spec
@@ -222,10 +177,10 @@ fn pool_labels_added_after_launch_can_be_removed_again() {
         .get_or_insert_default()
         .labels
         .insert("team".into(), "backend".into());
-    assert!(node_update(&ni, &pool, &[]).is_none());
+    assert!(node_update(&ni, &pool, &node).is_none());
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), spec.to_string());
-    let added = node_update(&ni, &pool, &[]).unwrap();
+    let added = node_update(&ni, &pool, &node).unwrap();
     assert_eq!(
         added.patch["metadata"]["labels"],
         json!({"team": "backend"})
@@ -233,16 +188,17 @@ fn pool_labels_added_after_launch_can_be_removed_again() {
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), added.snapshot);
     pool.spec.node = None;
-    let removed = node_update(&ni, &pool, &[]).unwrap();
+    node.labels_mut().insert("team".into(), "backend".into());
+    let removed = node_update(&ni, &pool, &node).unwrap();
     assert_eq!(removed.patch["metadata"]["labels"], json!({"team": null}));
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), removed.snapshot);
-    assert!(node_update(&ni, &pool, &[]).is_none());
+    assert!(node_update(&ni, &pool, &node).is_none());
 }
 
-fn taint_change(previous: Value, desired: Value) -> (NodeInstance, NodePool, Vec<Taint>) {
+fn taint_change(previous: Value, desired: Value) -> (NodeInstance, NodePool, Node) {
     let mut ni = worker();
-    let live = serde_json::from_value(previous["taints"].clone()).unwrap();
+    let live = serde_json::from_value(json!({"spec": {"taints": previous["taints"]}})).unwrap();
     let snapshot = json!({"templateRef": ni.spec.template_ref, "node": previous});
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), snapshot.to_string());
@@ -271,7 +227,13 @@ fn pool_taints_merge_with_live_taints_and_labels_in_one_patch() {
         json!({"taints": [old, retired]}),
         json!({"labels": {"team": "new"}, "taints": [updated, added, evict]}),
     );
-    live.push(serde_json::from_value(extra.clone()).unwrap());
+    live.spec
+        .as_mut()
+        .unwrap()
+        .taints
+        .as_mut()
+        .unwrap()
+        .push(serde_json::from_value(extra.clone()).unwrap());
     let update = node_update(&ni, &pool, &live).unwrap();
     assert_eq!(update.patch["metadata"]["labels"], json!({"team": "new"}));
     assert_taints(
@@ -326,7 +288,7 @@ fn pool_taints_update_and_remove_no_execute() {
     let saved: Value = serde_json::from_str(&update.snapshot).unwrap();
     assert_eq!(saved["node"]["taints"], json!([updated]));
 
-    let live: Vec<Taint> = serde_json::from_value(update.patch["spec"]["taints"].clone()).unwrap();
+    let live: Node = serde_json::from_value(update.patch.clone()).unwrap();
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), update.snapshot);
     assert!(node_update(&ni, &pool, &live).is_none());
