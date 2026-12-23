@@ -16,6 +16,7 @@
 
 mod ami;
 mod disk;
+mod drift;
 mod fleet;
 mod instance;
 mod instance_profile;
@@ -196,3 +197,5 @@ impl AWSProvider {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::drift_fixture;

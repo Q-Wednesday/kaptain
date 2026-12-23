@@ -35,14 +35,6 @@ pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
     /// Serialize the template spec with sensitive inputs redacted.
     fn template_snapshot(template: &Self::Template) -> String;
 
-    /// Check the running image against all compatible images in the current template.
-    fn image_status(
-        &self,
-        template: &Self::Template,
-        machine: &str,
-        image_id: &str,
-    ) -> impl Future<Output = ImageStatus> + Send;
-
     /// A replay must reproduce the recorded request independently of current shortages.
     fn plan_instance(
         &self,
@@ -87,13 +79,6 @@ pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
 
     fn provider_id(&self, zone: &str, id: &str) -> String;
     fn instance_id(provider_id: &str) -> Option<&str>;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ImageStatus {
-    Current,
-    Changed,
-    Unknown,
 }
 
 /// Only the attempt is persisted. The SDK request stays in memory.

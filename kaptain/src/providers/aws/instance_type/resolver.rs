@@ -25,7 +25,6 @@ use crate::model::resources::Allocatable;
 use crate::providers::aws::disk::{DiskError, DiskInputs, DiskSizes, Disks};
 use crate::providers::aws::launch_template::LaunchTemplateError::{self, Invalid};
 use crate::providers::aws::{AMIS_READY, validate_launch_family};
-use crate::providers::instance::ImageStatus;
 use crate::runtime::conditions::{STATUS_TRUE, condition_status};
 
 pub(crate) struct ResolvedTemplate {
@@ -46,35 +45,28 @@ impl InstanceSpec {
 }
 
 impl InstanceTypeCatalog {
-    pub(in crate::providers::aws) fn image_status(
+    pub(in crate::providers::aws) fn image_matches(
         &self,
         template: &AWSNodeTemplate,
         machine: &str,
         image_id: &str,
-    ) -> ImageStatus {
-        let (Some(status), Some(spec)) = (&template.status, self.types.get(machine)) else {
-            return ImageStatus::Unknown;
-        };
+    ) -> Option<bool> {
+        let status = template.status.as_ref()?;
+        let spec = self.types.get(machine)?;
         if status.amis.is_empty()
             || validate_launch_family(&template.spec.ami_family).is_err()
             || condition_status(&status.conditions, AMIS_READY, template.metadata.generation)
                 != STATUS_TRUE
         {
-            return ImageStatus::Unknown;
+            return None;
         }
         // A launch chooses one AMI. An existing instance may use any compatible AMI.
-        let Some(ami) = status.amis.iter().find(|ami| ami.id == image_id) else {
-            return ImageStatus::Changed;
-        };
-        if spec
-            .architectures
-            .iter()
-            .any(|arch| spec.matches_ami(ami, arch))
-        {
-            ImageStatus::Current
-        } else {
-            ImageStatus::Changed
-        }
+        let ami = status.amis.iter().find(|ami| ami.id == image_id);
+        Some(ami.is_some_and(|ami| {
+            spec.architectures
+                .iter()
+                .any(|arch| spec.matches_ami(ami, arch))
+        }))
     }
 
     // A running machine is still valid if its AMI or zone vanished from current offerings.

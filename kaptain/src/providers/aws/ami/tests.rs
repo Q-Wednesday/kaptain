@@ -19,7 +19,6 @@ use http::StatusCode;
 use super::*;
 use crate::providers::aws::instance_type::tests::{ami_condition, launch_catalog, template};
 use crate::providers::aws::tests::assert_filters;
-use crate::providers::instance::ImageStatus::{Changed, Current};
 use crate::runtime::conditions::STATUS_TRUE;
 
 #[test]
@@ -137,16 +136,16 @@ fn launch_and_drift_match_alias_images_by_gpu_manufacturer() {
 
     let catalog = launch_catalog();
     for (name, expected, nvidia_status) in [
-        ("m5.large", Some("ami-aaaa"), Changed),
-        ("g5.xlarge", Some("ami-bbbb"), Current),
-        ("g4ad.xlarge", None, Changed),
+        ("m5.large", Some("ami-aaaa"), Some(false)),
+        ("g5.xlarge", Some("ami-bbbb"), Some(true)),
+        ("g4ad.xlarge", None, Some(false)),
     ] {
         let candidates = catalog
             .launch_candidates(&template, &[name.into()])
             .unwrap();
         assert_eq!(candidates.first().map(|(_, id, _)| *id), expected, "{name}");
         assert_eq!(
-            catalog.image_status(&template, name, "ami-bbbb"),
+            catalog.image_matches(&template, name, "ami-bbbb"),
             nvidia_status,
             "{name}"
         );

@@ -19,6 +19,19 @@ use http::StatusCode;
 
 use super::*;
 
+pub(crate) fn drift_fixture() -> (AWSProvider, kaptain_api::v1alpha1::AWSNodeTemplate) {
+    use super::instance_type::tests::{ami_condition, launch_catalog, provider, template};
+    use crate::runtime::conditions::STATUS_TRUE;
+
+    let mut provider = provider();
+    *provider.instance_types.get_mut() = launch_catalog();
+    let mut template = template(&[]);
+    template.metadata.name = Some("default".into());
+    template.metadata.generation = Some(1);
+    template.status.as_mut().unwrap().conditions = vec![ami_condition(1, STATUS_TRUE)];
+    (provider, template)
+}
+
 #[test]
 fn missing_region_is_a_configuration_error() {
     let config = SdkConfig::builder().build();

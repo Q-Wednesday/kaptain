@@ -14,7 +14,7 @@
 
 //! Synchronize NodePool labels and taints in place.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures_util::FutureExt;
@@ -51,6 +51,7 @@ pub(super) fn resolve_pool(
 
 pub(super) struct NodeUpdate {
     pub(super) patch: Value,
+    pub(super) pending_labels: BTreeSet<String>,
     pub(super) snapshot: String,
 }
 
@@ -133,11 +134,7 @@ fn parse_snapshot(raw: &str) -> serde_json::Result<(Value, NodeProperties)> {
     Ok((snapshot, node))
 }
 
-pub(super) fn node_update(
-    ni: &NodeInstance,
-    pool: &NodePool,
-    live: &[Taint],
-) -> Option<NodeUpdate> {
+pub(super) fn node_update(ni: &NodeInstance, pool: &NodePool, node: &Node) -> Option<NodeUpdate> {
     let raw = ni.annotations().get(NODE_POOL_SNAPSHOT)?;
     let (mut snapshot, mut previous) = match parse_snapshot(raw) {
         Ok(parsed) => parsed,
@@ -148,16 +145,33 @@ pub(super) fn node_update(
     };
     let empty = NodeProperties::default();
     let desired = pool.spec.node.as_ref().unwrap_or(&empty);
-    let labels = diff_labels(&mut previous.labels, &desired.labels);
+    let mut labels = diff_labels(&mut previous.labels, &desired.labels);
+    let live = node
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.taints.as_deref())
+        .unwrap_or_default();
     let taints = diff_taints(&mut previous.taints, &desired.taints, live);
     if labels.is_empty() && taints.is_none() {
         return None;
     }
 
+    if !labels.is_empty() {
+        snapshot["node"]["labels"] = json!(previous.labels);
+        labels.retain(|key, value| node.labels().get(key).map(String::as_str) != value.as_str());
+    }
+    // Only keys changing in this patch need to wait for the Node watch.
+    let mut pending_labels = BTreeSet::new();
+    if !labels.is_empty() {
+        for rule in &pool.spec.requirements {
+            if labels.contains_key(&rule.key) {
+                pending_labels.insert(rule.key.clone());
+            }
+        }
+    }
     let mut patch = json!({});
     if !labels.is_empty() {
         patch["metadata"]["labels"] = Value::Object(labels);
-        snapshot["node"]["labels"] = json!(previous.labels);
     }
     if let Some(taints) = taints {
         patch["spec"]["taints"] = json!(taints);
@@ -165,6 +179,7 @@ pub(super) fn node_update(
     }
     Some(NodeUpdate {
         patch,
+        pending_labels,
         snapshot: snapshot.to_string(),
     })
 }
@@ -174,18 +189,16 @@ impl<P: InstanceProvider> Controller<P> {
         &self,
         ni: &NodeInstance,
         node: &Node,
-        pool: &NodePool,
+        update: NodeUpdate,
     ) -> Result<(), Error> {
-        let live = node
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.taints.as_deref())
-            .unwrap_or_default();
-        let Some(update) = node_update(ni, pool, live) else {
-            return Ok(());
-        };
         // Repeating the same merge patch is safe if the snapshot write fails.
-        patch_node(&self.node_api, node, update.patch).await?;
+        if update
+            .patch
+            .as_object()
+            .is_some_and(|patch| !patch.is_empty())
+        {
+            patch_node(&self.node_api, node, update.patch).await?;
+        }
         let changes = json!({"metadata": {"annotations": {NODE_POOL_SNAPSHOT: update.snapshot}}});
         let patch = Patch::Merge(versioned_patch(ni, changes)?);
         self.api

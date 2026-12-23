@@ -29,7 +29,8 @@ use kube::runtime::controller::Action;
 use serde_json::{Value, json};
 
 use self::Registration::{InitializationTimedOut, Matched, Multiple, TimedOut, Waiting};
-use super::{Controller, Error, FINALIZER, drift, metadata, status};
+use super::drift::DriftCheck;
+use super::{Controller, Error, FINALIZER, metadata, status};
 use crate::controllers::conditions::{
     EPHEMERAL_TAINTS_EXIST, LAUNCHED, NODE_NOT_READY, READY, REGISTERED, RESOURCE_NOT_REGISTERED,
     STARTUP_TAINTS_EXIST, has_condition, ready_status, true_since,
@@ -47,8 +48,8 @@ use crate::model::node::{
     TAINT_UNREGISTERED, TAINT_UNSCHEDULABLE,
 };
 use crate::model::resources::units;
-use crate::providers::instance::InstanceProvider;
-use crate::runtime::RETRY_INTERVAL;
+use crate::providers::drift::DriftProvider;
+use crate::runtime::{CONFLICT_RETRY_INTERVAL, RETRY_INTERVAL};
 
 pub(super) enum Registration<'a> {
     Waiting(Duration),
@@ -99,7 +100,7 @@ pub(super) fn registration<'a>(
     }
 }
 
-impl<P: InstanceProvider> Controller<P> {
+impl<P: DriftProvider> Controller<P> {
     pub(super) async fn reconcile_node(&self, ni: &NodeInstance) -> Result<Action, Error> {
         let status = ni
             .status
@@ -178,17 +179,29 @@ impl<P: InstanceProvider> Controller<P> {
         nodes: &[Arc<Node>],
     ) -> Result<Action, Error> {
         let pool = metadata::resolve_pool(ni, &self.pools);
-        drift::update(
+        let node = match nodes {
+            [node] => Some(node.as_ref()),
+            _ => None,
+        };
+        let pending = node
+            .zip(pool.as_deref())
+            .and_then(|(node, pool)| metadata::node_update(ni, pool, node));
+        let check = DriftCheck {
             ni,
-            pool.as_deref(),
-            self.image_status(ni),
-            &mut status.conditions,
-        )
-        .await;
-        // A status write changes resourceVersion. Sync the Node on its watch event.
-        let status_updated = self.save_status(ni, status).await?;
-        if !status_updated && let ([node], Some(pool)) = (nodes, pool) {
-            self.sync_pool_changes(ni, node, &pool).await?;
+            pool: pool.as_deref(),
+            node,
+            pending: pending.as_ref(),
+        };
+        self.update_drift(check, &mut status.conditions).await;
+        // A status write changes resourceVersion. Sync the snapshot on its watch event.
+        if !self.save_status(ni, status).await?
+            && let (Some(node), Some(update)) = (node, pending)
+        {
+            if !update.pending_labels.is_empty() {
+                patch_node(&self.node_api, node, update.patch).await?;
+                return Ok(Action::requeue(CONFLICT_RETRY_INTERVAL));
+            }
+            self.sync_pool_changes(ni, node, update).await?;
         }
         Ok(Action::requeue(DRIFT_REFRESH_INTERVAL))
     }

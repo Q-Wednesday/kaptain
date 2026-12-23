@@ -301,8 +301,6 @@ fn configured_vm_overhead_is_applied_before_kubelet_reservations() {
 
 #[test]
 fn image_drift_uses_all_compatible_amis_from_the_current_generation() {
-    use crate::providers::instance::ImageStatus::{Changed, Current, Unknown};
-
     let catalog = launch_catalog();
     let mut template = template(&[]);
     template.metadata.generation = Some(2);
@@ -316,15 +314,15 @@ fn image_drift_uses_all_compatible_amis_from_the_current_generation() {
         .push(ami("ami-unsupported", LABEL_REGION, "us-east-1"));
 
     for (generation, ready, image, expected) in [
-        (1, STATUS_TRUE, "ami-old", Unknown),
-        (2, STATUS_FALSE, "ami-old", Unknown),
-        (2, STATUS_TRUE, "ami-old", Changed),
-        (2, STATUS_TRUE, "ami-arm", Changed),
-        (2, STATUS_TRUE, "ami-unsupported", Changed),
-        (2, STATUS_TRUE, "ami-test", Current),
+        (1, STATUS_TRUE, "ami-old", None),
+        (2, STATUS_FALSE, "ami-old", None),
+        (2, STATUS_TRUE, "ami-old", Some(false)),
+        (2, STATUS_TRUE, "ami-arm", Some(false)),
+        (2, STATUS_TRUE, "ami-unsupported", Some(false)),
+        (2, STATUS_TRUE, "ami-test", Some(true)),
     ] {
         template.status.as_mut().unwrap().conditions = vec![ami_condition(generation, ready)];
-        let actual = catalog.image_status(&template, "m5.large", image);
+        let actual = catalog.image_matches(&template, "m5.large", image);
         assert_eq!(actual, expected, "{image} ({generation}, {ready})");
     }
 }

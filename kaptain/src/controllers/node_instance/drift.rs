@@ -14,60 +14,168 @@
 
 //! Report drift independently of readiness and disruption budgets.
 
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
 use futures_util::FutureExt;
+use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::jiff::Timestamp;
+use kaptain_api::v1alpha1::node_pool::Requirement;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::{Resource, ResourceExt};
 
 use super::Controller;
+use super::metadata::NodeUpdate;
 use crate::controllers::conditions::{
-    DRIFTED, IMAGE_CHANGED, IMAGE_UNRESOLVED, NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE,
-    STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_REF_CHANGED, set_condition,
+    DRIFTED, NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE, REQUIREMENTS_CHANGED,
+    REQUIREMENTS_UNRESOLVED, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_REF_CHANGED,
+    set_condition,
 };
-use crate::labels::LABEL_INSTANCE_TYPE;
-use crate::providers::instance::{ImageStatus, InstanceProvider};
+use crate::labels::{
+    LABEL_ARCH, LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_OS, LABEL_REGION,
+    LABEL_ZONE,
+};
+use crate::model::requirements::satisfies;
+use crate::providers::drift::{DriftProvider, DriftStatus};
 
-impl<P: InstanceProvider> Controller<P> {
-    pub(super) async fn image_status(&self, ni: &NodeInstance) -> ImageStatus {
-        let image = ni.status.as_ref().and_then(|s| s.image_id.as_deref());
-        let machine = ni.labels().get(LABEL_INSTANCE_TYPE);
-        let (Some(image), Some(machine)) = (image.filter(|id| !id.is_empty()), machine) else {
-            return ImageStatus::Unknown;
-        };
+pub(super) struct DriftCheck<'a> {
+    pub(super) ni: &'a NodeInstance,
+    pub(super) pool: Option<&'a NodePool>,
+    pub(super) node: Option<&'a Node>,
+    pub(super) pending: Option<&'a NodeUpdate>,
+}
+
+impl<P: DriftProvider> Controller<P> {
+    pub(super) async fn update_drift(
+        &self,
+        check: DriftCheck<'_>,
+        conditions: &mut Vec<Condition>,
+    ) {
         // A cold template cache must not delay the first Ready update.
-        let Some(Ok(template)) = self.template(ni).now_or_never() else {
-            return ImageStatus::Unknown;
-        };
-        if template.meta().deletion_timestamp.is_some() {
-            return ImageStatus::Unknown;
-        }
-        self.provider.image_status(&template, machine, image).await
+        let template = self
+            .template(check.ni)
+            .now_or_never()
+            .and_then(Result::ok)
+            .filter(|t| t.meta().deletion_timestamp.is_none());
+        let status = check
+            .evaluate(self.provider.as_ref(), template.as_deref())
+            .await;
+        set_drift(check.ni, conditions, status);
     }
 }
 
-pub(super) async fn update(
-    ni: &NodeInstance,
-    pool: Option<&NodePool>,
-    image: impl Future<Output = ImageStatus>,
-    conditions: &mut Vec<Condition>,
-) {
-    let original = &ni.spec.template_ref;
-    let (state, reason, message) = match pool.map(|p| &p.spec.template_ref) {
-        None => (
-            STATUS_UNKNOWN,
-            NODE_POOL_UNAVAILABLE,
-            "Cannot resolve the owning NodePool".into(),
-        ),
-        Some(current) if current != original => (
-            STATUS_TRUE,
-            TEMPLATE_REF_CHANGED,
-            format!(
-                "NodePool templateRef changed from {}/{} to {}/{}",
-                original.kind, original.name, current.kind, current.name
+impl DriftCheck<'_> {
+    async fn evaluate<P: DriftProvider>(
+        &self,
+        provider: &P,
+        template: Option<&P::Template>,
+    ) -> DriftStatus {
+        let Some(pool) = self.pool else {
+            return DriftStatus::Unknown(
+                NODE_POOL_UNAVAILABLE,
+                "Cannot resolve the owning NodePool".into(),
+            );
+        };
+        let ni = self.ni;
+        let original = &ni.spec.template_ref;
+        let current = &pool.spec.template_ref;
+        if original != current {
+            return DriftStatus::Changed(
+                TEMPLATE_REF_CHANGED,
+                format!(
+                    "NodePool templateRef changed from {}/{} to {}/{}",
+                    original.kind, original.name, current.kind, current.name
+                ),
+            );
+        }
+        let requirements = self.requirements(provider, pool).await;
+        if matches!(requirements, DriftStatus::Changed(..)) {
+            return requirements;
+        }
+        let template = provider.template_drift(ni, template).await;
+        // Confirmed drift takes precedence over missing inputs.
+        match (requirements, template) {
+            (_, changed @ DriftStatus::Changed(..)) => changed,
+            (unknown @ DriftStatus::Unknown(..), _) => unknown,
+            (_, template) => template,
+        }
+    }
+
+    async fn requirements<P: DriftProvider>(&self, provider: &P, pool: &NodePool) -> DriftStatus {
+        let ni = self.ni;
+        let live = self.node.map(ResourceExt::labels);
+        let mut machine = ni.labels().get(LABEL_INSTANCE_TYPE);
+        let mut catalog = None;
+        let mut unknown = None;
+        // Only explicit requirements constrain running instances.
+        for rule in &pool.spec.requirements {
+            let key = rule.key.as_str();
+            if self
+                .pending
+                .is_some_and(|update| update.pending_labels.contains(key))
+            {
+                unknown = Some(key);
+                continue;
+            }
+            let labels = if P::is_machine_label(key) && !live.is_some_and(|l| l.contains_key(key)) {
+                // The Node watch may not have observed registration labels yet.
+                if let Some(name) = machine.take() {
+                    catalog = provider.registration_labels(name).await;
+                }
+                catalog.as_ref()
+            } else {
+                live
+            };
+            let matched = matches_requirement(rule, ni, pool, labels);
+            match matched {
+                Some(false) => {
+                    return DriftStatus::Changed(
+                        REQUIREMENTS_CHANGED,
+                        format!(
+                            "The running instance no longer satisfies the NodePool requirement for {key}"
+                        ),
+                    );
+                }
+                None => unknown = Some(key),
+                Some(true) => {}
+            }
+        }
+        match unknown {
+            Some(key) => DriftStatus::Unknown(
+                REQUIREMENTS_UNRESOLVED,
+                format!("Cannot verify the NodePool requirement for {key}"),
             ),
-        ),
-        Some(_) => image_condition(image.await),
+            None => DriftStatus::Current,
+        }
+    }
+}
+
+fn matches_requirement(
+    rule: &Requirement,
+    ni: &NodeInstance,
+    pool: &NodePool,
+    labels: Option<&BTreeMap<String, String>>,
+) -> Option<bool> {
+    let key = rule.key.as_str();
+    let value = match key {
+        LABEL_NODE_POOL => Some(pool.metadata.name.as_deref()?),
+        LABEL_INSTANCE_TYPE | LABEL_ZONE | LABEL_CAPACITY_TYPE => {
+            Some(ni.labels().get(key)?.as_str())
+        }
+        LABEL_ARCH | LABEL_OS | LABEL_REGION => Some(labels?.get(key)?.as_str()),
+        _ => labels?.get(key).map(String::as_str),
+    };
+    Some(satisfies(rule, value))
+}
+
+fn set_drift(ni: &NodeInstance, conditions: &mut Vec<Condition>, status: DriftStatus) {
+    let (state, reason, message) = match status {
+        DriftStatus::Current => (STATUS_FALSE, NO_DRIFT_DETECTED, String::new()),
+        DriftStatus::Changed(reason, message) => (STATUS_TRUE, reason, message),
+        DriftStatus::Unknown(reason, message) => (STATUS_UNKNOWN, reason, message),
     };
     set_condition(
         conditions,
@@ -78,20 +186,4 @@ pub(super) async fn update(
         ni.metadata.generation.unwrap_or_default(),
         &Time(Timestamp::now()),
     );
-}
-
-fn image_condition(image: ImageStatus) -> (&'static str, &'static str, String) {
-    match image {
-        ImageStatus::Current => (STATUS_FALSE, NO_DRIFT_DETECTED, String::new()),
-        ImageStatus::Changed => (
-            STATUS_TRUE,
-            IMAGE_CHANGED,
-            "The running image no longer matches the template for this instance type".into(),
-        ),
-        ImageStatus::Unknown => (
-            STATUS_UNKNOWN,
-            IMAGE_UNRESOLVED,
-            "Cannot verify the running image against the current template".into(),
-        ),
-    }
 }

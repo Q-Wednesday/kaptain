@@ -40,6 +40,7 @@ use self::nodes::{LiveList, Registrations};
 use super::conditions::{RELEASED, has_condition};
 use super::node_template::NodeTemplate;
 use super::nomination::{ATTEMPT, FINALIZER};
+use crate::providers::drift::DriftProvider;
 use crate::providers::instance::{InstanceProvider, Termination};
 use crate::runtime::{ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler, SharedStore};
 
@@ -78,7 +79,7 @@ impl Error {
     }
 }
 
-pub(super) fn register<P: InstanceProvider<Template: NodeTemplate>>(
+pub(super) fn register<P: DriftProvider<Template: NodeTemplate>>(
     manager: &mut Manager,
     client: Client,
     template_api: &Api<P::Template>,
@@ -113,7 +114,7 @@ fn uid(ni: &NodeInstance) -> Result<&str, Error> {
         .ok_or(Error::Invalid("missing NodeInstance UID"))
 }
 
-impl<P: InstanceProvider> Reconciler for Controller<P> {
+impl<P: DriftProvider> Reconciler for Controller<P> {
     type Resource = NodeInstance;
     type Error = FinalizerError<Error>;
 

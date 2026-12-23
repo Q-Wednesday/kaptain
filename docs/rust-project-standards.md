@@ -34,6 +34,7 @@ Reuse the NodePool, provisioning, and NodeInstance controllers across clouds.
 | [`NodeTemplate`](../kaptain/src/controllers/node_template.rs) | Template CR | Expose status conditions. |
 | [`InstanceCatalog`](../kaptain/src/controllers/instance_type.rs) | Provider | Set `Template` to the template CR type and resolve it into [`InstanceType`](../kaptain/src/model/instance_type.rs) candidates. |
 | [`InstanceProvider`](../kaptain/src/providers/instance.rs) | Provider | Plan, create, look up, and terminate instances. |
+| [`DriftProvider`](../kaptain/src/providers/drift.rs) | Provider | Identify machine labels and check running instances against the current template. |
 
 `CandidateResolver` handles pool eligibility, limits, and DaemonSet overhead.
 The NodeInstance controller owns retries, registration, draining, and finalization.
