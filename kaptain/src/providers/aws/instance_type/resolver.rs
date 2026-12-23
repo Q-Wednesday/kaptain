@@ -21,11 +21,12 @@ use kaptain_api::v1alpha1::AWSNodeTemplate;
 
 use super::{InstanceSpec, InstanceTypeCatalog, InstanceTypes, pricing};
 use crate::model::instance_type::{Capacity, InstanceType};
-use crate::model::requirements::matches_selector;
 use crate::model::resources::Allocatable;
 use crate::providers::aws::disk::{DiskError, DiskInputs, DiskSizes, Disks};
 use crate::providers::aws::launch_template::LaunchTemplateError::{self, Invalid};
-use crate::providers::aws::validate_launch_family;
+use crate::providers::aws::{AMIS_READY, validate_launch_family};
+use crate::providers::instance::ImageStatus;
+use crate::runtime::conditions::{STATUS_TRUE, condition_status};
 
 pub(crate) struct ResolvedTemplate {
     version: Option<String>,
@@ -45,6 +46,37 @@ impl InstanceSpec {
 }
 
 impl InstanceTypeCatalog {
+    pub(in crate::providers::aws) fn image_status(
+        &self,
+        template: &AWSNodeTemplate,
+        machine: &str,
+        image_id: &str,
+    ) -> ImageStatus {
+        let (Some(status), Some(spec)) = (&template.status, self.types.get(machine)) else {
+            return ImageStatus::Unknown;
+        };
+        if status.amis.is_empty()
+            || validate_launch_family(&template.spec.ami_family).is_err()
+            || condition_status(&status.conditions, AMIS_READY, template.metadata.generation)
+                != STATUS_TRUE
+        {
+            return ImageStatus::Unknown;
+        }
+        // A launch chooses one AMI. An existing instance may use any compatible AMI.
+        let Some(ami) = status.amis.iter().find(|ami| ami.id == image_id) else {
+            return ImageStatus::Changed;
+        };
+        if spec
+            .architectures
+            .iter()
+            .any(|arch| spec.matches_ami(ami, arch))
+        {
+            ImageStatus::Current
+        } else {
+            ImageStatus::Changed
+        }
+    }
+
     // A running machine is still valid if its AMI or zone vanished from current offerings.
     pub(crate) fn launched_resources(
         &self,
@@ -189,17 +221,12 @@ impl InstanceTypeCatalog {
         arch: &str,
         storage: Option<i64>,
     ) -> Option<(InstanceType, &'t str)> {
-        let labels = spec.labels(name, &self.region, arch);
         let ami = template
             .status
             .as_ref()?
             .amis
             .iter()
-            .filter(|ami| {
-                ami.requirements
-                    .iter()
-                    .all(|req| matches_selector(req, labels.get(&req.key).map(String::as_str)))
-            })
+            .filter(|ami| spec.matches_ami(ami, arch))
             .min_by_key(|ami| &ami.id)?;
         let offerings = spec.offerings(name, zones, &self.spot);
         if offerings.is_empty() {
@@ -207,6 +234,7 @@ impl InstanceTypeCatalog {
         }
         let (capacity, allocatable) =
             spec.resources(&template.spec, arch, storage, self.vm_memory_overhead_bps)?;
+        let labels = spec.labels(name, &self.region, arch);
         tracing::trace!(
             template = template.metadata.name.as_deref().unwrap_or_default(),
             name,

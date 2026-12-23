@@ -27,11 +27,13 @@ use super::gc::protected_profiles;
 use super::status::template_status;
 use super::{ReconcileError, ensure_unreferenced, refresh_interval};
 use crate::controllers::conditions::{
-    AMIS_READY, BLOCK_DEVICE_MAPPINGS_READY, INVALID_BLOCK_DEVICE_MAPPING, READY, STATUS_FALSE,
-    STATUS_TRUE, UNSUPPORTED_AMI_FAMILY,
+    BLOCK_DEVICE_MAPPINGS_READY, INVALID_BLOCK_DEVICE_MAPPING, READY, STATUS_FALSE, STATUS_TRUE,
+    UNSUPPORTED_AMI_FAMILY,
 };
-use crate::controllers::defaults::REFRESH_INTERVAL;
-use crate::providers::aws::{InstanceProfileError, SubnetResolutionError, profile_name};
+use crate::controllers::defaults::DRIFT_REFRESH_INTERVAL;
+use crate::providers::aws::{
+    AMIS_READY, InstanceProfileError, SubnetResolutionError, profile_name,
+};
 use crate::runtime::RETRY_INTERVAL;
 
 fn template() -> AWSNodeTemplate {
@@ -181,7 +183,7 @@ fn unsupported_launch_family_still_retries_failed_dependencies() {
     let recovered = resolved_status(&template, now(2));
     assert_eq!(
         refresh_interval(&recovered.conditions, generation),
-        REFRESH_INTERVAL
+        DRIFT_REFRESH_INTERVAL
     );
 }
 

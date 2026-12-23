@@ -35,7 +35,7 @@ use crate::controllers::conditions::{
     STARTUP_TAINTS_EXIST, has_condition, ready_status, true_since,
 };
 use crate::controllers::defaults::{
-    INITIALIZATION_TIMEOUT_SECONDS, REFRESH_INTERVAL, REGISTRATION_TIMEOUT_SECONDS,
+    DRIFT_REFRESH_INTERVAL, INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS,
 };
 use crate::controllers::patch_node;
 use crate::labels::{
@@ -178,13 +178,19 @@ impl<P: InstanceProvider> Controller<P> {
         nodes: &[Arc<Node>],
     ) -> Result<Action, Error> {
         let pool = metadata::resolve_pool(ni, &self.pools);
-        drift::update(ni, pool.as_deref(), &mut status.conditions);
+        drift::update(
+            ni,
+            pool.as_deref(),
+            self.image_status(ni),
+            &mut status.conditions,
+        )
+        .await;
         // A status write changes resourceVersion. Sync the Node on its watch event.
         let status_updated = self.save_status(ni, status).await?;
         if !status_updated && let ([node], Some(pool)) = (nodes, pool) {
             self.sync_pool_changes(ni, node, &pool).await?;
         }
-        Ok(Action::requeue(REFRESH_INTERVAL))
+        Ok(Action::requeue(DRIFT_REFRESH_INTERVAL))
     }
 
     async fn sync_node(

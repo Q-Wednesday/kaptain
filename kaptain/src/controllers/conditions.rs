@@ -38,6 +38,8 @@ pub(crate) const INITIALIZED: &str = "Initialized";
 pub(super) const DRIFTED: &str = "Drifted";
 pub(super) const NO_DRIFT_DETECTED: &str = "NoDriftDetected";
 pub(super) const TEMPLATE_REF_CHANGED: &str = "TemplateRefChanged";
+pub(super) const IMAGE_CHANGED: &str = "ImageChanged";
+pub(super) const IMAGE_UNRESOLVED: &str = "ImageUnresolved";
 pub(super) const NODE_POOL_UNAVAILABLE: &str = "NodePoolUnavailable";
 pub(crate) const FAILED: &str = "Failed";
 pub(crate) const RELEASED: &str = "Released";
@@ -45,7 +47,6 @@ pub(crate) const SUBNETS_READY: &str = "SubnetsReady";
 pub(crate) const SECURITY_GROUPS_READY: &str = "SecurityGroupsReady";
 pub(crate) const BLOCK_DEVICE_MAPPINGS_READY: &str = "BlockDeviceMappingsReady";
 pub(crate) const INVALID_BLOCK_DEVICE_MAPPING: &str = "InvalidBlockDeviceMapping";
-pub(crate) const AMIS_READY: &str = "AMIsReady";
 pub(crate) const INSTANCE_PROFILE_READY: &str = "InstanceProfileReady";
 
 pub(crate) const SUBNETS_NOT_FOUND: &str = "SubnetsNotFound";
