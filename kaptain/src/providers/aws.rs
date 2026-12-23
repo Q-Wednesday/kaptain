@@ -42,6 +42,7 @@ pub(crate) use subnet::SubnetResolutionError;
 
 use self::launch_template::LaunchTemplates;
 
+pub(crate) const AMIS_READY: &str = "AMIsReady";
 const OWNER_TAG: &str = "kaptain.sh/awsnodetemplate-uid";
 
 mod error_code {

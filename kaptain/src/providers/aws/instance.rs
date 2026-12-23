@@ -39,7 +39,8 @@ use crate::labels::LABEL_NODE_POOL;
 use crate::model::instance_type::{Capacity, CapacityType};
 use crate::model::resources::Allocatable;
 use crate::providers::instance::{
-    CloudInstance, InstanceProvider, LaunchAttempt, LaunchFailure, LaunchPlan, Termination,
+    CloudInstance, ImageStatus, InstanceProvider, LaunchAttempt, LaunchFailure, LaunchPlan,
+    Termination,
 };
 
 pub(super) const NODE_INSTANCE_TAG: &str = "kaptain.sh/nodeinstance-uid";
@@ -186,6 +187,18 @@ impl InstanceProvider for AWSProvider {
             format!("sha256:{digest}")
         });
         serde_json::to_string(&spec).expect("serializable AWSNodeTemplate spec")
+    }
+
+    async fn image_status(
+        &self,
+        template: &AWSNodeTemplate,
+        machine: &str,
+        image_id: &str,
+    ) -> ImageStatus {
+        self.instance_types
+            .read()
+            .await
+            .image_status(template, machine, image_id)
     }
 
     async fn plan_instance(

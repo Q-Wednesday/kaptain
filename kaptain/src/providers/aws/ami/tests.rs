@@ -17,8 +17,10 @@ use aws_sdk_ssm::types::error::ParameterNotFound;
 use http::StatusCode;
 
 use super::*;
-use crate::providers::aws::instance_type::tests::{launch_catalog, template};
+use crate::providers::aws::instance_type::tests::{ami_condition, launch_catalog, template};
 use crate::providers::aws::tests::assert_filters;
+use crate::providers::instance::ImageStatus::{Changed, Current};
+use crate::runtime::conditions::STATUS_TRUE;
 
 #[test]
 fn aliases_use_the_cluster_minor_and_family_specific_release_paths() {
@@ -115,9 +117,12 @@ fn alias_requirements_separate_standard_and_nvidia_images() {
 }
 
 #[test]
-fn launch_selects_alias_images_by_gpu_manufacturer() {
+fn launch_and_drift_match_alias_images_by_gpu_manufacturer() {
     let mut template = template(&["us-east-1a"]);
-    template.status.as_mut().unwrap().amis = [
+    template.metadata.generation = Some(1);
+    let status = template.status.as_mut().unwrap();
+    status.conditions.push(ami_condition(1, STATUS_TRUE));
+    status.amis = [
         ("ami-aaaa", Variant::Standard),
         ("ami-bbbb", Variant::Nvidia),
     ]
@@ -131,14 +136,19 @@ fn launch_selects_alias_images_by_gpu_manufacturer() {
     .into();
 
     let catalog = launch_catalog();
-    for (name, expected) in [
-        ("m5.large", Some("ami-aaaa")),
-        ("g5.xlarge", Some("ami-bbbb")),
-        ("g4ad.xlarge", None),
+    for (name, expected, nvidia_status) in [
+        ("m5.large", Some("ami-aaaa"), Changed),
+        ("g5.xlarge", Some("ami-bbbb"), Current),
+        ("g4ad.xlarge", None, Changed),
     ] {
         let candidates = catalog
             .launch_candidates(&template, &[name.into()])
             .unwrap();
         assert_eq!(candidates.first().map(|(_, id, _)| *id), expected, "{name}");
+        assert_eq!(
+            catalog.image_status(&template, name, "ami-bbbb"),
+            nvidia_status,
+            "{name}"
+        );
     }
 }

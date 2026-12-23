@@ -91,15 +91,16 @@ fn launched() -> NodeInstance {
 }
 
 #[tokio::test]
-async fn drift_tracks_template_ref_changes_without_affecting_readiness() {
+async fn drift_tracks_template_and_image_changes_without_affecting_readiness() {
     use kube::Resource;
 
     use super::{drift, metadata};
     use crate::controllers::conditions::{
-        DRIFTED, NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE, STATUS_UNKNOWN, TEMPLATE_REF_CHANGED,
-        condition_status, set_ready,
+        DRIFTED, IMAGE_CHANGED, IMAGE_UNRESOLVED, NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE,
+        STATUS_UNKNOWN, TEMPLATE_REF_CHANGED, condition_status, set_ready,
     };
     use crate::controllers::tests::synced;
+    use crate::providers::instance::ImageStatus::{Changed, Current, Unknown};
 
     let mut pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
     pool.metadata.uid = Some("pool".into());
@@ -110,22 +111,30 @@ async fn drift_tracks_template_ref_changes_without_affecting_readiness() {
     let mut conditions = Vec::new();
     set_ready(&mut conditions, STATUS_TRUE, String::new(), 1, &now);
 
-    for (uid, name, state, reason) in [
-        ("pool", "new", STATUS_TRUE, TEMPLATE_REF_CHANGED),
-        ("pool", "default", STATUS_FALSE, NO_DRIFT_DETECTED),
-        ("other", "default", STATUS_UNKNOWN, NODE_POOL_UNAVAILABLE),
+    let resolve = |pool| metadata::resolve_pool(&ni, &synced([pool]));
+    pool.spec.template_ref = ni.spec.template_ref.clone();
+    let current = resolve(pool.clone());
+    pool.spec.template_ref.name = "new".into();
+    let changed = resolve(pool.clone());
+    pool.metadata.uid = Some("other".into());
+    let missing = resolve(pool);
+
+    for (owner, image, state, reason) in [
+        (&changed, None, STATUS_TRUE, TEMPLATE_REF_CHANGED),
+        (&current, Some(Changed), STATUS_TRUE, IMAGE_CHANGED),
+        (&current, Some(Unknown), STATUS_UNKNOWN, IMAGE_UNRESOLVED),
+        (&current, Some(Current), STATUS_FALSE, NO_DRIFT_DETECTED),
+        (&missing, None, STATUS_UNKNOWN, NODE_POOL_UNAVAILABLE),
     ] {
-        pool.metadata.uid = Some(uid.into());
-        pool.spec.template_ref.name = name.into();
-        let owner = metadata::resolve_pool(&ni, &synced([pool.clone()]));
-        drift::update(&ni, owner.as_deref(), &mut conditions);
+        let lookup = async { image.expect("unexpected image lookup") };
+        drift::update(&ni, owner.as_deref(), lookup, &mut conditions).await;
         let condition = current_condition(&conditions, DRIFTED, Some(1)).unwrap();
         assert_eq!(condition.status, state);
         assert_eq!(condition.reason, reason);
         assert_eq!(condition_status(&conditions, READY, Some(1)), STATUS_TRUE);
     }
     let previous = conditions.clone();
-    drift::update(&ni, None, &mut conditions);
+    drift::update(&ni, None, async { Changed }, &mut conditions).await;
     assert_eq!(conditions, previous);
 }
 

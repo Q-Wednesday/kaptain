@@ -32,7 +32,7 @@ use thiserror::Error;
 use self::status::{DEPENDENCIES, template_status};
 use crate::controllers::cluster_version::ClusterVersion;
 use crate::controllers::conditions::{STATUS_TRUE, condition_status};
-use crate::controllers::defaults::REFRESH_INTERVAL;
+use crate::controllers::defaults::DRIFT_REFRESH_INTERVAL;
 use crate::providers::aws::{AWSProvider, InstanceProfileError};
 use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler};
 
@@ -234,7 +234,7 @@ fn refresh_interval(conditions: &[Condition], generation: i64) -> Duration {
         .iter()
         .all(|kind| condition_status(conditions, kind, Some(generation)) == STATUS_TRUE)
     {
-        REFRESH_INTERVAL
+        DRIFT_REFRESH_INTERVAL
     } else {
         RETRY_INTERVAL
     }

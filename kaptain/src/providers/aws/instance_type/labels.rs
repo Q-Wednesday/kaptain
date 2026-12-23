@@ -16,12 +16,15 @@
 
 use std::collections::BTreeMap;
 
+use kaptain_api::v1alpha1::aws_node_template::AMI;
+
 use super::{InstanceSpec, InstanceTypeCatalog};
 use crate::labels::{
     LABEL_ARCH, LABEL_INSTANCE_CATEGORY, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY,
     LABEL_INSTANCE_GENERATION, LABEL_INSTANCE_GPU_COUNT, LABEL_INSTANCE_GPU_MANUFACTURER,
     LABEL_INSTANCE_MEMORY, LABEL_INSTANCE_SIZE, LABEL_INSTANCE_TYPE, LABEL_OS, LABEL_REGION,
 };
+use crate::model::requirements::matches_selector;
 use crate::model::resources::{RESOURCE_AMD_GPU, RESOURCE_NVIDIA_GPU};
 
 impl InstanceTypeCatalog {
@@ -31,6 +34,30 @@ impl InstanceTypeCatalog {
 }
 
 impl InstanceSpec {
+    pub(super) fn matches_ami(&self, ami: &AMI, arch: &str) -> bool {
+        // Resolved AMIs currently constrain only architecture and GPU drivers.
+        ami.requirements.iter().all(|req| match req.key.as_str() {
+            LABEL_ARCH => matches_selector(req, Some(arch)),
+            LABEL_INSTANCE_GPU_COUNT => matches_selector(req, self.gpu_count_label().as_deref()),
+            LABEL_INSTANCE_GPU_MANUFACTURER => matches_selector(req, self.gpu_manufacturer()),
+            _ => false,
+        })
+    }
+
+    fn gpu_count_label(&self) -> Option<String> {
+        (!self.gpus.is_empty()).then(|| self.gpus.values().sum::<i32>().to_string())
+    }
+
+    fn gpu_manufacturer(&self) -> Option<&'static str> {
+        if self.gpus.contains_key(RESOURCE_AMD_GPU) {
+            Some("amd")
+        } else if self.gpus.contains_key(RESOURCE_NVIDIA_GPU) {
+            Some("nvidia")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn labels(&self, name: &str, region: &str, arch: &str) -> BTreeMap<String, String> {
         let mut labels = self.machine_labels(name);
         labels.extend([
@@ -47,17 +74,11 @@ impl InstanceSpec {
             (LABEL_INSTANCE_CPU.into(), self.vcpus.to_string()),
             (LABEL_INSTANCE_MEMORY.into(), self.memory_mib.to_string()),
         ]);
-        if !self.gpus.is_empty() {
-            labels.insert(
-                LABEL_INSTANCE_GPU_COUNT.into(),
-                self.gpus.values().sum::<i32>().to_string(),
-            );
+        if let Some(count) = self.gpu_count_label() {
+            labels.insert(LABEL_INSTANCE_GPU_COUNT.into(), count);
         }
-        for (resource, manufacturer) in [(RESOURCE_NVIDIA_GPU, "nvidia"), (RESOURCE_AMD_GPU, "amd")]
-        {
-            if self.gpus.contains_key(resource) {
-                labels.insert(LABEL_INSTANCE_GPU_MANUFACTURER.into(), manufacturer.into());
-            }
+        if let Some(manufacturer) = self.gpu_manufacturer() {
+            labels.insert(LABEL_INSTANCE_GPU_MANUFACTURER.into(), manufacturer.into());
         }
         if let Some((family, size)) = name.split_once('.') {
             labels.insert(LABEL_INSTANCE_FAMILY.into(), family.into());

@@ -20,15 +20,20 @@ use aws_sdk_ec2::types::{
     InstanceType, MemoryInfo, NetworkInfo, ProcessorInfo, SpotPrice, VCpuInfo,
 };
 use k8s_openapi::api::core::v1::NodeSelectorRequirement;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::aws_node_template::{AMI, AMIFamily, Subnet, VolumeType};
 
 use super::*;
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_ARCH, LABEL_INSTANCE_FAMILY, LABEL_REGION};
+use crate::model::requirements::IN;
 use crate::model::resources::{
     RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
 };
+use crate::providers::aws::AMIS_READY;
+use crate::runtime::conditions::{STATUS_FALSE, STATUS_TRUE};
 
 pub(in crate::providers::aws) fn template(zones: &[&str]) -> AWSNodeTemplate {
     let mut template: AWSNodeTemplate =
@@ -41,16 +46,31 @@ pub(in crate::providers::aws) fn template(zones: &[&str]) -> AWSNodeTemplate {
             zone: (*zone).into(),
         })
         .collect();
-    status.amis.push(AMI {
-        id: "ami-test".into(),
+    status.amis.push(ami("ami-test", LABEL_ARCH, ARCH_AMD64));
+    template
+}
+
+pub(in crate::providers::aws) fn ami_condition(generation: i64, status: &str) -> Condition {
+    Condition {
+        type_: AMIS_READY.into(),
+        status: status.into(),
+        observed_generation: Some(generation),
+        last_transition_time: Time(Timestamp::UNIX_EPOCH),
+        reason: AMIS_READY.into(),
+        message: String::new(),
+    }
+}
+
+fn ami(id: &str, key: &str, value: &str) -> AMI {
+    AMI {
+        id: id.into(),
         name: None,
         requirements: vec![NodeSelectorRequirement {
-            key: LABEL_ARCH.into(),
-            operator: "In".into(),
-            values: Some(vec![ARCH_AMD64.into()]),
+            key: key.into(),
+            operator: IN.into(),
+            values: Some(vec![value.into()]),
         }],
-    });
-    template
+    }
 }
 
 fn instance(name: &str, classes: &[UsageClassType]) -> InstanceTypeInfo {
@@ -277,6 +297,36 @@ fn configured_vm_overhead_is_applied_before_kubelet_reservations() {
         "7761Mi"
     );
     assert_eq!(entry.types[0].allocatable[RESOURCE_MEMORY], 7087 << 20);
+}
+
+#[test]
+fn image_drift_uses_all_compatible_amis_from_the_current_generation() {
+    use crate::providers::instance::ImageStatus::{Changed, Current, Unknown};
+
+    let catalog = launch_catalog();
+    let mut template = template(&[]);
+    template.metadata.generation = Some(2);
+    let status = template.status.as_mut().unwrap();
+    status
+        .amis
+        .insert(0, ami("ami-first", LABEL_ARCH, ARCH_AMD64));
+    status.amis.push(ami("ami-arm", LABEL_ARCH, ARCH_ARM64));
+    status
+        .amis
+        .push(ami("ami-unsupported", LABEL_REGION, "us-east-1"));
+
+    for (generation, ready, image, expected) in [
+        (1, STATUS_TRUE, "ami-old", Unknown),
+        (2, STATUS_FALSE, "ami-old", Unknown),
+        (2, STATUS_TRUE, "ami-old", Changed),
+        (2, STATUS_TRUE, "ami-arm", Changed),
+        (2, STATUS_TRUE, "ami-unsupported", Changed),
+        (2, STATUS_TRUE, "ami-test", Current),
+    ] {
+        template.status.as_mut().unwrap().conditions = vec![ami_condition(generation, ready)];
+        let actual = catalog.image_status(&template, "m5.large", image);
+        assert_eq!(actual, expected, "{image} ({generation}, {ready})");
+    }
 }
 
 #[test]
