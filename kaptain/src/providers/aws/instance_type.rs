@@ -16,6 +16,7 @@
 
 mod availability;
 mod capacity;
+mod cpu_normalization;
 mod labels;
 mod pricing;
 mod resolver;
@@ -75,6 +76,8 @@ pub(crate) struct InstanceTypeCatalog {
 struct InstanceSpec {
     architectures: Vec<&'static str>,
     vcpus: i32,
+    /// Relative throughput per vCPU. Capacity and reservations use the physical count.
+    cpu_performance_ratio: Option<f64>,
     memory_mib: i64,
     gpus: BTreeMap<&'static str, i32>,
     max_enis: Option<i32>,
@@ -114,8 +117,10 @@ impl AWSProvider {
         let mut offerings = 0;
         let mut unknown_usage = 0;
         let mut on_demand_prices = 0;
+        let mut types_with_cpu_ratio = 0;
         for (name, spec) in &mut types {
             spec.zones = zones.remove(name).unwrap_or_default();
+            spec.cpu_performance_ratio = cpu_normalization::lookup(name);
             spec.on_demand = prices
                 .get(name.as_str())
                 .copied()
@@ -124,10 +129,12 @@ impl AWSProvider {
             offerings += spec.zones.len() * spec.capacity_types.len();
             unknown_usage += usize::from(spec.capacity_types.is_empty());
             on_demand_prices += usize::from(spec.on_demand.is_some());
+            types_with_cpu_ratio += usize::from(spec.cpu_performance_ratio.is_some());
             tracing::trace!(
                 name,
                 architectures = ?spec.architectures,
                 vcpus = spec.vcpus,
+                cpu_performance_ratio = ?spec.cpu_performance_ratio,
                 memory_mib = spec.memory_mib,
                 gpus = ?spec.gpus,
                 max_enis = spec.max_enis,
@@ -152,6 +159,7 @@ impl AWSProvider {
             offerings,
             unknown_usage,
             on_demand_prices,
+            types_with_cpu_ratio,
             elapsed_ms = started.elapsed().as_millis(),
             "Refreshed EC2 instance types"
         );
@@ -318,6 +326,7 @@ impl InstanceSpec {
         let spec = Self {
             architectures,
             vcpus,
+            cpu_performance_ratio: None,
             memory_mib,
             gpus,
             max_enis,
