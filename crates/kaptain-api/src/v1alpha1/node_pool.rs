@@ -21,8 +21,8 @@ use kube::{CustomResource, KubeSchema};
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
-use super::common::nonnegative_quantity;
 pub use super::common::{Requirement, RequirementOperator, ResourceRef};
+use super::common::{nonnegative_quantity, taint_list};
 
 /// Supply constraints, shared commitment references, and lifecycle policy.
 #[expect(
@@ -130,16 +130,12 @@ pub struct NodeProperties {
     ))]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[x_kube(validation = (
-        "self.all(t, t.key != 'kaptain.sh/unregistered')",
-        "kaptain.sh/unregistered is reserved for node registration"
-    ))]
+    #[schemars(schema_with = "pool_taint_list")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["key".into(), "effect".into()]))]
     pub taints: Vec<Taint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[x_kube(validation = (
-        "self.all(t, t.key != 'kaptain.sh/unregistered')",
-        "kaptain.sh/unregistered is reserved for node registration"
-    ))]
+    #[schemars(schema_with = "pool_taint_list")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["key".into(), "effect".into()]))]
     pub startup_taints: Vec<Taint>,
 }
 
@@ -221,6 +217,15 @@ fn default_disruption_rules() -> Vec<DisruptionRule> {
         duration: None,
         time_zone: default_time_zone(),
     }]
+}
+
+fn pool_taint_list(generate: &mut SchemaGenerator) -> Schema {
+    let mut list = taint_list(generate).to_value();
+    // Match the reserved domains skipped by the NodeInstance controller.
+    list["items"]["properties"]["key"]["not"] = serde_json::json!({
+        "pattern": "^kaptain[.]sh/|(^|[.])(kubernetes|k8s)[.]io/"
+    });
+    Schema::try_from(list).expect("taint list schema is an object")
 }
 
 fn nonnegative_duration(_: &mut SchemaGenerator) -> Schema {

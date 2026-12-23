@@ -12,10 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use k8s_openapi::api::core::v1::Taint;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::KubeSchema;
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
+
+// k8s-openapi represents Taint.effect as a String.
+pub const NO_SCHEDULE: &str = "NoSchedule";
+pub const PREFER_NO_SCHEDULE: &str = "PreferNoSchedule";
+pub const NO_EXECUTE: &str = "NoExecute";
 
 /// A cluster-scoped KAPTAIN resource reference identified by kind and name.
 #[derive(Clone, Debug, Deserialize, KubeSchema, PartialEq, Serialize)]
@@ -83,6 +89,12 @@ fn requirement_values(_: &mut SchemaGenerator) -> Schema {
         "maxItems": 100,
         "items": {"type": "string", "maxLength": 63}
     })
+}
+
+pub(super) fn taint_list(generate: &mut SchemaGenerator) -> Schema {
+    let mut item = Taint::json_schema(generate).to_value();
+    item["properties"]["effect"]["enum"] = [NO_SCHEDULE, PREFER_NO_SCHEDULE, NO_EXECUTE].into();
+    json_schema!({"type": "array", "items": item})
 }
 
 pub(super) fn nonnegative_quantity(_: &mut SchemaGenerator) -> Schema {

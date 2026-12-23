@@ -143,6 +143,10 @@ spec:
                       description: >-
                         Required. The effect of the taint on pods that do not tolerate the taint. Valid
                         effects are NoSchedule, PreferNoSchedule and NoExecute.
+                      enum:
+                      - NoSchedule
+                      - PreferNoSchedule
+                      - NoExecute
                       type: string
                     key:
                       description: Required. The taint key to be applied to a node.
@@ -159,6 +163,10 @@ spec:
                   - key
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - key
+                - effect
+                x-kubernetes-list-type: map
               taints:
                 items:
                   description: >-
@@ -169,6 +177,10 @@ spec:
                       description: >-
                         Required. The effect of the taint on pods that do not tolerate the taint. Valid
                         effects are NoSchedule, PreferNoSchedule and NoExecute.
+                      enum:
+                      - NoSchedule
+                      - PreferNoSchedule
+                      - NoExecute
                       type: string
                     key:
                       description: Required. The taint key to be applied to a node.
@@ -185,6 +197,10 @@ spec:
                   - key
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - key
+                - effect
+                x-kubernetes-list-type: map
               templateRef:
                 description: A cluster-scoped KAPTAIN resource reference identified by kind and name.
                 properties:

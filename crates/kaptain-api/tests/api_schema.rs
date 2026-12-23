@@ -241,14 +241,49 @@ fn pool_reserves_kaptain_labels_only_on_provisioned_nodes() {
 }
 
 #[test]
-fn pool_reserves_the_registration_taint() {
+fn taints_require_known_effects_and_unique_key_effect_pairs() {
+    let pool = schema(&NodePool::crd());
+    let instance = schema(&NodeInstance::crd());
+    for properties in [
+        &pool["properties"]["spec"]["properties"]["node"]["properties"],
+        &instance["properties"]["spec"]["properties"],
+    ] {
+        for field in ["taints", "startupTaints"] {
+            let list = &properties[field];
+            assert_eq!(list["x-kubernetes-list-type"], "map");
+            assert_eq!(list["x-kubernetes-list-map-keys"], json!(["key", "effect"]));
+            let validator = jsonschema::validator_for(list).unwrap();
+            let mut taints = json!([
+                {"key": "team", "effect": "NoSchedule"},
+                {"key": "team", "effect": "PreferNoSchedule"},
+                {"key": "team", "effect": "NoExecute"}
+            ]);
+            assert!(validator.is_valid(&taints));
+            taints[0]["effect"] = json!("NoSchdule");
+            assert!(!validator.is_valid(&taints));
+        }
+    }
+}
+
+#[test]
+fn pool_reserves_kaptain_and_kubernetes_taint_keys() {
     let crd = NodePool::crd();
     for field in ["taints", "startupTaints"] {
         let mut pool = sample::<NodePool>(POOL);
-        pool["spec"]["node"][field] = json!([{"key":"dedicated", "effect":"NoExecute"}]);
+        pool["spec"]["node"][field] = json!([
+            {"key": "dedicated", "effect": "NoExecute"},
+            {"key": "kaptain.sh.example/team", "effect": "NoSchedule"}
+        ]);
         assert!(accepts::<NodePoolSpec>(&crd, &pool));
-        pool["spec"]["node"][field][0]["key"] = json!("kaptain.sh/unregistered");
-        assert!(!accepts::<NodePoolSpec>(&crd, &pool));
+        for key in [
+            "kaptain.sh/unregistered",
+            "kaptain.sh/disrupting",
+            "node.kubernetes.io/not-ready",
+            "k8s.io/custom",
+        ] {
+            pool["spec"]["node"][field][0]["key"] = json!(key);
+            assert!(!accepts::<NodePoolSpec>(&crd, &pool), "{field}: {key}");
+        }
     }
 }
 

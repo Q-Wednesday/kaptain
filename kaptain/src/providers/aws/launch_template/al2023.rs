@@ -23,7 +23,7 @@ use serde_json::json;
 
 use super::LaunchTemplateError::{self, Invalid};
 use super::{LaunchTemplates, mime};
-use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, is_custom_node_label};
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, is_custom_node_key};
 use crate::model::instance_type::CapacityType;
 use crate::model::node::{NO_EXECUTE, TAINT_UNREGISTERED};
 
@@ -99,7 +99,7 @@ impl Cluster {
         script: Option<&str>,
     ) -> Result<String, LaunchTemplateError> {
         let mut labels = instance.labels().clone();
-        labels.retain(|key, _| key == LABEL_NODE_POOL || is_custom_node_label(key));
+        labels.retain(|key, _| key == LABEL_NODE_POOL || is_custom_node_key(key));
         labels.insert(LABEL_CAPACITY_TYPE.into(), capacity.as_str().into());
         let labels = labels
             .iter()

@@ -21,7 +21,7 @@ use kube::{CustomResource, KubeSchema};
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
-use super::common::{Requirement, ResourceRef, nonnegative_quantity};
+use super::common::{Requirement, ResourceRef, nonnegative_quantity, taint_list};
 
 /// Controller-generated request for one instance. Labels record the selected
 /// instance type, zone and capacity type.
@@ -79,8 +79,12 @@ pub struct NodeInstanceSpec {
     #[schemars(schema_with = "resource_list")]
     pub requests: BTreeMap<String, Quantity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(schema_with = "taint_list")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["key".into(), "effect".into()]))]
     pub taints: Vec<Taint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(schema_with = "taint_list")]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["key".into(), "effect".into()]))]
     pub startup_taints: Vec<Taint>,
 }
 
