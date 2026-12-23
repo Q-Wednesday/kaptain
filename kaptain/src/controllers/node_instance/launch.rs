@@ -30,10 +30,9 @@ use crate::labels::LABEL_CAPACITY_TYPE;
 use crate::model::instance_type::CapacityType;
 use crate::model::requirements::satisfies;
 use crate::providers::drift::DriftProvider;
-use crate::providers::instance::{LaunchAttempt, LaunchFailure};
+use crate::providers::instance::{LaunchAttempt, LaunchFailure, NODE_TEMPLATE_SNAPSHOT};
 use crate::runtime::RETRY_INTERVAL;
 
-const NODE_TEMPLATE_SNAPSHOT: &str = "kaptain.sh/nodetemplate-snapshot";
 // A stale attempt can still be recovered by tags, but never resubmitted indefinitely.
 const REPLAY_WINDOW_SECONDS: i64 = 5 * 60;
 // Avoid immediately reprovisioning the same pods when an entire request was rejected.

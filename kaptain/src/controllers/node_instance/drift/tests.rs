@@ -85,8 +85,8 @@ fn drift_matches_actual_labels_and_distinguishes_absent_from_unknown() {
 
 #[tokio::test]
 async fn drift_tracks_template_and_image_changes_without_affecting_readiness() {
-    let (provider, template) = drift_fixture();
     let (mut ni, mut pool) = workers();
+    let (provider, template) = drift_fixture(&mut ni);
     pool.metadata.uid = Some("pool".into());
     ni.owner_references_mut()
         .push(pool.controller_owner_ref(&()).unwrap());
@@ -128,8 +128,8 @@ async fn drift_tracks_template_and_image_changes_without_affecting_readiness() {
 
 #[tokio::test]
 async fn drift_pending_labels_do_not_mask_other_changes() {
-    let (provider, template) = drift_fixture();
     let (mut ni, mut pool) = workers();
+    let (provider, template) = drift_fixture(&mut ni);
     ni.annotations_mut().insert(
         NODE_POOL_SNAPSHOT.into(),
         json!({"node": {"labels": {"team": "old", "retire": "yes"}}}).to_string(),

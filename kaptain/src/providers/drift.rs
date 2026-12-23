@@ -36,3 +36,13 @@ pub(crate) enum DriftStatus {
     Changed(&'static str, String),
     Unknown(&'static str, String),
 }
+
+impl DriftStatus {
+    /// Confirmed drift takes precedence over missing inputs. Keep the first reason on ties.
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (&self, &other) {
+            (Self::Current, _) | (Self::Unknown(..), Self::Changed(..)) => other,
+            _ => self,
+        }
+    }
+}

@@ -95,13 +95,7 @@ impl DriftCheck<'_> {
         if matches!(requirements, DriftStatus::Changed(..)) {
             return requirements;
         }
-        let template = provider.template_drift(ni, template).await;
-        // Confirmed drift takes precedence over missing inputs.
-        match (requirements, template) {
-            (_, changed @ DriftStatus::Changed(..)) => changed,
-            (unknown @ DriftStatus::Unknown(..), _) => unknown,
-            (_, template) => template,
-        }
+        requirements.merge(provider.template_drift(ni, template).await)
     }
 
     async fn requirements<P: DriftProvider>(&self, provider: &P, pool: &NodePool) -> DriftStatus {
