@@ -12,22 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Synchronize NodePool labels in place while preserving unrelated Node metadata.
+//! Synchronize NodePool labels and taints in place.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures_util::FutureExt;
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::core::v1::{Node, Taint};
+use kaptain_api::v1alpha1::node_pool::NodeProperties;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
 use kube::api::{Patch, PatchParams};
 use kube::runtime::reflector::ObjectRef;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Controller, Error};
 use crate::controllers::{NODE_POOL_SNAPSHOT, patch_node, versioned_patch};
-use crate::labels::is_custom_node_label;
+use crate::labels::is_custom_node_key;
 use crate::providers::instance::InstanceProvider;
 use crate::runtime::SharedStore;
 
@@ -47,85 +49,143 @@ pub(super) fn resolve_pool(
     })
 }
 
-pub(super) struct LabelUpdate {
-    pub(super) patch: Map<String, Value>,
+pub(super) struct NodeUpdate {
+    pub(super) patch: Value,
     pub(super) snapshot: String,
-}
-
-// Update only the labels in the saved spec, preserving any fields unknown to this version.
-fn snapshot_labels(snapshot: &mut Value) -> Option<&mut Map<String, Value>> {
-    let labels = snapshot
-        .as_object_mut()?
-        .entry("node")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()?
-        .entry("labels")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()?;
-    labels.values().all(Value::is_string).then_some(labels)
 }
 
 // The NodePool owns its declared keys. Manual edits on a Node do not affect this diff.
 fn diff_labels(
-    previous: &mut Map<String, Value>,
+    previous: &mut BTreeMap<String, String>,
     desired: &BTreeMap<String, String>,
 ) -> Map<String, Value> {
     let mut patch = Map::new();
     previous.retain(|key, _| {
-        if !is_custom_node_label(key) || desired.contains_key(key) {
+        if !is_custom_node_key(key) || desired.contains_key(key) {
             return true;
         }
         patch.insert(key.clone(), Value::Null);
         false
     });
     for (key, value) in desired {
-        if !is_custom_node_label(key) || previous.get(key).and_then(Value::as_str) == Some(value) {
+        if !is_custom_node_key(key) || previous.get(key) == Some(value) {
             continue;
         }
-        previous.insert(key.clone(), value.clone().into());
+        previous.insert(key.clone(), value.clone());
         patch.insert(key.clone(), value.clone().into());
     }
     patch
 }
 
-pub(super) fn label_update(ni: &NodeInstance, pool: &NodePool) -> Option<LabelUpdate> {
+fn taint_key(taint: &Taint) -> (&str, &str) {
+    (&taint.key, &taint.effect)
+}
+
+fn managed_taints(taints: &[Taint]) -> impl Iterator<Item = &Taint> {
+    taints.iter().filter(|t| is_custom_node_key(&t.key))
+}
+
+fn diff_taints(previous: &mut Vec<Taint>, desired: &[Taint], live: &[Taint]) -> Option<Vec<Taint>> {
+    let mut removed: BTreeMap<_, _> = managed_taints(previous)
+        .map(|t| (taint_key(t), t))
+        .collect();
+    let mut upserts = BTreeMap::new();
+    for taint in managed_taints(desired) {
+        let id = taint_key(taint);
+        if removed.remove(&id) != Some(taint) {
+            upserts.insert(id, taint);
+        }
+    }
+    if removed.is_empty() && upserts.is_empty() {
+        return None;
+    }
+
+    // Merge Patch replaces the list. Apply the same delta to the live Node and
+    // the snapshot separately so unrelated taints never enter the snapshot.
+    let apply = |taints: &[Taint]| {
+        taints
+            .iter()
+            .filter(|t| {
+                let id = taint_key(t);
+                !removed.contains_key(&id) && !upserts.contains_key(&id)
+            })
+            .chain(upserts.values().copied())
+            .cloned()
+            .collect()
+    };
+    let next = apply(live);
+    *previous = apply(previous);
+    Some(next)
+}
+
+// Keep the original JSON so updating labels and taints preserves unknown fields.
+fn parse_snapshot(raw: &str) -> serde_json::Result<(Value, NodeProperties)> {
+    let snapshot: Value = serde_json::from_str(raw)?;
+    let node = match snapshot.get("node") {
+        Some(node @ Value::Object(_)) => NodeProperties::deserialize(node)?,
+        None if snapshot.is_object() => NodeProperties::default(),
+        _ => {
+            return Err(serde::de::Error::custom(
+                "expected a NodePool spec with optional node object",
+            ));
+        }
+    };
+    Ok((snapshot, node))
+}
+
+pub(super) fn node_update(
+    ni: &NodeInstance,
+    pool: &NodePool,
+    live: &[Taint],
+) -> Option<NodeUpdate> {
     let raw = ni.annotations().get(NODE_POOL_SNAPSHOT)?;
-    let mut snapshot: Value = match serde_json::from_str(raw) {
-        Ok(snapshot) => snapshot,
+    let (mut snapshot, mut previous) = match parse_snapshot(raw) {
+        Ok(parsed) => parsed,
         Err(error) => {
             tracing::warn!(node_instance = %ni.name_any(), %error, "Could not parse NodePool snapshot");
             return None;
         }
     };
-    let Some(previous) = snapshot_labels(&mut snapshot) else {
-        tracing::warn!(node_instance = %ni.name_any(), "Invalid node.labels in NodePool snapshot");
-        return None;
-    };
-    let empty = BTreeMap::new();
-    let desired = pool.spec.node.as_ref().map_or(&empty, |node| &node.labels);
-    let patch = diff_labels(previous, desired);
-    if patch.is_empty() {
+    let empty = NodeProperties::default();
+    let desired = pool.spec.node.as_ref().unwrap_or(&empty);
+    let labels = diff_labels(&mut previous.labels, &desired.labels);
+    let taints = diff_taints(&mut previous.taints, &desired.taints, live);
+    if labels.is_empty() && taints.is_none() {
         return None;
     }
-    Some(LabelUpdate {
+
+    let mut patch = json!({});
+    if !labels.is_empty() {
+        patch["metadata"]["labels"] = Value::Object(labels);
+        snapshot["node"]["labels"] = json!(previous.labels);
+    }
+    if let Some(taints) = taints {
+        patch["spec"]["taints"] = json!(taints);
+        snapshot["node"]["taints"] = json!(previous.taints);
+    }
+    Some(NodeUpdate {
         patch,
         snapshot: snapshot.to_string(),
     })
 }
 
 impl<P: InstanceProvider> Controller<P> {
-    pub(super) async fn sync_pool_labels(
+    pub(super) async fn sync_pool_changes(
         &self,
         ni: &NodeInstance,
         node: &Node,
         pool: &NodePool,
     ) -> Result<(), Error> {
-        let Some(update) = label_update(ni, pool) else {
+        let live = node
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.taints.as_deref())
+            .unwrap_or_default();
+        let Some(update) = node_update(ni, pool, live) else {
             return Ok(());
         };
         // Repeating the same merge patch is safe if the snapshot write fails.
-        let changes = json!({"metadata": {"labels": update.patch}});
-        patch_node(&self.node_api, node, changes).await?;
+        patch_node(&self.node_api, node, update.patch).await?;
         let changes = json!({"metadata": {"annotations": {NODE_POOL_SNAPSHOT: update.snapshot}}});
         let patch = Patch::Merge(versioned_patch(ni, changes)?);
         self.api

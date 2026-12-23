@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::core::v1::{Node, Taint};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
@@ -34,7 +34,7 @@ use kube::{Api, Client, ResourceExt};
 use serde_json::{Value, json};
 
 use super::launch::{can_replay, retry_choice};
-use super::metadata::label_update;
+use super::metadata::node_update;
 use super::registration::{Registration, registration, registration_patch};
 use super::termination::{evict_pods, wait_for_volumes};
 use super::{ATTEMPT, Cleanup, Error, FINALIZER, LiveList, Registrations, cleanup_target, status};
@@ -181,14 +181,15 @@ fn pool_labels_patch_only_changes_since_the_snapshot() {
         serde_json::from_value(json!({
             "templateRef": ni.spec.template_ref,
             "node": {"labels": {"team": "new", "example.com/app": "api", "stable": "v1",
-                                LABEL_ZONE: "az2", LABEL_CAPACITY_TYPE: "spot"}}
+                                LABEL_ZONE: "az2", LABEL_CAPACITY_TYPE: "spot"},
+                     "taints": snapshot["node"]["taints"]}
         }))
         .unwrap(),
     );
-    let update = label_update(&ni, &pool).unwrap();
+    let update = node_update(&ni, &pool, &[]).unwrap();
     assert_eq!(
-        Value::Object(update.patch),
-        json!({"team": "new", "retire": null, "example.com/app": "api"})
+        update.patch,
+        json!({"metadata": {"labels": {"team": "new", "retire": null, "example.com/app": "api"}}})
     );
     snapshot["node"]["labels"] = json!({
         "team": "new", "example.com/app": "api", "stable": "v1", LABEL_ZONE: "az1"
@@ -199,7 +200,7 @@ fn pool_labels_patch_only_changes_since_the_snapshot() {
     );
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), update.snapshot);
-    assert!(label_update(&ni, &pool).is_none());
+    assert!(node_update(&ni, &pool, &[]).is_none());
 }
 
 #[test]
@@ -212,25 +213,121 @@ fn pool_labels_added_after_launch_can_be_removed_again() {
         .get_or_insert_default()
         .labels
         .insert("team".into(), "backend".into());
-    assert!(label_update(&ni, &pool).is_none());
+    assert!(node_update(&ni, &pool, &[]).is_none());
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), spec.to_string());
-    let added = label_update(&ni, &pool).unwrap();
-    assert_eq!(Value::Object(added.patch), json!({"team": "backend"}));
+    let added = node_update(&ni, &pool, &[]).unwrap();
+    assert_eq!(
+        added.patch["metadata"]["labels"],
+        json!({"team": "backend"})
+    );
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), added.snapshot);
     pool.spec.node = None;
-    let removed = label_update(&ni, &pool).unwrap();
-    assert_eq!(Value::Object(removed.patch), json!({"team": null}));
+    let removed = node_update(&ni, &pool, &[]).unwrap();
+    assert_eq!(removed.patch["metadata"]["labels"], json!({"team": null}));
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), removed.snapshot);
-    assert!(label_update(&ni, &pool).is_none());
+    assert!(node_update(&ni, &pool, &[]).is_none());
+}
+
+fn taint_change(previous: Value, desired: Value) -> (NodeInstance, NodePool, Vec<Taint>) {
+    let mut ni = worker();
+    let live = serde_json::from_value(previous["taints"].clone()).unwrap();
+    let snapshot = json!({"templateRef": ni.spec.template_ref, "node": previous});
+    ni.annotations_mut()
+        .insert(NODE_POOL_SNAPSHOT.into(), snapshot.to_string());
+    let spec = json!({"templateRef": ni.spec.template_ref, "node": desired});
+    let pool = NodePool::new("workers", serde_json::from_value(spec).unwrap());
+    (ni, pool, live)
+}
+
+fn assert_taints(actual: &Value, expected: &[&Value]) {
+    let taints = actual.as_array().unwrap();
+    assert_eq!(taints.len(), expected.len());
+    for taint in expected {
+        assert!(taints.contains(taint), "missing {taint} in {actual}");
+    }
+}
+
+#[test]
+fn pool_taints_merge_with_live_taints_and_labels_in_one_patch() {
+    let old = json!({"key": "team", "value": "old", "effect": "NoSchedule"});
+    let retired = json!({"key": "retired", "effect": "PreferNoSchedule"});
+    let extra = json!({"key": "team", "value": "external", "effect": "PreferNoSchedule"});
+    let added = json!({"key": "gpu", "effect": "PreferNoSchedule"});
+    let updated = json!({"key": "team", "value": "new", "effect": "NoSchedule"});
+    let evict = json!({"key": "team", "effect": "NoExecute"});
+    let (mut ni, mut pool, mut live) = taint_change(
+        json!({"taints": [old, retired]}),
+        json!({"labels": {"team": "new"}, "taints": [updated, added, evict]}),
+    );
+    live.push(serde_json::from_value(extra.clone()).unwrap());
+    let update = node_update(&ni, &pool, &live).unwrap();
+    assert_eq!(update.patch["metadata"]["labels"], json!({"team": "new"}));
+    assert_taints(
+        &update.patch["spec"]["taints"],
+        &[&extra, &updated, &added, &evict],
+    );
+    let saved: Value = serde_json::from_str(&update.snapshot).unwrap();
+    assert_taints(&saved["node"]["taints"], &[&updated, &added, &evict]);
+    ni.annotations_mut()
+        .insert(NODE_POOL_SNAPSHOT.into(), update.snapshot);
+    pool.spec.node.as_mut().unwrap().taints.reverse();
+    assert!(node_update(&ni, &pool, &live).is_none());
+}
+
+#[test]
+fn pool_taints_switch_between_no_schedule_and_no_execute() {
+    let reserved = json!({"key": "kaptain.sh/disrupting", "effect": "NoSchedule"});
+    let previous = json!([
+        {"key": "dedicated", "effect": "NoSchedule"},
+        {"key": "evict", "effect": "NoExecute"},
+        reserved
+    ]);
+    let startup = json!([{"key": "init", "effect": "NoSchedule"}]);
+    let dedicated = json!({"key": "dedicated", "effect": "NoExecute"});
+    let evict = json!({"key": "evict", "effect": "NoSchedule"});
+    let (mut ni, pool, live) = taint_change(
+        json!({"taints": previous, "startupTaints": startup}),
+        json!({
+            "taints": [dedicated, evict],
+            "startupTaints": [{"key": "other", "effect": "NoSchedule"}]
+        }),
+    );
+    let update = node_update(&ni, &pool, &live).unwrap();
+    let expected = [&dedicated, &reserved, &evict];
+    assert_taints(&update.patch["spec"]["taints"], &expected);
+    let saved: Value = serde_json::from_str(&update.snapshot).unwrap();
+    assert_taints(&saved["node"]["taints"], &expected);
+    assert_eq!(saved["node"]["startupTaints"], startup);
+    ni.annotations_mut()
+        .insert(NODE_POOL_SNAPSHOT.into(), update.snapshot);
+    assert!(node_update(&ni, &pool, &live).is_none());
+}
+
+#[test]
+fn pool_taints_update_and_remove_no_execute() {
+    let old = json!({"key": "team", "value": "old", "effect": "NoExecute"});
+    let updated = json!({"key": "team", "value": "new", "effect": "NoExecute"});
+    let (mut ni, mut pool, live) =
+        taint_change(json!({"taints": [old]}), json!({"taints": [updated]}));
+    let update = node_update(&ni, &pool, &live).unwrap();
+    assert_eq!(update.patch["spec"]["taints"], json!([updated]));
+    let saved: Value = serde_json::from_str(&update.snapshot).unwrap();
+    assert_eq!(saved["node"]["taints"], json!([updated]));
+
+    let live: Vec<Taint> = serde_json::from_value(update.patch["spec"]["taints"].clone()).unwrap();
+    ni.annotations_mut()
+        .insert(NODE_POOL_SNAPSHOT.into(), update.snapshot);
+    assert!(node_update(&ni, &pool, &live).is_none());
+    pool.spec.node = None;
+    let removed = node_update(&ni, &pool, &live).unwrap();
+    assert_eq!(removed.patch["spec"]["taints"], json!([]));
 }
 
 #[test]
 fn replacement_waits_for_uncordon_and_taint_removal() {
-    use k8s_openapi::api::core::v1::Taint;
-
     use crate::model::node::{NO_SCHEDULE, TAINT_UNSCHEDULABLE};
 
     let ni = launched();

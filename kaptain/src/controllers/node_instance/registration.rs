@@ -179,10 +179,10 @@ impl<P: InstanceProvider> Controller<P> {
     ) -> Result<Action, Error> {
         let pool = metadata::resolve_pool(ni, &self.pools);
         drift::update(ni, pool.as_deref(), &mut status.conditions);
-        // A status write changes resourceVersion. Sync labels on its watch event.
+        // A status write changes resourceVersion. Sync the Node on its watch event.
         let status_updated = self.save_status(ni, status).await?;
         if !status_updated && let ([node], Some(pool)) = (nodes, pool) {
-            self.sync_pool_labels(ni, node, &pool).await?;
+            self.sync_pool_changes(ni, node, &pool).await?;
         }
         Ok(Action::requeue(REFRESH_INTERVAL))
     }

@@ -36,7 +36,7 @@ pub(crate) const LABEL_INSTANCE_SIZE: &str = "kaptain.sh/instance-size";
 pub(crate) const LABEL_INSTANCE_CATEGORY: &str = "kaptain.sh/instance-category";
 pub(crate) const LABEL_INSTANCE_GENERATION: &str = "kaptain.sh/instance-generation";
 
-pub(crate) fn is_custom_node_label(key: &str) -> bool {
+pub(crate) fn is_custom_node_key(key: &str) -> bool {
     if key.starts_with(KAPTAIN_LABEL_PREFIX) {
         return false;
     }

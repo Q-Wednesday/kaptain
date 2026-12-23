@@ -15,9 +15,7 @@
 //! Node identity and taints shared by scheduling, bootstrap and registration.
 
 use k8s_openapi::api::core::v1::{Node, Taint};
-
-pub(crate) const NO_SCHEDULE: &str = "NoSchedule";
-pub(crate) const NO_EXECUTE: &str = "NoExecute";
+pub(crate) use kaptain_api::v1alpha1::common::{NO_EXECUTE, NO_SCHEDULE};
 
 pub(crate) const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 pub(crate) const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
