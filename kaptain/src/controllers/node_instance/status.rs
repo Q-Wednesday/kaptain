@@ -261,6 +261,8 @@ impl<P: InstanceProvider> Controller<P> {
         let mut status = launch_status(ni, STATUS_TRUE, String::new());
         status.provider_id = Some(self.provider.provider_id(&zone, id));
         status.image_id = Some(image);
+        status.subnet_id = instance.subnet_id.clone();
+        status.security_group_ids = instance.security_group_ids;
         status.power_state = Some(instance.power_state);
         status.capacity = capacity.resources;
         status.allocatable = resource_list(allocatable);

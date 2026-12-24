@@ -98,6 +98,16 @@ pub struct NodeInstanceStatus {
     pub provider_id: Option<String>,
     #[serde(rename = "imageID", skip_serializing_if = "Option::is_none")]
     pub image_id: Option<String>,
+    /// Subnet observed on the instance at launch.
+    #[serde(rename = "subnetID", skip_serializing_if = "Option::is_none")]
+    pub subnet_id: Option<String>,
+    /// Security groups observed on the instance at launch.
+    #[serde(
+        rename = "securityGroupIDs",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub security_group_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_state: Option<PowerState>,
     /// First confirmed stop in the current reuse window. Unknown observations preserve this time.

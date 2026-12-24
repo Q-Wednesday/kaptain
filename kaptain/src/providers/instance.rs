@@ -107,6 +107,7 @@ pub(crate) struct CloudInstance {
     pub(crate) zone: Option<String>,
     pub(crate) image_id: Option<String>,
     pub(crate) subnet_id: Option<String>,
+    pub(crate) security_group_ids: Vec<String>,
     pub(crate) capacity_type: CapacityType,
     pub(crate) power_state: PowerState,
 }
