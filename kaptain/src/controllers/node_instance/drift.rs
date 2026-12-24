@@ -30,16 +30,15 @@ use kube::{Resource, ResourceExt};
 use super::Controller;
 use super::metadata::NodeUpdate;
 use crate::controllers::conditions::{
-    DRIFTED, NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE, REQUIREMENTS_CHANGED,
-    REQUIREMENTS_UNRESOLVED, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_REF_CHANGED,
-    set_condition,
+    NO_DRIFT_DETECTED, NODE_POOL_UNAVAILABLE, REQUIREMENTS_CHANGED, REQUIREMENTS_UNRESOLVED,
+    STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_REF_CHANGED, set_condition,
 };
 use crate::labels::{
     LABEL_ARCH, LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_OS, LABEL_REGION,
     LABEL_ZONE,
 };
 use crate::model::requirements::satisfies;
-use crate::providers::drift::{DriftProvider, DriftStatus};
+use crate::providers::drift::{DRIFTED, DriftProvider, DriftStatus};
 
 pub(super) struct DriftCheck<'a> {
     pub(super) ni: &'a NodeInstance,

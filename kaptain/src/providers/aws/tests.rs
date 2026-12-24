@@ -16,6 +16,7 @@ use aws_sdk_ec2::config::http::HttpResponse;
 use aws_sdk_ec2::error::{ErrorMetadata, SdkError};
 use aws_sdk_ec2::operation::describe_subnets::DescribeSubnetsError;
 use http::StatusCode;
+use kaptain_api::v1alpha1::aws_node_template::SecurityGroup;
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
 use kube::ResourceExt;
 
@@ -28,10 +29,23 @@ pub(crate) fn drift_fixture(ni: &mut NodeInstance) -> (AWSProvider, AWSNodeTempl
 
     let mut provider = provider();
     *provider.instance_types.get_mut() = launch_catalog();
-    let mut template = template(&[]);
+    let mut template = template(&["a"]);
     template.metadata.name = Some("default".into());
     template.metadata.generation = Some(1);
-    template.status.as_mut().unwrap().conditions = vec![ami_condition(1, STATUS_TRUE)];
+    let status = template.status.as_mut().unwrap();
+    status.security_groups.push(SecurityGroup {
+        id: "sg-a".into(),
+        name: "workers".into(),
+    });
+    for kind in [AMIS_READY, SUBNETS_READY, SECURITY_GROUPS_READY] {
+        let mut condition = ami_condition(1, STATUS_TRUE);
+        condition.type_ = kind.into();
+        condition.reason = kind.into();
+        status.conditions.push(condition);
+    }
+    let instance = ni.status.get_or_insert_default();
+    instance.subnet_id = Some("subnet-a".into());
+    instance.security_group_ids = vec!["sg-a".into()];
     ni.annotations_mut().insert(
         NODE_TEMPLATE_SNAPSHOT.into(),
         AWSProvider::template_snapshot(&template),
