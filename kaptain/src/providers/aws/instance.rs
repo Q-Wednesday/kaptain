@@ -375,6 +375,15 @@ impl CloudInstance {
             }
             _ => return Err(Invalid("unsupported instance lifecycle")),
         };
+        // A partial group list must not look like a confirmed change.
+        let mut security_group_ids = instance
+            .security_groups()
+            .iter()
+            .map(|group| group.group_id.clone().filter(|id| !id.is_empty()))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+        security_group_ids.sort_unstable();
+        security_group_ids.dedup();
         Ok(Self {
             id: id.into(),
             instance_type: instance.instance_type().map(|t| t.as_str().into()),
@@ -383,7 +392,8 @@ impl CloudInstance {
                 .and_then(|p| p.availability_zone())
                 .map(String::from),
             image_id: instance.image_id,
-            subnet_id: instance.subnet_id,
+            subnet_id: instance.subnet_id.filter(|id| !id.is_empty()),
+            security_group_ids,
             capacity_type,
             power_state,
         })

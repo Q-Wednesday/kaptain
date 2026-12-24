@@ -175,6 +175,7 @@ impl CloudInstance {
                 .or_else(|| overrides?.subnet_id())
                 .map(String::from),
             image_id: overrides.and_then(|v| v.image_id()).map(String::from),
+            security_group_ids: Vec::new(),
             capacity_type,
             power_state: PowerState::Starting,
         })

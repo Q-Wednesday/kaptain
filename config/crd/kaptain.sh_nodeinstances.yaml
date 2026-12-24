@@ -315,11 +315,20 @@ spec:
               providerID:
                 nullable: true
                 type: string
+              securityGroupIDs:
+                description: Security groups observed on the instance at launch.
+                items:
+                  type: string
+                type: array
               stoppedAt:
                 description: >-
                   First confirmed stop in the current reuse window. Unknown observations preserve
                   this time.
                 format: date-time
+                nullable: true
+                type: string
+              subnetID:
+                description: Subnet observed on the instance at launch.
                 nullable: true
                 type: string
             type: object

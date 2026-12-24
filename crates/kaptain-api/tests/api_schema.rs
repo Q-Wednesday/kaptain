@@ -111,6 +111,8 @@ fn node_instance_allows_launch_results_but_rejects_spec_changes() {
     launched.status = Some(NodeInstanceStatus {
         provider_id: Some("example:///instance".into()),
         image_id: Some("ami-example".into()),
+        subnet_id: Some("subnet-example".into()),
+        security_group_ids: vec!["sg-example".into()],
         power_state: Some(PowerState::Running),
         ..Default::default()
     });
@@ -118,6 +120,8 @@ fn node_instance_allows_launch_results_but_rejects_spec_changes() {
     let value = serde_json::to_value(&launched).unwrap();
     assert_eq!(value["status"]["providerID"], "example:///instance");
     assert_eq!(value["status"]["imageID"], "ami-example");
+    assert_eq!(value["status"]["subnetID"], "subnet-example");
+    assert_eq!(value["status"]["securityGroupIDs"], json!(["sg-example"]));
 
     launched.spec.requirements.clear();
     assert!(validate_cel_update(&launched, &original).is_err());

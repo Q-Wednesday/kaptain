@@ -14,7 +14,7 @@
 
 use aws_sdk_ec2::error::SdkError;
 use aws_sdk_ec2::types::{
-    CreateFleetError, FleetLaunchTemplateSpecification, InstanceState,
+    CreateFleetError, FleetLaunchTemplateSpecification, GroupIdentifier, InstanceState,
     LaunchTemplateAndOverridesResponse, Tag,
 };
 
@@ -132,6 +132,9 @@ fn lookup_requires_both_ownership_tags_even_by_id() {
     let tag = |key: &str, value: &str| Tag::builder().key(key).value(value).build();
     let instance = Instance::builder()
         .instance_id("i-demo")
+        .subnet_id("subnet-a")
+        .security_groups(GroupIdentifier::builder().group_id("sg-b").build())
+        .security_groups(GroupIdentifier::builder().group_id("sg-a").build())
         .state(
             InstanceState::builder()
                 .name(InstanceStateName::Running)
@@ -146,7 +149,15 @@ fn lookup_requires_both_ownership_tags_even_by_id() {
             Err(InstanceError::Ownership(_))
         ));
     }
-    assert!(CloudInstance::from_ec2(instance, "demo", "ni-uid", Some("i-demo")).is_ok());
+    let lookup =
+        |instance| CloudInstance::from_ec2(instance, "demo", "ni-uid", Some("i-demo")).unwrap();
+    let found = lookup(instance.clone());
+    assert_eq!(found.subnet_id.as_deref(), Some("subnet-a"));
+    assert_eq!(found.security_group_ids, ["sg-a", "sg-b"]);
+
+    let mut partial = instance;
+    partial.security_groups.as_mut().unwrap()[0].group_id = None;
+    assert!(lookup(partial).security_group_ids.is_empty());
 }
 
 #[tokio::test]
