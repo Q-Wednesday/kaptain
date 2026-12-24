@@ -20,10 +20,22 @@ fn sample_selects_aws_and_existing_global_settings_remain_compatible() {
     let config: Config = serde_saphyr::from_str(sample).unwrap();
     assert_eq!(config.cloud_provider, CloudProvider::AWS);
     let legacy: Config = serde_saphyr::from_str("cloudProvider: aws").unwrap();
+    assert_eq!(legacy.cpu_normalization_baseline, None);
+    assert_eq!(config.cpu_normalization_baseline, None);
     assert_eq!(config.vm_memory_overhead_bps, legacy.vm_memory_overhead_bps);
     let with_webhook =
         format!("{sample}\nprovisionFilterWebhook:\n  service:\n    name: example-policy\n");
     assert!(serde_saphyr::from_str::<Config>(&with_webhook).is_ok());
+}
+
+#[test]
+fn cpu_normalization_uses_the_configured_baseline() {
+    let config: Config =
+        serde_saphyr::from_str("cloudProvider: aws\ncpuNormalizationBaseline: m5.large").unwrap();
+    assert_eq!(
+        config.cpu_normalization_baseline.as_deref(),
+        Some("m5.large")
+    );
 }
 
 #[test]

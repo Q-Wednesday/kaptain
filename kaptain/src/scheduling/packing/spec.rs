@@ -55,6 +55,7 @@ impl PlannedNode<'_> {
         let node = pool.pool.spec.node.as_ref();
         let spec = NodeInstanceSpec {
             template_ref: pool.pool.spec.template_ref.clone(),
+            cpu_normalization_baseline: None,
             requirements: options.requirements.clone(),
             preferred_requirements: Vec::new(),
             requests,

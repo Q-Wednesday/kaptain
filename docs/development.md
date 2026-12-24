@@ -136,3 +136,8 @@ for each entry. After editing the file, run the tests and rebuild Kaptain.
 ```sh
 cargo test --locked --jobs 1 -p kaptain --lib providers::aws::instance_type::cpu_normalization::tests -- --test-threads=1
 ```
+
+### Enable CPU normalization
+
+Set `cpuNormalizationBaseline: m5.large` in the [kaptain-config ConfigMap](../config/dev/kaptain-kind.yaml)
+and restart Kaptain. Omit the field to keep normalization disabled.

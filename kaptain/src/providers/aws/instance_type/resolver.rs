@@ -19,9 +19,8 @@ use std::sync::{Arc, Weak};
 
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 
-use super::{InstanceSpec, InstanceTypeCatalog, InstanceTypes, pricing};
-use crate::model::instance_type::{Capacity, InstanceType};
-use crate::model::resources::Allocatable;
+use super::{InstanceSpec, InstanceTypeCatalog, InstanceTypes, cpu_normalization, pricing};
+use crate::model::instance_type::{InstanceResources, InstanceType};
 use crate::providers::aws::disk::{DiskError, DiskInputs, DiskSizes, Disks};
 use crate::providers::aws::launch_template::LaunchTemplateError::{self, Invalid};
 use crate::providers::aws::{AMIS_READY, validate_launch_family};
@@ -29,6 +28,7 @@ use crate::runtime::conditions::{STATUS_TRUE, condition_status};
 
 pub(crate) struct ResolvedTemplate {
     version: Option<String>,
+    cpu_baseline: Option<f64>,
     specs: Weak<InstanceTypes>,
     prices: Weak<pricing::SpotPrices>,
     shortage_revision: u64,
@@ -45,6 +45,23 @@ impl InstanceSpec {
 }
 
 impl InstanceTypeCatalog {
+    /// Scope CPU units to this snapshot. Other batches and launch replays share the raw catalog.
+    pub(crate) fn with_cpu_baseline(
+        mut self,
+        name: Option<&str>,
+    ) -> Result<Self, LaunchTemplateError> {
+        self.cpu_baseline = name
+            .map(|name| {
+                self.types
+                    .get(name)
+                    .and_then(|spec| spec.cpu_performance_ratio)
+                    .or_else(|| cpu_normalization::baseline(name))
+                    .ok_or(Invalid("Missing CPU baseline measurement"))
+            })
+            .transpose()?;
+        Ok(self)
+    }
+
     pub(in crate::providers::aws) fn image_matches(
         &self,
         template: &AWSNodeTemplate,
@@ -74,7 +91,7 @@ impl InstanceTypeCatalog {
         &self,
         template: &AWSNodeTemplate,
         name: &str,
-    ) -> Result<(Capacity, Allocatable), LaunchTemplateError> {
+    ) -> Result<InstanceResources, LaunchTemplateError> {
         let spec = self
             .types
             .get(name)
@@ -90,6 +107,7 @@ impl InstanceTypeCatalog {
             arch,
             sizes.kubelet_gib,
             self.vm_memory_overhead_bps,
+            self.cpu_baseline,
         )
         .ok_or(Invalid("cannot resolve launched instance resources"))
     }
@@ -108,6 +126,7 @@ impl InstanceTypeCatalog {
         if let Some(entry) = cached
             && version.is_some()
             && entry.version == *version
+            && entry.cpu_baseline == self.cpu_baseline
             && entry.specs.ptr_eq(&specs)
             && entry.prices.ptr_eq(&prices)
             && entry.shortage_revision == shortage_revision
@@ -123,6 +142,7 @@ impl InstanceTypeCatalog {
         });
         let entry = ResolvedTemplate {
             version: version.clone(),
+            cpu_baseline: self.cpu_baseline,
             specs,
             prices,
             shortage_revision,
@@ -224,8 +244,17 @@ impl InstanceTypeCatalog {
         if offerings.is_empty() {
             return None;
         }
-        let (capacity, allocatable) =
-            spec.resources(&template.spec, arch, storage, self.vm_memory_overhead_bps)?;
+        let InstanceResources {
+            capacity,
+            allocatable,
+            ..
+        } = spec.resources(
+            &template.spec,
+            arch,
+            storage,
+            self.vm_memory_overhead_bps,
+            self.cpu_baseline,
+        )?;
         let labels = spec.labels(name, &self.region, arch);
         tracing::trace!(
             template = template.metadata.name.as_deref().unwrap_or_default(),

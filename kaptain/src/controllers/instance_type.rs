@@ -39,7 +39,10 @@ pub(super) trait InstanceCatalog: Send + Sync + 'static {
     type Cached: Send;
 
     /// A missing catalog defers the batch.
-    fn snapshot(&self) -> impl Future<Output = Option<Self::Snapshot>> + Send;
+    fn snapshot(
+        &self,
+        cpu_baseline: Option<&str>,
+    ) -> impl Future<Output = Option<Self::Snapshot>> + Send;
 
     /// Validate any cached result against the snapshot. Failure skips only this template.
     fn resolve(
@@ -79,10 +82,11 @@ impl<C: InstanceCatalog> CandidateResolver<C> {
         pools: &SharedStore<NodePool>,
         usage: &HashMap<String, PoolResources>,
         mut daemon_sets: Vec<Arc<DaemonSet>>,
+        cpu_baseline: Option<&str>,
     ) -> Option<ResolvedCandidates<'_>> {
         let pools = pools.ready().await.ok()?;
         let templates = self.templates.ready().await.ok()?;
-        let snapshot = self.catalog.snapshot().await?;
+        let snapshot = self.catalog.snapshot(cpu_baseline).await?;
         let mut by_template = BTreeMap::new();
         for pool in pools.state_filter(active_pool::<C::Template>) {
             by_template

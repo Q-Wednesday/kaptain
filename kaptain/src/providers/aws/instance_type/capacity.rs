@@ -20,9 +20,10 @@ use kaptain_api::v1alpha1::aws_node_template::AMIFamily;
 
 use super::{InstanceSpec, InstanceTypeCatalog};
 use crate::labels::ARCH_ARM64;
-use crate::model::instance_type::Capacity;
+use crate::model::instance_type::{Capacity, InstanceResources};
 use crate::model::resources::{
     Allocatable, RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
+    normalized_cpu,
 };
 
 const GIB: i64 = 1 << 30;
@@ -43,7 +44,8 @@ impl InstanceSpec {
         arch: &str,
         storage_gib: Option<i64>,
         vm_memory_overhead_bps: u16,
-    ) -> Option<(Capacity, Allocatable)> {
+        cpu_baseline: Option<f64>,
+    ) -> Option<InstanceResources> {
         let eni_pods = self.eni_pods();
         let pods = template
             .kubelet
@@ -73,7 +75,13 @@ impl InstanceSpec {
         let mut capacity = Capacity::new(self.vcpus, memory);
         let resources = &mut capacity.resources;
         resources.insert(RESOURCE_PODS.into(), Quantity(pods.to_string()));
-        let cpu = i64::from(self.vcpus) * 1000 - reserved_cpu(self.vcpus);
+        let physical_cpu = i64::from(self.vcpus) * 1000 - reserved_cpu(self.vcpus);
+        let (cpu, cpu_ratio) = if let Some(baseline) = cpu_baseline {
+            let (cpu, ratio) = normalized_cpu(physical_cpu, self.cpu_performance_ratio?, baseline)?;
+            (cpu, Some(ratio))
+        } else {
+            (physical_cpu, None)
+        };
         let mut allocatable = Allocatable::from([
             (RESOURCE_CPU.into(), cpu),
             (RESOURCE_MEMORY.into(), alloc_memory.checked_mul(1 << 20)?),
@@ -92,7 +100,11 @@ impl InstanceSpec {
             );
             allocatable.insert(RESOURCE_EPHEMERAL_STORAGE.into(), available);
         }
-        Some((capacity, allocatable))
+        Some(InstanceResources {
+            capacity,
+            allocatable,
+            cpu_ratio,
+        })
     }
 
     fn eni_pods(&self) -> Option<i64> {

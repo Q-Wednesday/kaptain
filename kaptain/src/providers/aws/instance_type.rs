@@ -68,6 +68,7 @@ type Zones = BTreeMap<String, BTreeSet<String>>;
 pub(crate) struct InstanceTypeCatalog {
     region: String,
     vm_memory_overhead_bps: u16,
+    cpu_baseline: Option<f64>,
     types: Arc<InstanceTypes>,
     spot: Arc<pricing::SpotPrices>,
     unavailable: UnavailableOfferings,
@@ -89,6 +90,10 @@ struct InstanceSpec {
 }
 
 impl AWSProvider {
+    pub(crate) fn supports_cpu_baseline(name: &str) -> bool {
+        cpu_normalization::baseline(name).is_some()
+    }
+
     pub(crate) fn with_vm_memory_overhead(mut self, overhead_bps: u16) -> Self {
         self.instance_types.get_mut().vm_memory_overhead_bps = overhead_bps;
         self
@@ -238,6 +243,7 @@ impl InstanceTypeCatalog {
         Self {
             region: region.into(),
             vm_memory_overhead_bps: default_vm_memory_overhead_bps(),
+            cpu_baseline: None,
             types: Arc::default(),
             spot: Arc::default(),
             unavailable: UnavailableOfferings::default(),

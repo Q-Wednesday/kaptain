@@ -4,3 +4,5 @@ cloudProvider: aws
 clusterName: example-cluster
 # VM memory reserved before kubelet deductions. Defaults to 7.5%. Set to "0%" to disable.
 vmMemoryOverhead: "7.5%"
+# Uncomment to normalize CPU against a measured instance type.
+# cpuNormalizationBaseline: m5.large
