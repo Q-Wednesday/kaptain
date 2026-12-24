@@ -44,6 +44,17 @@ use crate::providers::instance::{
 
 pub(super) const NODE_INSTANCE_TAG: &str = "kaptain.sh/nodeinstance-uid";
 
+pub(super) fn user_data_digest(script: &str) -> String {
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(script));
+    format!("sha256:{digest}")
+}
+
+pub(super) fn valid_user_data_digest(digest: &str) -> bool {
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(|value| URL_SAFE_NO_PAD.decode_slice(value, &mut [0; 32]) == Ok(32))
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FleetIdentity {
@@ -181,10 +192,7 @@ impl InstanceProvider for AWSProvider {
 
     fn template_snapshot(template: &AWSNodeTemplate) -> String {
         let mut spec = template.spec.clone();
-        spec.user_data = spec.user_data.map(|script| {
-            let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(script));
-            format!("sha256:{digest}")
-        });
+        spec.user_data = spec.user_data.as_deref().map(user_data_digest);
         serde_json::to_string(&spec).expect("serializable AWSNodeTemplate spec")
     }
 

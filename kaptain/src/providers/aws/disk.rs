@@ -172,6 +172,14 @@ impl DiskSizes {
             }
             // All EBS ranges fit in i32. Snapshot-only mappings keep their size unset.
             mapping.ebs.volume_size_gib = size.map(|n| IntOrString::Int(n as i32));
+        }
+        Self::apply_mapping_defaults(&mut mappings);
+        Ok(mappings)
+    }
+
+    /// Shared by launch and drift. Leave the configured size or expression untouched.
+    pub(super) fn apply_mapping_defaults(mappings: &mut Vec<BlockDeviceMapping>) {
+        for mapping in mappings.iter_mut() {
             mapping.ebs.volume_type.get_or_insert(VolumeType::Gp3);
             mapping.root_volume = false; // Only used to select kubelet storage.
         }
@@ -195,7 +203,6 @@ impl DiskSizes {
             });
         }
         mappings.sort_unstable_by(|a, b| a.device_name.cmp(&b.device_name));
-        Ok(mappings)
     }
 }
 

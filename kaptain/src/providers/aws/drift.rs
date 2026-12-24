@@ -12,18 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Check EC2 machine properties, the launch role, the running AMI and networking.
+//! Compare an EC2 instance and its launch settings with the current template.
 
+mod launch;
 mod network;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
 use kube::ResourceExt;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
-use super::AWSProvider;
+use super::{AWSProvider, InstanceTypeCatalog};
 use crate::labels::{
     LABEL_INSTANCE_CATEGORY, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY, LABEL_INSTANCE_GENERATION,
     LABEL_INSTANCE_GPU_COUNT, LABEL_INSTANCE_GPU_MANUFACTURER, LABEL_INSTANCE_MEMORY,
@@ -32,10 +36,17 @@ use crate::labels::{
 use crate::providers::drift::{DriftProvider, DriftStatus};
 use crate::providers::instance::NODE_TEMPLATE_SNAPSHOT;
 
-// Read only the fields used for drift, independently of the rest of the stored spec.
-#[derive(Deserialize)]
-struct LaunchSettings<'a> {
-    role: &'a str,
+type Snapshot<'a> = HashMap<&'a str, &'a RawValue>;
+
+// Decode fields independently so one incompatible value cannot hide another change.
+fn field<'a, T: Deserialize<'a> + Default>(
+    snapshot: &Snapshot<'a>,
+    key: &str,
+) -> serde_json::Result<T> {
+    match snapshot.get(key) {
+        Some(raw) => serde_json::from_str(raw.get()),
+        None => Ok(T::default()),
+    }
 }
 
 impl DriftProvider for AWSProvider {
@@ -61,26 +72,33 @@ impl DriftProvider for AWSProvider {
         let Some(template) = template else {
             return image_unresolved();
         };
-        let launch = ni
+        let snapshot: Snapshot = ni
             .annotations()
             .get(NODE_TEMPLATE_SNAPSHOT)
-            .and_then(|raw| serde_json::from_str(raw).ok());
-        let role = role_drift(launch.as_ref(), &template.spec.role);
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let role = role_drift(field(&snapshot, "role").ok(), &template.spec.role);
         if matches!(role, DriftStatus::Changed(..)) {
             return role;
         }
-        self.image_drift(ni, template)
-            .await
+        let machine = ni.labels().get(LABEL_INSTANCE_TYPE).map(String::as_str);
+        let catalog = self.instance_types.read().await;
+        let status = catalog
+            .image_drift(ni, template, machine)
             .merge(role)
-            .merge(network::check(ni, template))
+            .merge(network::check(ni, template));
+        if snapshot.is_empty() || matches!(status, DriftStatus::Changed(..)) {
+            return status;
+        }
+        status.merge(launch::check(&snapshot, &template.spec, &catalog, machine))
     }
 }
 
-fn role_drift(launch: Option<&LaunchSettings<'_>>, role: &str) -> DriftStatus {
+fn role_drift(launch: Option<&str>, role: &str) -> DriftStatus {
     // An instance profile can be recreated without changing the IAM role.
     match launch {
-        Some(old) if old.role.eq_ignore_ascii_case(role) => DriftStatus::Current,
-        Some(old) if !old.role.is_empty() => DriftStatus::Changed(
+        Some(old) if old.eq_ignore_ascii_case(role) => DriftStatus::Current,
+        Some(old) if !old.is_empty() => DriftStatus::Changed(
             "RoleChanged",
             "The launch IAM role no longer matches the template".into(),
         ),
@@ -91,16 +109,18 @@ fn role_drift(launch: Option<&LaunchSettings<'_>>, role: &str) -> DriftStatus {
     }
 }
 
-impl AWSProvider {
-    async fn image_drift(&self, ni: &NodeInstance, template: &AWSNodeTemplate) -> DriftStatus {
+impl InstanceTypeCatalog {
+    fn image_drift(
+        &self,
+        ni: &NodeInstance,
+        template: &AWSNodeTemplate,
+        machine: Option<&str>,
+    ) -> DriftStatus {
         let image = ni.status.as_ref().and_then(|s| s.image_id.as_deref());
-        let machine = ni.labels().get(LABEL_INSTANCE_TYPE);
         let current = match (machine, image) {
-            (Some(machine), Some(id)) if !id.is_empty() => self
-                .instance_types
-                .read()
-                .await
-                .image_matches(template, machine, id),
+            (Some(machine), Some(id)) if !id.is_empty() => {
+                self.image_matches(template, machine, id)
+            }
             _ => None,
         };
         match current {

@@ -18,7 +18,7 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kaptain_api::v1alpha1::AWSNodeTemplateSpec;
 use kaptain_api::v1alpha1::aws_node_template::AMIFamily;
 
-use super::InstanceSpec;
+use super::{InstanceSpec, InstanceTypeCatalog};
 use crate::labels::ARCH_ARM64;
 use crate::model::instance_type::Capacity;
 use crate::model::resources::{
@@ -29,6 +29,12 @@ const GIB: i64 = 1 << 30;
 const BASIS_POINTS_PER_UNIT: i128 = 10_000;
 const GRAVITON_CMA_MIB: i64 = 64;
 const EVICTION_MEMORY_MIB: i64 = 100;
+
+impl InstanceTypeCatalog {
+    pub(in crate::providers::aws) fn default_max_pods(&self, machine: &str) -> Option<u32> {
+        self.types.get(machine)?.eni_pods()?.try_into().ok()
+    }
+}
 
 impl InstanceSpec {
     pub(super) fn resources(
