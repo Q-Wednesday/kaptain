@@ -130,7 +130,7 @@ pub enum AMIFamily {
 }
 
 /// Initial typed kubelet settings; additional fields can be added compatibly.
-#[derive(Clone, Debug, Default, Deserialize, KubeSchema, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, KubeSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KubeletConfiguration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,7 +194,7 @@ pub struct AMISelectorTerm {
 }
 
 // EBS configuration with fixed GiB values or deferred disk-size expressions.
-#[derive(Clone, Debug, Deserialize, KubeSchema, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, KubeSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockDeviceMapping {
     #[schemars(length(min = 1, max = 255))]
@@ -204,7 +204,7 @@ pub struct BlockDeviceMapping {
     pub root_volume: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, KubeSchema, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, KubeSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[x_kube(validation = (
     "has(self.volumeSizeGiB) || (has(self.snapshotID))",
@@ -243,7 +243,7 @@ pub struct EBSVolume {
     pub snapshot_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VolumeType {
     Standard,
