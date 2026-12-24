@@ -12,16 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Evaluate Empty disruptions per pool, leaving drain and instance cleanup to the finalizer.
+//! Evaluate voluntary disruptions per pool, leaving drain and instance cleanup to the finalizer.
 
 mod activity;
 mod budget;
 mod candidate;
+mod drifted;
 mod empty;
 mod execution;
+mod rotation;
+mod workload;
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
@@ -36,8 +38,9 @@ use serde_json::json;
 use tokio::time::sleep;
 
 pub(super) use self::activity::Activity;
-use self::candidate::{Candidate, Snapshot};
+use self::candidate::{Candidate, Snapshot, Waiting, active_pools};
 use self::empty::Empty;
+use self::rotation::Rotation;
 use super::node_template::NodeTemplate;
 use crate::runtime::{ErrorPolicy, Manager, SharedStore};
 
@@ -54,6 +57,12 @@ fn elapsed(start: Timestamp, now: Timestamp, duration: Duration) -> bool {
 trait Strategy: Sized {
     const REASON: DisruptionReason;
 
+    fn active(pool: &NodePool) -> Option<Self> {
+        enabled(pool, Self::REASON)
+            .then(|| Self::for_pool(pool))
+            .flatten()
+    }
+
     fn for_pool(pool: &NodePool) -> Option<Self>;
     fn should_disrupt(&self, candidate: &Candidate<'_>, now: Timestamp) -> bool;
 }
@@ -68,18 +77,6 @@ fn enabled(pool: &NodePool, reason: DisruptionReason) -> bool {
             .disruption_rules
             .iter()
             .any(|rule| rule.reasons.contains(&reason))
-}
-
-fn active_pools<S: Strategy>(pools: &[Arc<NodePool>]) -> HashMap<&str, (&NodePool, S)> {
-    let mut active = HashMap::new();
-    for pool in pools {
-        if enabled(pool, S::REASON)
-            && let (Some(name), Some(strategy)) = (pool.metadata.name.as_deref(), S::for_pool(pool))
-        {
-            active.insert(name, (pool.as_ref(), strategy));
-        }
-    }
-    active
 }
 
 fn duration(value: &str) -> Option<Duration> {
@@ -107,6 +104,7 @@ struct Controller {
 }
 
 pub(super) fn register<T: NodeTemplate>(manager: &mut Manager, client: Client) -> Activity {
+    let rotation = Rotation::new(client.clone());
     let pool_api = Api::all(client.clone());
     let instance_api = Api::all(client.clone());
     let node_api = Api::all(client.clone());
@@ -125,34 +123,34 @@ pub(super) fn register<T: NodeTemplate>(manager: &mut Manager, client: Client) -
         activity: activity.clone(),
         kind: T::kind(&()).into_owned(),
     };
-    manager.add(controller.run());
+    manager.add(controller.run(rotation));
     activity
 }
 
 impl Controller {
-    async fn run(self) {
-        let mut waiting = HashMap::new();
+    async fn run(self, mut rotation: Rotation) {
+        let mut waiting = Waiting::default();
         loop {
-            if self.scan(&mut waiting).await.is_none() {
-                waiting.clear();
-                tracing::debug!("Deferring empty node evaluation until caches are synchronized");
+            if self.scan(&mut waiting, &mut rotation).await.is_none() {
+                waiting = Waiting::default();
+                tracing::debug!("Deferring disruption evaluation until caches are synchronized");
             }
             sleep(SCAN_INTERVAL).await;
         }
     }
 
-    async fn scan(&self, waiting: &mut HashMap<String, Timestamp>) -> Option<()> {
+    async fn scan(&self, waiting: &mut Waiting, rotation: &mut Rotation) -> Option<()> {
         let pools = self
             .pools
             .ready()
             .await
             .ok()?
             .state_filter(|p| p.spec.template_ref.kind == self.kind);
-        let active = active_pools::<Empty>(&pools);
+        let active = active_pools(&pools);
         let nodes = self.nodes.ready().await.ok()?.state();
         self.activity.prune(&nodes, Timestamp::now());
         let pods = if active.is_empty() {
-            waiting.clear();
+            *waiting = Waiting::default();
             // Disabled pools may still have interrupted reservations to recover.
             if pools.iter().all(|pool| history(pool).is_empty()) {
                 return Some(());
@@ -165,13 +163,26 @@ impl Controller {
         let snapshot = Snapshot::new(&instances, &nodes, &pods);
         let mut selection = snapshot.select(&active, &self.activity, waiting, Timestamp::now());
         self.sync_activity(selection.updates).await;
+        match rotation.next(&pools, &snapshot, selection.drifted).await {
+            Ok(Some(candidate)) => {
+                tracing::debug!(
+                    instance = candidate.ni.name_any(),
+                    "Selected drift rotation candidate"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "Drift candidate selection deferred"),
+        }
         for pool in &pools {
             let name = pool.name_any();
-            let candidates = selection.by_pool.remove(name.as_str()).unwrap_or_default();
+            let candidates = selection.empty.remove(name.as_str()).unwrap_or_default();
             if candidates.is_empty() && history(pool).is_empty() {
                 continue;
             }
-            if let Err(error) = self.reconcile(pool, &snapshot, candidates, waiting).await {
+            if let Err(error) = self
+                .reconcile(pool, &snapshot, candidates, &mut waiting.empty)
+                .await
+            {
                 if error.is_conflict() {
                     tracing::debug!(
                         pool = name,
