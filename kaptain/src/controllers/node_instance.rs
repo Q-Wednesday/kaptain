@@ -24,6 +24,7 @@ mod termination;
 
 use std::sync::Arc;
 
+use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
@@ -48,6 +49,9 @@ struct Controller<P: InstanceProvider> {
     api: Api<NodeInstance>,
     node_api: Api<Node>,
     pod_api: Api<Pod>,
+    pods: SharedStore<Pod>,
+    daemon_sets: SharedStore<DaemonSet>,
+    agent_key: ObjectRef<DaemonSet>,
     attachment_api: Api<VolumeAttachment>,
     attachments: LiveList,
     registrations: Arc<Registrations>,
@@ -87,9 +91,13 @@ pub(super) fn register<P: DriftProvider<Template: NodeTemplate>>(
 ) {
     let node_api = Api::all(client.clone());
     let registrations = Arc::new(Registrations::new(manager.store(&node_api)));
+    let pod_api = Api::all(client.clone());
     let controller = Controller {
         events: Recorder::new(client.clone(), FINALIZER.into()),
-        pod_api: Api::all(client.clone()),
+        pods: manager.store(&pod_api),
+        pod_api,
+        daemon_sets: manager.store(&Api::all(client.clone())),
+        agent_key: ObjectRef::new("kaptain-cpu-agent").within(client.default_namespace()),
         attachment_api: Api::all(client.clone()),
         attachments: LiveList::default(),
         pools: manager.store(&Api::all(client.clone())),

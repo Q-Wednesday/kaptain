@@ -33,7 +33,7 @@ use crate::controllers::conditions::{FAILED, READY, RELEASED, has_condition, rea
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::nomination::active_until;
 use crate::labels::LABEL_NODE_POOL;
-use crate::model::node::{disrupting, provider_id};
+use crate::model::node::{cpu_normalization_ready, disrupting, provider_id};
 use crate::model::pod::completed;
 use crate::model::resources::{
     Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, Requests, ResourceError, ResourceList,
@@ -105,7 +105,7 @@ impl Capacity {
                 {
                     return;
                 }
-                if node.is_none()
+                if node.is_none_or(|node| !cpu_normalization_ready(instance, node))
                     || (instance.spec.cpu_normalization_baseline.is_some()
                         && !has_condition(instance, READY))
                 {

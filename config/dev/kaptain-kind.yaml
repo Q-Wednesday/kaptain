@@ -58,7 +58,7 @@ data:
     cloudProvider: aws
     clusterName: kind
     vmMemoryOverhead: "7.5%"
-    # Disabled by default. Requires node-side CPU normalization.
+    # Disabled by default. Requires the Node status webhook and kaptain-cpu-agent DaemonSet.
     # cpuNormalizationBaseline: m5.large
 ---
 apiVersion: apps/v1
