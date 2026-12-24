@@ -26,7 +26,22 @@ use super::pod;
 use crate::controllers::nomination::{active_until, nominated_pods};
 
 #[derive(Default)]
+pub(super) enum PlacementMode<'a> {
+    #[default]
+    Provision,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "The drift controller is registered in the next change"
+        )
+    )]
+    Relocate { source: &'a str },
+}
+
+#[derive(Default)]
 pub(super) struct Selection<'a> {
+    pub(super) mode: PlacementMode<'a>,
     pub(super) pending: Vec<&'a Pod>,
     pub(super) nominated: usize,
     // Account for pods outside the trigger batch using the very same snapshot.

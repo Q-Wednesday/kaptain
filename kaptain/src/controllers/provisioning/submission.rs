@@ -41,6 +41,11 @@ const MAX_CREATES: usize = 16;
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_GRACE: Duration = Duration::from_secs(30);
 
+pub(super) struct Writer {
+    api: Api<NodeInstance>,
+    pub(super) pending: HashMap<String, Pending>,
+}
+
 pub(super) enum Pending {
     Created(Arc<NodeInstance>, Instant),
     Uncertain(Arc<NodeInstance>),
@@ -67,9 +72,10 @@ impl Pending {
 
 impl Provisioner {
     // Confirm unseen writes once per batch. A failed lookup leaves the reservation intact.
-    pub(super) async fn instances(&mut self) -> Option<Vec<Arc<NodeInstance>>> {
+    pub(super) async fn instances(&self) -> Option<Vec<Arc<NodeInstance>>> {
+        let mut writer = self.writer.lock().await;
         let store = self.instances.ready().await.ok()?;
-        let names: Vec<_> = self
+        let names: Vec<_> = writer
             .pending
             .iter()
             .filter(|(name, pending)| {
@@ -77,9 +83,84 @@ impl Provisioner {
             })
             .map(|(name, _)| name.clone())
             .collect();
-        self.confirm(names).await;
+        writer.confirm(names).await;
         let instances = self.instances.ready().await.ok()?.state();
-        Some(self.with_pending(instances))
+        Some(writer.with_pending(instances))
+    }
+
+    pub(super) async fn submit(&self, plans: &[PlannedNode<'_>], pools: &[PoolView<'_>]) {
+        let mut writer = self.writer.lock().await;
+        let mut reservations = capacity::ReservationCache::default();
+        let mut windows = plans.chunks(MAX_CREATES).peekable();
+        let mut snapshot = None;
+        while let Some(&window) = windows.peek() {
+            if snapshot.is_none() {
+                snapshot = Submission::new(self, &mut writer, &mut reservations).await;
+            }
+            let Some(batch) = &mut snapshot else { return };
+            let requests = self.prepare(window, pools, batch, &writer).await;
+            // Preparation can yield. Retry this window before sending any stale requests.
+            if !batch.is_current(&mut writer.pending) {
+                snapshot = None;
+                continue;
+            }
+            writer
+                .write(requests, |instance| {
+                    batch.index(instance, Timestamp::now());
+                    capacity::charge(&mut batch.usage, &mut reservations, Some(instance), None);
+                })
+                .await;
+            windows.next();
+        }
+    }
+
+    async fn prepare(
+        &self,
+        plans: &[PlannedNode<'_>],
+        pools: &[PoolView<'_>],
+        batch: &Submission,
+        writer: &Writer,
+    ) -> Vec<NodeInstance> {
+        let mut budgets = HashMap::new();
+        let mut requests = Vec::new();
+        for plan in plans {
+            let pool = pools[plan.pool].pool;
+            if !pool_current(&self.pools, pool).await {
+                continue;
+            }
+            let Some(nominations) =
+                current_nominations(&self.pods, &plan.pods, &batch.nominations).await
+            else {
+                continue;
+            };
+            // Earlier windows are already in usage. Share the remaining budget
+            // across requests in this window before any concurrent POST starts.
+            let budget = budgets.entry(plan.pool).or_insert_with(|| {
+                batch
+                    .usage
+                    .get(&pool.name_any())
+                    .copied()
+                    .unwrap_or_default()
+                    .remaining(pool.spec.limits.as_ref())
+                    .unwrap_or_default()
+            });
+            if plan.try_reserve(budget) {
+                requests.push(build(plan, pools, nominations, |name| {
+                    writer.pending.contains_key(name)
+                        || batch.instances.get(&ObjectRef::new(name)).is_some()
+                }));
+            }
+        }
+        requests
+    }
+}
+
+impl Writer {
+    pub(super) fn new(api: Api<NodeInstance>) -> Self {
+        Self {
+            api,
+            pending: HashMap::new(),
+        }
     }
 
     async fn confirm(&mut self, names: Vec<String>) {
@@ -120,32 +201,12 @@ impl Provisioner {
         instances
     }
 
-    pub(super) async fn submit(&mut self, plans: &[PlannedNode<'_>], pools: &[PoolView<'_>]) {
-        let mut reservations = capacity::ReservationCache::default();
-        let mut windows = plans.chunks(MAX_CREATES).peekable();
-        let mut snapshot = None;
-        while let Some(&window) = windows.peek() {
-            if snapshot.is_none() {
-                snapshot = Submission::new(self, &mut reservations).await;
-            }
-            let Some(batch) = &mut snapshot else { return };
-            let requests = self.prepare(window, pools, batch).await;
-            // Preparation can yield. Retry this window before sending any stale requests.
-            if !batch.is_current(&mut self.pending) {
-                snapshot = None;
-                continue;
-            }
-            self.write(requests, batch, &mut reservations).await;
-            windows.next();
-        }
-    }
-
     async fn write(
         &mut self,
         requests: Vec<NodeInstance>,
-        batch: &mut Submission,
-        reservations: &mut capacity::ReservationCache,
-    ) {
+        mut on_accept: impl FnMut(&NodeInstance),
+    ) -> bool {
+        let mut accepted = true;
         let api = &self.api;
         let mut writes = stream::iter(requests)
             .map(|instance| async move { (instance.name_any(), create(api, instance).await) })
@@ -153,55 +214,16 @@ impl Provisioner {
         while let Some((name, result)) = writes.next().await {
             match result {
                 Ok(pending) => {
-                    let instance = pending.instance();
-                    batch.index(instance, Timestamp::now());
-                    capacity::charge(&mut batch.usage, reservations, Some(instance), None);
+                    on_accept(pending.instance());
                     self.pending.insert(name, pending);
                 }
                 Err(error) => {
+                    accepted = false;
                     tracing::warn!(instance = name, %error, "NodeInstance creation rejected")
                 }
             }
         }
-    }
-
-    async fn prepare(
-        &self,
-        plans: &[PlannedNode<'_>],
-        pools: &[PoolView<'_>],
-        batch: &Submission,
-    ) -> Vec<NodeInstance> {
-        let mut budgets = HashMap::new();
-        let mut requests = Vec::new();
-        for plan in plans {
-            let pool = pools[plan.pool].pool;
-            if !pool_current(&self.pools, pool).await {
-                continue;
-            }
-            let Some(nominations) =
-                current_nominations(&self.pods, &plan.pods, &batch.nominations).await
-            else {
-                continue;
-            };
-            // Earlier windows are already in usage. Share the remaining budget
-            // across requests in this window before any concurrent POST starts.
-            let budget = budgets.entry(plan.pool).or_insert_with(|| {
-                batch
-                    .usage
-                    .get(&pool.name_any())
-                    .copied()
-                    .unwrap_or_default()
-                    .remaining(pool.spec.limits.as_ref())
-                    .unwrap_or_default()
-            });
-            if plan.try_reserve(budget) {
-                requests.push(build(plan, pools, nominations, |name| {
-                    self.pending.contains_key(name)
-                        || batch.instances.get(&ObjectRef::new(name)).is_some()
-                }));
-            }
-        }
-        requests
+        accepted
     }
 }
 
@@ -233,7 +255,8 @@ struct Submission {
 
 impl Submission {
     async fn new(
-        provisioner: &mut Provisioner,
+        provisioner: &Provisioner,
+        writer: &mut Writer,
         reservations: &mut capacity::ReservationCache,
     ) -> Option<Self> {
         let node_changes = provisioner.nodes.changes();
@@ -241,7 +264,7 @@ impl Submission {
         let nodes = provisioner.nodes.ready().await.ok()?.clone();
         let instances = provisioner.instances.ready().await.ok()?.clone();
         let snapshot = nodes.state();
-        let machines = provisioner.with_pending(instances.state());
+        let machines = writer.with_pending(instances.state());
         let usage = capacity::pool_usage(&snapshot, &machines, reservations).await;
         let mut batch = Self {
             nodes,
@@ -320,7 +343,11 @@ pub(super) async fn current_nominations(
     Some(names.join(","))
 }
 
-fn build(
+fn pool_snapshot(pool: &NodePool) -> String {
+    serde_json::to_string(&pool.spec).expect("serializable NodePool spec")
+}
+
+pub(super) fn build(
     plan: &PlannedNode<'_>,
     pools: &[PoolView<'_>],
     nominations: String,
@@ -342,10 +369,7 @@ fn build(
         .labels_mut()
         .insert(LABEL_NODE_POOL.into(), pool_name);
     let annotations = instance.annotations_mut();
-    annotations.insert(
-        NODE_POOL_SNAPSHOT.into(),
-        serde_json::to_string(&pool.spec).expect("serializable NodePool spec"),
-    );
+    annotations.insert(NODE_POOL_SNAPSHOT.into(), pool_snapshot(pool));
     annotations.insert(NOMINATED_PODS.into(), nominations);
     if !planned_capacity.is_empty() {
         let value = serde_json::to_string(planned_capacity)

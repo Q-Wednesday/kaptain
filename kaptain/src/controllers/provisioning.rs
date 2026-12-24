@@ -17,10 +17,11 @@
 mod batcher;
 mod capacity;
 mod pod;
+mod relocation;
 mod selection;
 mod submission;
 
-use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use k8s_openapi::api::apps::v1::DaemonSet;
@@ -29,14 +30,15 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 use self::capacity::{Capacity, PodRequests};
-use self::submission::Pending;
+use self::selection::PlacementMode;
+use self::submission::Writer;
 use super::disruption::Activity;
-use super::instance_type::{CandidateResolver, InstanceCatalog, ResolvedCandidates};
+use super::instance_type::{CandidateResolver, InstanceCatalog};
 use crate::runtime::{Manager, SharedStore};
-use crate::scheduling::{BatchMatches, Demand, place};
+use crate::scheduling::{BatchMatches, Demand, Placement, Plan, PoolView};
 
 const TRIGGER_BUFFER: usize = 128;
 const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -47,8 +49,9 @@ struct Provisioner {
     daemon_sets: SharedStore<DaemonSet>,
     pools: SharedStore<NodePool>,
     instances: SharedStore<NodeInstance>,
-    api: Api<NodeInstance>,
-    pending: HashMap<String, Pending>,
+    activity: Activity,
+    // Serialize the quota check and POSTs, leaving scheduling outside the lock.
+    writer: Mutex<Writer>,
 }
 
 pub(super) fn register(
@@ -59,23 +62,48 @@ pub(super) fn register(
 ) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
     let api = Api::all(kube_client.clone());
-    let provisioner = Provisioner {
+    let provisioner = Arc::new(Provisioner {
         pods: pod::register(manager, kube_client.clone(), tx),
         nodes: manager.store(&Api::all(kube_client.clone())),
         daemon_sets: manager.store(&Api::all(kube_client.clone())),
         pools: manager.store(&Api::all(kube_client)),
         instances: manager.store(&api),
-        api,
-        pending: HashMap::new(),
-    };
-    manager.add(run(rx, provisioner, candidates, activity));
+        activity,
+        writer: Mutex::new(Writer::new(api)),
+    });
+    manager.add(run(rx, provisioner, candidates));
+}
+
+impl Provisioner {
+    async fn schedule<'a>(
+        &self,
+        selection: &selection::Selection<'a>,
+        instances: &[Arc<NodeInstance>],
+        now: Timestamp,
+        requests: &mut PodRequests,
+    ) -> Option<(Capacity, Vec<Arc<DaemonSet>>, Placement<'a>)> {
+        let nodes = self.nodes.ready().await.ok()?.state();
+        let daemon_sets = self
+            .daemon_sets
+            .ready()
+            .await
+            .ok()?
+            .state_filter(|ds| ds.metadata.deletion_timestamp.is_none());
+        let mut capacity =
+            Capacity::snapshot(&nodes, instances, selection, now, &daemon_sets, requests).await;
+        if let PlacementMode::Relocate { .. } = selection.mode {
+            let reserved = capacity.reserve_draining(&nodes, selection.pods).await?;
+            self.activity.nominate(reserved);
+        }
+        let placement = capacity.place(&selection.pending, &nodes, instances).await;
+        Some((capacity, daemon_sets, placement))
+    }
 }
 
 async fn run(
     mut rx: mpsc::Receiver<ObjectRef<Pod>>,
-    mut provisioner: Provisioner,
+    provisioner: Arc<Provisioner>,
     mut candidates: CandidateResolver<impl InstanceCatalog>,
-    activity: Activity,
 ) {
     let mut requests = PodRequests::default();
     while let Some(batch) = batcher::next(&mut rx).await {
@@ -87,10 +115,6 @@ async fn run(
             tracing::debug!("Deferring provisioning until the Pod cache is synchronized");
             continue;
         };
-        let Ok(nodes) = provisioner.nodes.ready().await else {
-            tracing::debug!("Deferring provisioning until the Node cache is synchronized");
-            continue;
-        };
         // Binding replaces the unbound pod in this snapshot, so it can never be charged twice.
         let pods = pods.state();
         let now = Timestamp::now();
@@ -98,32 +122,14 @@ async fn run(
         if selection.pending.is_empty() && selection.nominated == 0 {
             continue;
         }
-        let Ok(daemon_sets) = provisioner.daemon_sets.ready().await else {
-            tracing::debug!("Deferring provisioning until the DaemonSet cache is synchronized");
+        let Some((capacity, daemon_sets, placement)) = provisioner
+            .schedule(&selection, &instances, now, &mut requests)
+            .await
+        else {
+            tracing::debug!("Deferring provisioning until scheduling caches are synchronized");
             continue;
         };
-        let daemon_sets = daemon_sets.state_filter(|ds| ds.metadata.deletion_timestamp.is_none());
-        let nodes = nodes.state();
-        let mut capacity = Capacity::snapshot(
-            &nodes,
-            &instances,
-            &selection,
-            now,
-            &daemon_sets,
-            &mut requests,
-        )
-        .await;
-        let placement = place(
-            &selection.pending,
-            &nodes,
-            &instances,
-            &mut capacity.nodes,
-            &mut capacity.in_flight,
-            &capacity.anti_affinity,
-            MATCH_CACHE_BYTES,
-        )
-        .await;
-        activity.nominate(placement.ready_nodes);
+        provisioner.activity.nominate(placement.ready_nodes);
         let unplaced = placement.unplaced.len();
         let (templates, pools, offerings) = if unplaced == 0 {
             (0, 0, 0)
@@ -135,7 +141,9 @@ async fn run(
                 tracing::debug!("Deferring provisioning until candidate caches are ready");
                 continue;
             };
-            plan_nodes(placement.unplaced, &resolved, &capacity, &mut provisioner).await;
+            let views: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
+            let plan = plan_nodes(placement.unplaced, &views, &capacity).await;
+            provisioner.submit(&plan.nodes, &views).await;
             let mut pools = 0;
             let mut offerings = 0;
             for pool in resolved.pools.values() {
@@ -165,15 +173,13 @@ async fn run(
     }
 }
 
-async fn plan_nodes(
-    pods: Vec<(&Pod, Demand<'_>)>,
-    resolved: &ResolvedCandidates<'_>,
+async fn plan_nodes<'a>(
+    pods: Vec<(&'a Pod, Demand<'a>)>,
+    pools: &'a [PoolView<'a>],
     capacity: &Capacity,
-    provisioner: &mut Provisioner,
-) {
+) -> Plan<'a> {
     let start = Instant::now();
-    let pools: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
-    let mut batch = BatchMatches::new(&pools, MATCH_CACHE_BYTES);
+    let mut batch = BatchMatches::new(pools, MATCH_CACHE_BYTES);
     let plan = batch.pack(pods, &capacity.anti_affinity).await;
     let stats = batch.stats();
     tracing::debug!(
@@ -189,9 +195,9 @@ async fn plan_nodes(
         plan_attempts = stats.plan_attempts,
         fit_scans = stats.fit_scans,
         elapsed_us = start.elapsed().as_micros(),
-        "Planned new nodes for pending pods"
+        "Planned new nodes"
     );
-    provisioner.submit(&plan.nodes, &pools).await;
+    plan
 }
 
 #[cfg(test)]

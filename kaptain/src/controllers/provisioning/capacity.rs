@@ -27,9 +27,9 @@ use kaptain_api::v1alpha1::node_instance::PowerState;
 use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 
-use super::pod;
-use super::selection::Selection;
-use crate::controllers::conditions::{FAILED, RELEASED, has_condition, ready_status};
+use super::selection::{PlacementMode, Selection};
+use super::{MATCH_CACHE_BYTES, pod};
+use crate::controllers::conditions::{FAILED, READY, RELEASED, has_condition, ready_status};
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::nomination::active_until;
 use crate::labels::LABEL_NODE_POOL;
@@ -39,7 +39,7 @@ use crate::model::resources::{
     Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, Requests, ResourceError, ResourceList,
     ResourceRequests, units,
 };
-use crate::scheduling::{AntiAffinity, DaemonPod, required_anti_affinity};
+use crate::scheduling::{AntiAffinity, DaemonPod, Placement, place, required_anti_affinity};
 
 pub(super) const PLANNED_CAPACITY: &str = "kaptain.sh/planned-capacity";
 
@@ -64,6 +64,7 @@ impl PodRequests {
 
 #[derive(Default)]
 pub(super) struct Capacity {
+    pub(super) draining: HashSet<String>,
     pub(super) nodes: HashMap<String, Allocatable>,
     pub(super) in_flight: HashMap<String, Allocatable>,
     pub(super) pools: HashMap<String, PoolResources>,
@@ -80,11 +81,22 @@ impl Capacity {
         cache: &mut PodRequests,
     ) -> Self {
         let mut result = Self::default();
+        let relocating = matches!(selection.mode, PlacementMode::Relocate { .. });
         let mut registered = HashMap::new();
         let mut reservations = ReservationCache::default();
         result.pools = account_machines(nodes, instances, &mut reservations, |instance, node| {
             if let Some(instance) = instance {
-                if instance.metadata.deletion_timestamp.is_some()
+                if instance.metadata.deletion_timestamp.is_some() {
+                    if relocating
+                        && let Some(name) = node
+                            .and_then(|n| n.metadata.name.as_ref())
+                            .or_else(|| instance.status.as_ref()?.node_name.as_ref())
+                    {
+                        result.draining.insert(name.clone());
+                    }
+                    return;
+                }
+                if (relocating && !has_condition(instance, READY))
                     || has_condition(instance, FAILED)
                     || !matches!(
                         instance.status.as_ref().and_then(|s| s.power_state),
@@ -93,7 +105,7 @@ impl Capacity {
                 {
                     return;
                 }
-                if node.is_none() && active_until(instance, now).is_some() {
+                if !relocating && node.is_none() && active_until(instance, now).is_some() {
                     result.launching(instance);
                 }
             }
@@ -108,10 +120,32 @@ impl Capacity {
             }
         })
         .await;
+        // Exclude the source from placement, but keep its full quota charge.
+        if let PlacementMode::Relocate { source } = selection.mode {
+            result.nodes.remove(source);
+        }
         result
             .reserve_pods(nodes, selection, &registered, sets, cache)
             .await;
         result
+    }
+
+    pub(super) async fn place<'a>(
+        &mut self,
+        pods: &[&'a Pod],
+        nodes: &[Arc<Node>],
+        instances: &[Arc<NodeInstance>],
+    ) -> Placement<'a> {
+        place(
+            pods,
+            nodes,
+            instances,
+            &mut self.nodes,
+            &mut self.in_flight,
+            &self.anti_affinity,
+            MATCH_CACHE_BYTES,
+        )
+        .await
     }
 
     async fn reserve_pods(

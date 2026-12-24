@@ -58,20 +58,24 @@ trait Strategy: Sized {
     fn should_disrupt(&self, candidate: &Candidate<'_>, now: Timestamp) -> bool;
 }
 
+fn enabled(pool: &NodePool, reason: DisruptionReason) -> bool {
+    let spec = &pool.spec;
+    pool.metadata.deletion_timestamp.is_none()
+        && matches!(spec.lifecycle, PoolLifecycle::Active)
+        && !spec.coordinated_disruption
+        && duration(&spec.reuse_ttl).is_some_and(|ttl| ttl.is_zero())
+        && spec
+            .disruption_rules
+            .iter()
+            .any(|rule| rule.reasons.contains(&reason))
+}
+
 fn active_pools<S: Strategy>(pools: &[Arc<NodePool>]) -> HashMap<&str, (&NodePool, S)> {
     let mut active = HashMap::new();
     for pool in pools {
-        let spec = &pool.spec;
-        if pool.metadata.deletion_timestamp.is_some()
-            || !matches!(spec.lifecycle, PoolLifecycle::Active)
-            || !spec
-                .disruption_rules
-                .iter()
-                .any(|rule| rule.reasons.contains(&S::REASON))
+        if enabled(pool, S::REASON)
+            && let (Some(name), Some(strategy)) = (pool.metadata.name.as_deref(), S::for_pool(pool))
         {
-            continue;
-        }
-        if let (Some(name), Some(strategy)) = (pool.metadata.name.as_deref(), S::for_pool(pool)) {
             active.insert(name, (pool.as_ref(), strategy));
         }
     }
