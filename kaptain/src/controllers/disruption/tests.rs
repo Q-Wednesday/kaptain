@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use http::{Method, StatusCode};
 use k8s_openapi::api::core::v1::Pod;
@@ -29,7 +30,7 @@ use crate::controllers::tests::synced;
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::node::disruption_taints;
 
-fn pool() -> NodePool {
+pub(super) fn pool() -> NodePool {
     serde_json::from_value(json!({
         "metadata": {"name": "workers", "uid": "pool", "resourceVersion": "9"},
         "spec": {"templateRef": {"kind": "AWSNodeTemplate", "name": "default"}}
@@ -107,7 +108,7 @@ fn invalid_maintenance_schedule_identifies_the_rule_and_field() {
 
 #[test]
 fn only_active_delete_pools_can_reclaim_empty_nodes() {
-    let enabled = |pool: &NodePool| !active_pools::<Empty>(&[Arc::new(pool.clone())]).is_empty();
+    let enabled = |pool: &NodePool| Empty::active(pool).is_some();
     let mut pool = pool();
     assert!(enabled(&pool));
     pool.spec.reuse_ttl = "6h".into();
@@ -152,7 +153,7 @@ fn pod_activity_tracks_short_jobs_without_counting_heartbeats() {
     assert_eq!(activity.pending_update(&ni), None);
 }
 
-fn worker() -> (NodeInstance, Node) {
+pub(super) fn worker() -> (NodeInstance, Node) {
     let ni: NodeInstance = serde_json::from_value(json!({
         "metadata":{"name":"worker", "uid":"worker-uid","resourceVersion":"7","generation":1, "finalizers":[FINALIZER],
             "ownerReferences":[{"apiVersion":"kaptain.sh/v1alpha1","kind":"NodePool",
@@ -190,9 +191,9 @@ fn scheduler_and_provisioner_nominations_block_validation() {
     let instances = [Arc::new(ni)];
     let nodes = [Arc::new(node)];
     let pools = [Arc::new(pool())];
-    let active = active_pools::<Empty>(&pools);
+    let active = active_pools(&pools);
     let activity = Activity::default();
-    let mut waiting = HashMap::new();
+    let mut waiting = Waiting::default();
     let mut pod = Pod {
         spec: Some(Default::default()),
         ..Default::default()
@@ -201,14 +202,14 @@ fn scheduler_and_provisioner_nominations_block_validation() {
     let pods = [Arc::new(pod)];
     let busy = Snapshot::new(&instances, &nodes, &pods);
     busy.select(&active, &activity, &mut waiting, Timestamp::now());
-    assert!(waiting.is_empty());
+    assert!(waiting.empty.is_empty());
 
     let empty = Snapshot::new(&instances, &nodes, &[]);
     empty.select(&active, &activity, &mut waiting, Timestamp::now());
-    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting.empty.len(), 1);
     activity.nominate(HashSet::from(["node".into()]));
     empty.select(&active, &activity, &mut waiting, Timestamp::now());
-    assert!(waiting.is_empty());
+    assert!(waiting.empty.is_empty());
 }
 
 #[test]
@@ -218,14 +219,14 @@ fn short_job_restarts_validation_even_with_zero_idle_delay() {
     let mut pool = pool();
     pool.spec.consolidate_after = "0s".into();
     let pools = [Arc::new(pool)];
-    let active = active_pools::<Empty>(&pools);
+    let active = active_pools(&pools);
     let activity = Activity::default();
-    let mut waiting = HashMap::new();
+    let mut waiting = Waiting::default();
     let mut validated = |ni: &NodeInstance, now: Timestamp| {
         let instances = [Arc::new(ni.clone())];
         Snapshot::new(&instances, &nodes, &[])
             .select(&active, &activity, &mut waiting, now)
-            .by_pool
+            .empty
             .get("workers")
             .map_or(0, Vec::len)
     };
@@ -237,7 +238,7 @@ fn short_job_restarts_validation_even_with_zero_idle_delay() {
     assert_eq!(validated(&ni, next + VALIDATION_DELAY), 1);
 }
 
-fn controller(
+pub(super) fn controller(
     reply: impl Fn(Method, &str, Value) -> Result<Value, StatusCode> + Send + Sync + 'static,
 ) -> Controller {
     let reply = Arc::new(reply);
@@ -308,13 +309,14 @@ async fn rejected_node_revalidates_while_the_next_node_uses_the_slot() {
     c.pools = synced([pool()]);
     c.nodes = synced([node, other]);
     c.instances = synced([first, second]);
-    let mut waiting = HashMap::new();
-    c.scan(&mut waiting).await.unwrap();
-    for start in waiting.values_mut() {
+    let mut rotation = Rotation::new(c.node_api.clone().into_client());
+    let mut waiting = Waiting::default();
+    c.scan(&mut waiting, &mut rotation).await.unwrap();
+    for start in waiting.empty.values_mut() {
         *start = Timestamp::now() - VALIDATION_DELAY;
     }
     for path in ["/api/v1/nodes/node", "/api/v1/nodes/node-b"] {
-        c.scan(&mut waiting).await.unwrap();
+        c.scan(&mut waiting, &mut rotation).await.unwrap();
         let reserved = attempts.try_recv().unwrap();
         assert_eq!(reserved.as_array().unwrap().len(), 1);
         assert_eq!(attempts.try_recv().unwrap(), path);

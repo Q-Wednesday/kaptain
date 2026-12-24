@@ -93,6 +93,45 @@ pub(super) fn remaining(
     Ok(remaining.unwrap_or(0))
 }
 
+// Skip the PDB request if the pool has no free slots.
+pub(super) fn available(
+    pool: &NodePool,
+    reason: DisruptionReason,
+    snapshot: &Snapshot<'_>,
+) -> bool {
+    slots(
+        pool,
+        &reason,
+        &mut history(pool).to_vec(),
+        snapshot,
+        Timestamp::now(),
+    ) > 0
+}
+
+fn slots(
+    pool: &NodePool,
+    reason: &DisruptionReason,
+    records: &mut Vec<DisruptionRecord>,
+    snapshot: &Snapshot<'_>,
+    now: Timestamp,
+) -> usize {
+    let rules = &pool.spec.disruption_rules;
+    let live = |id: &str| snapshot.instances.contains_key(id);
+    match remaining(reason, rules, records, live, now) {
+        Ok(slots) => slots,
+        Err((index, error)) => {
+            tracing::warn!(
+                pool = pool.name_any(),
+                rule_index = index,
+                rule = ?rules[index],
+                %error,
+                "Invalid disruption rule, skipping new reservations"
+            );
+            0
+        }
+    }
+}
+
 pub(super) struct Plan<'a> {
     pub records: Vec<DisruptionRecord>,
     pub candidates: Vec<Candidate<'a>>,
@@ -107,21 +146,7 @@ pub(super) fn plan<'a>(
     snapshot: &Snapshot<'_>,
 ) -> Plan<'a> {
     let now = Timestamp::now();
-    let rules = &pool.spec.disruption_rules;
-    let live = |id: &str| snapshot.instances.contains_key(id);
-    let slots = match remaining(&reason, rules, &mut records, live, now) {
-        Ok(slots) => slots,
-        Err((index, error)) => {
-            tracing::warn!(
-                pool = pool.name_any(),
-                rule_index = index,
-                rule = ?rules[index],
-                %error,
-                "Invalid disruption rule, skipping new reservations"
-            );
-            0
-        }
-    };
+    let slots = slots(pool, &reason, &mut records, snapshot, now);
     if slots > 0 && !candidates.is_empty() {
         // Never reuse a reservation recovered from this same snapshot.
         let reserved: HashSet<_> = history(pool)

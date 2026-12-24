@@ -24,7 +24,8 @@ use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
 use kube::core::FinalizerExt;
 
-use super::{Activity, REASON, Strategy, VALIDATION_DELAY, activity, elapsed};
+use super::drifted::Drifted;
+use super::{Activity, Empty, REASON, Strategy, VALIDATION_DELAY, activity, elapsed};
 use crate::controllers::conditions::{INITIALIZED, READY, has_condition, ready_status, true_since};
 use crate::controllers::nomination::FINALIZER;
 use crate::labels::LABEL_NODE_POOL;
@@ -70,6 +71,31 @@ pub(super) fn eligible_since(ni: &NodeInstance, node: &Node) -> Option<Timestamp
     .then_some(initialized)
 }
 
+pub(super) struct ActivePool<'a> {
+    pool: &'a NodePool,
+    empty: Option<Empty>,
+    drifted: Option<Drifted>,
+}
+
+pub(super) fn active_pools(pools: &[Arc<NodePool>]) -> HashMap<&str, ActivePool<'_>> {
+    let mut active = HashMap::new();
+    for pool in pools {
+        let Some(name) = pool.metadata.name.as_deref() else {
+            continue;
+        };
+        let policy = ActivePool {
+            pool,
+            empty: Empty::active(pool),
+            drifted: Drifted::active(pool),
+        };
+        if policy.empty.is_some() || policy.drifted.is_some() {
+            active.insert(name, policy);
+        }
+    }
+    active
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Candidate<'a> {
     pub ni: &'a NodeInstance,
     pub node: &'a Node,
@@ -80,15 +106,48 @@ pub(super) struct Candidate<'a> {
     pub validating_since: Timestamp,
 }
 
+impl Candidate<'_> {
+    fn validated(
+        mut self,
+        strategy: Option<&impl Strategy>,
+        previous: &HashMap<String, Timestamp>,
+        waiting: &mut HashMap<String, Timestamp>,
+        now: Timestamp,
+    ) -> Option<Self> {
+        let strategy = strategy?;
+        let uid = self.ni.metadata.uid.as_ref()?;
+        if !strategy.should_disrupt(&self, now) {
+            return None;
+        }
+        if let Some(&start) = previous.get(uid)
+            && start >= self.last_activity
+        {
+            self.validating_since = start;
+        }
+        waiting.insert(uid.clone(), self.validating_since);
+        elapsed(self.validating_since, now, VALIDATION_DELAY).then_some(self)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Waiting {
+    pub empty: HashMap<String, Timestamp>,
+    pub drifted: HashMap<String, Timestamp>,
+}
+
+pub(super) type ByPool<'a> = HashMap<&'a str, Vec<Candidate<'a>>>;
+
 #[derive(Default)]
 pub(super) struct Selection<'a> {
-    pub by_pool: HashMap<&'a str, Vec<Candidate<'a>>>,
+    pub empty: ByPool<'a>,
+    pub drifted: ByPool<'a>,
     pub updates: Vec<(&'a NodeInstance, Timestamp)>,
 }
 
 pub(super) struct Snapshot<'a> {
     pub instances: HashMap<&'a str, Option<&'a NodeInstance>>,
     nodes: HashMap<&'a str, Option<&'a Node>>,
+    pub pods: &'a [Arc<Pod>],
     busy: HashSet<&'a str>,
 }
 
@@ -112,6 +171,7 @@ impl<'a> Snapshot<'a> {
         pods: &'a [Arc<Pod>],
     ) -> Self {
         Self {
+            pods,
             instances: unique(instances, id),
             nodes: unique(nodes, provider_id),
             busy: pods
@@ -123,40 +183,48 @@ impl<'a> Snapshot<'a> {
 
     pub(super) fn select(
         &self,
-        active: &HashMap<&str, (&NodePool, impl Strategy)>,
+        active: &HashMap<&str, ActivePool<'_>>,
         activity: &Activity,
-        waiting: &mut HashMap<String, Timestamp>,
+        waiting: &mut Waiting,
         now: Timestamp,
     ) -> Selection<'a> {
         let previous = std::mem::take(waiting);
         let mut selection = Selection::default();
+        if active.is_empty() {
+            return selection;
+        }
         for ni in self.instances.values().flatten() {
             let Some(name) = ni.labels().get(LABEL_NODE_POOL) else {
                 continue;
             };
-            let Some((pool, strategy)) = active.get(name.as_str()) else {
+            let Some(policy) = active.get(name.as_str()) else {
                 continue;
             };
-            if !owned_by(pool, ni) {
+            if !owned_by(policy.pool, ni) {
                 continue;
             }
             if let Some(last) = activity.pending_update(ni) {
                 selection.updates.push((ni, last));
                 continue;
             }
-            let Some(uid) = &ni.metadata.uid else {
+            let Some(candidate) = self.candidate(ni, activity, now) else {
                 continue;
             };
-            let Some(candidate) = self.candidate(ni, activity, now, previous.get(uid).copied())
-            else {
-                continue;
-            };
-            if !strategy.should_disrupt(&candidate, now) {
-                continue;
+            if let Some(empty) = candidate.validated(
+                policy.empty.as_ref(),
+                &previous.empty,
+                &mut waiting.empty,
+                now,
+            ) {
+                selection.empty.entry(name).or_default().push(empty);
             }
-            waiting.insert(uid.clone(), candidate.validating_since);
-            if elapsed(candidate.validating_since, now, VALIDATION_DELAY) {
-                selection.by_pool.entry(name).or_default().push(candidate);
+            if let Some(drifted) = candidate.validated(
+                policy.drifted.as_ref(),
+                &previous.drifted,
+                &mut waiting.drifted,
+                now,
+            ) {
+                selection.drifted.entry(name).or_default().push(drifted);
             }
         }
         selection
@@ -167,7 +235,6 @@ impl<'a> Snapshot<'a> {
         ni: &'a NodeInstance,
         activity: &Activity,
         now: Timestamp,
-        previous: Option<Timestamp>,
     ) -> Option<Candidate<'a>> {
         let id = id(ni)?;
         let node = self.nodes.get(id).copied().flatten()?;
@@ -190,7 +257,7 @@ impl<'a> Snapshot<'a> {
             idle,
             busy: self.busy.contains(name),
             last_activity,
-            validating_since: previous.filter(|t| *t >= last_activity).unwrap_or(now),
+            validating_since: now,
         })
     }
 }
