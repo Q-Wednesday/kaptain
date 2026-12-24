@@ -124,3 +124,15 @@ cargo run --locked --jobs 1 --bin crdgen -- --check
 Use `-- --output-dir PATH` to generate into another directory. Commit generated
 YAML with the corresponding Rust definitions and update affected
 [samples](../config/samples). Do not edit generated manifests by hand.
+
+## AWS CPU performance data
+
+The bundled [aws_cpu_normalization.json](../kaptain/data/aws_cpu_normalization.json)
+stores per-vCPU throughput relative to `m5` (`1.0`). Use a lowercase AWS instance
+family or exact instance type as the key. Exact matches take precedence. The
+validation tests require a nonempty `cpuModel` and a positive finite `ratio`
+for each entry. After editing the file, run the tests and rebuild Kaptain.
+
+```sh
+cargo test --locked --jobs 1 -p kaptain --lib providers::aws::instance_type::cpu_normalization::tests -- --test-threads=1
+```

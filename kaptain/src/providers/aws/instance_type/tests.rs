@@ -448,3 +448,38 @@ async fn repeated_shortage_extends_expiry_without_rebuilding_candidates() {
     tokio::time::advance(Duration::from_hours(1)).await;
     assert_eq!(resolve(Some(cached)).await.types, all);
 }
+
+#[tokio::test]
+async fn catalog_records_cpu_performance_without_changing_resource_fit() {
+    let provider = provider();
+    let names = ["m5.large", "unmeasured.large"];
+    let types = names
+        .iter()
+        .filter_map(|name| InstanceSpec::from_ec2(&instance(name, &[UsageClassType::OnDemand])))
+        .collect();
+    let zones = names.map(|name| (name.into(), BTreeSet::from(["us-east-1a".into()])));
+    provider
+        .update_instance_types(types, zones.into(), Instant::now())
+        .await
+        .unwrap();
+
+    let mut catalog = provider.instance_types.into_inner();
+    let types = Arc::get_mut(&mut catalog.types).unwrap();
+    assert_eq!(types["unmeasured.large"].cpu_performance_ratio, None);
+    let measured = types.get_mut("m5.large").unwrap();
+    assert!(measured.cpu_performance_ratio.is_some());
+    assert!(measured.on_demand.is_some());
+
+    // Exercise a non-baseline ratio even when the bundled data only covers M5.
+    measured.cpu_performance_ratio = Some(1.25);
+    let resolved = catalog.resolve(&template(&["us-east-1a"]), None).unwrap();
+    assert_eq!(resolved.types.len(), 2);
+    for machine in resolved.types.iter() {
+        assert_eq!(machine.capacity.cpu_cores, 2);
+        assert_eq!(machine.allocatable[RESOURCE_CPU], 1930);
+        assert_eq!(
+            machine.offerings[0].price,
+            catalog.types[&machine.name].on_demand
+        );
+    }
+}
