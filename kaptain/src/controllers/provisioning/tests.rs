@@ -28,11 +28,14 @@ use kube::runtime::reflector::ObjectRef;
 use kube::runtime::watcher::Event;
 use kube::runtime::{reflector, watcher};
 use kube::{Api, Client, ResourceExt};
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{Mutex, OnceCell, mpsc};
 use tokio::time::{Instant, interval};
 
 use super::submission::{Pending, acknowledge, current_nominations};
-use super::{Capacity, PodRequests, Provisioner, batcher, capacity, place, pod, selection};
+use super::{
+    Activity, Capacity, PlacementMode, PodRequests, Provisioner, Writer, batcher, capacity, pod,
+    selection,
+};
 use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, LAUNCHED, REGISTERED, STATUS_FALSE, STATUS_TRUE, set_condition,
@@ -584,16 +587,7 @@ spec:
         &mut PodRequests::default(),
     )
     .await;
-    let result = place(
-        &[&web, &other, &api],
-        &nodes,
-        &[],
-        &mut capacity.nodes,
-        &mut capacity.in_flight,
-        &capacity.anti_affinity,
-        usize::MAX,
-    )
-    .await;
+    let result = capacity.place(&[&web, &other, &api], &nodes, &[]).await;
     assert_eq!(
         (result.ready, result.deferred, result.unplaced.len()),
         (1, 1, 1)
@@ -703,8 +697,8 @@ async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows
         pools: SharedStore::track(pool_store).0,
         instances,
         nodes,
-        api: Api::all(Client::new(service, "default")),
-        pending: Default::default(),
+        activity: Activity::default(),
+        writer: Mutex::new(Writer::new(Api::all(Client::new(service, "default")))),
     };
     {
         // Pause prepare at the pool lookup. Another writer takes two cores, leaving 15.
@@ -723,11 +717,66 @@ async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows
     }
     let next = format!("default/{}", plans[16].pods[0].name_any());
     let snapshot = serde_json::to_string(&pool.spec).unwrap();
-    assert_eq!(provisioner.pending.len(), 16);
-    assert!(provisioner.pending.values().any(|p| matches!(p,
+    let pending = &provisioner.writer.get_mut().pending;
+    assert_eq!(pending.len(), 16);
+    assert!(pending.values().any(|p| matches!(p,
         Pending::Created(ni, _) if ni.annotations()[NOMINATED_PODS] == next
             && ni.annotations()[NODE_POOL_SNAPSHOT] == snapshot
     )));
+}
+
+#[tokio::test]
+async fn relocation_requires_ready_instances_even_before_node_name_is_recorded() {
+    let nodes = [worker()];
+    let mut instance = in_flight("");
+    instance.status.get_or_insert_default().provider_id = Some("test://worker".into());
+    let now = Timestamp::UNIX_EPOCH;
+    let instances = [Arc::new(instance)];
+    let mut selection = selection::reservations(&instances, now);
+    let mut cache = PodRequests::default();
+    let normal = Capacity::snapshot(&nodes, &instances, &selection, now, &[], &mut cache).await;
+    assert!(normal.nodes.contains_key("registered"));
+    selection.mode = PlacementMode::Relocate { source: "other" };
+    let moving = Capacity::snapshot(&nodes, &instances, &selection, now, &[], &mut cache).await;
+    assert!(moving.nodes.is_empty());
+    assert_eq!(normal.pools, moving.pools);
+}
+
+#[tokio::test]
+async fn relocation_requires_room_for_every_draining_workload() {
+    let mut source = worker();
+    let node = Arc::make_mut(&mut source);
+    node.metadata.name = Some("source".into());
+    node.spec.as_mut().unwrap().provider_id = None;
+    let nodes = [source, worker()];
+    let mut deleting = in_flight("");
+    deleting.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
+    deleting.status.get_or_insert_default().node_name = Some("draining".into());
+    let instances = [Arc::new(deleting)];
+    let now = Timestamp::UNIX_EPOCH;
+    let mut selection = selection::reservations(&instances, now);
+    selection.mode = PlacementMode::Relocate { source: "source" };
+    let mut capacity = Capacity::snapshot(
+        &nodes,
+        &instances,
+        &selection,
+        now,
+        &[],
+        &mut PodRequests::default(),
+    )
+    .await;
+    let mut moving = job();
+    moving.spec.as_mut().unwrap().node_name = Some("draining".into());
+    let pods = [Arc::new(moving)];
+    assert!(!capacity.nodes.contains_key("source"));
+    assert!(capacity.reserve_draining(&nodes, &pods).await.is_some());
+    assert_eq!(capacity.nodes["registered"][RESOURCE_CPU], 1300);
+    capacity
+        .nodes
+        .get_mut("registered")
+        .unwrap()
+        .insert(RESOURCE_CPU.into(), 100);
+    assert!(capacity.reserve_draining(&nodes, &pods).await.is_none());
 }
 
 #[test]

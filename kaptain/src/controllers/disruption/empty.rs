@@ -30,12 +30,8 @@ impl Strategy for Empty {
     const REASON: DisruptionReason = DisruptionReason::Empty;
 
     fn for_pool(pool: &NodePool) -> Option<Self> {
-        let spec = &pool.spec;
-        if spec.coordinated_disruption || !duration(&spec.reuse_ttl)?.is_zero() {
-            return None;
-        }
         Some(Self {
-            delay: duration(&spec.consolidate_after)?,
+            delay: duration(&pool.spec.consolidate_after)?,
         })
     }
 

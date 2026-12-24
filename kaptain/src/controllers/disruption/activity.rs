@@ -25,7 +25,7 @@ use kube::runtime::watcher::{self, Event};
 
 use super::{VALIDATION_DELAY, elapsed};
 use crate::controllers::conditions::{READY, has_condition};
-use crate::model::pod::{completed, node_local};
+use crate::model::pod::{bound, completed, node_local};
 
 #[derive(Clone, Default)]
 pub(in crate::controllers) struct Activity(Arc<Mutex<Times>>);
@@ -35,11 +35,6 @@ struct Times {
     synced: Option<Timestamp>,
     last: HashMap<String, Timestamp>,
     nominated: HashMap<String, Timestamp>,
-}
-
-pub(super) fn bound(pod: &Pod) -> Option<&str> {
-    let name = pod.spec.as_ref()?.node_name.as_deref()?;
-    (!name.is_empty() && !completed(pod) && !node_local(pod)).then_some(name)
 }
 
 fn nominated(pod: &Pod) -> Option<&str> {

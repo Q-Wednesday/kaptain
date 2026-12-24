@@ -28,13 +28,14 @@ use serde_json::json;
 use self::Reservation::{Keep, Refund};
 use super::budget::Plan;
 use super::candidate::{Candidate, Snapshot, eligible_since, id, owned_by};
-use super::{Controller, Empty, REASON, Strategy, activity, elapsed, history};
+use super::{Controller, Empty, REASON, Strategy, elapsed, history};
 use crate::controllers::patch_node;
 use crate::model::node::{disrupting, disruption_taints, provider_id};
+use crate::model::pod::bound;
 
 const CANCELLED: &str = "kaptain.sh/cancelled-disruption";
 const EMPTY: &str = "Empty";
-const RESERVATION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const RESERVATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Reservation {
@@ -58,17 +59,17 @@ impl Candidate<'_> {
 }
 
 impl Controller {
-    async fn caches_ready(&self) -> bool {
+    pub(super) async fn caches_ready(&self) -> bool {
         self.pods.ready().await.is_ok()
             && self.nodes.ready().await.is_ok()
             && self.instances.ready().await.is_ok()
             && self.pools.ready().await.is_ok()
     }
 
-    async fn mark(&self, node: &Node, enable: bool) -> Result<(), kube::Error> {
+    pub(super) async fn mark(&self, node: &Node, reason: Option<&str>) -> Result<(), kube::Error> {
         let changes = json!({
-            "metadata": {"annotations": {REASON: enable.then_some(EMPTY)}},
-            "spec": {"taints": disruption_taints(node, enable)}
+            "metadata": {"annotations": {REASON: reason}},
+            "spec": {"taints": disruption_taints(node, reason.is_some())}
         });
         patch_node(&self.node_api, node, changes).await
     }
@@ -78,7 +79,7 @@ impl Controller {
             && provider_id(node) == Some(id)
             && marked(node)
         {
-            self.mark(node, false).await?;
+            self.mark(node, None).await?;
         }
         Ok(Refund)
     }
@@ -128,7 +129,7 @@ impl Controller {
         if cancelled() {
             return Ok(Refund);
         }
-        match self.mark(candidate.node, true).await {
+        match self.mark(candidate.node, Some(EMPTY)).await {
             Ok(()) => {}
             Err(kube::Error::Api(status)) if status.is_conflict() || status.is_not_found() => {
                 return Ok(Refund);
@@ -155,17 +156,13 @@ impl Controller {
         }
         if current.resource_version() != pool.resource_version()
             || !candidate.still_valid(&ni, &node)
-            || pods.items.iter().any(|pod| activity::bound(pod).is_some())
+            || pods.items.iter().any(|pod| bound(pod).is_some())
             || !self.caches_ready().await
             || cancelled()
         {
             return self.rollback(&node, candidate.id).await;
         }
-        let params = DeleteParams::default().preconditions(Preconditions {
-            uid: ni.uid(),
-            resource_version: ni.resource_version(),
-        });
-        self.instance_api.delete(&instance, &params).await?;
+        self.delete(&ni).await?;
         tracing::info!(
             pool = pool_name,
             node = name,
@@ -173,6 +170,15 @@ impl Controller {
             "Reclaiming empty node"
         );
         Ok(Keep)
+    }
+
+    pub(super) async fn delete(&self, ni: &NodeInstance) -> Result<(), kube::Error> {
+        let params = DeleteParams::default().preconditions(Preconditions {
+            uid: ni.uid(),
+            resource_version: ni.resource_version(),
+        });
+        self.instance_api.delete(&ni.name_any(), &params).await?;
+        Ok(())
     }
 
     pub(super) async fn recover_reservations(
@@ -200,6 +206,15 @@ impl Controller {
         {
             return Ok(Keep);
         }
+        self.cancel(pool, snapshot, record).await
+    }
+
+    pub(super) async fn cancel(
+        &self,
+        pool: &NodePool,
+        snapshot: &Snapshot<'_>,
+        record: &DisruptionRecord,
+    ) -> Result<Reservation, kube::Error> {
         let Some(instance) = snapshot.instances.get(record.provider_id.as_str()) else {
             return Ok(Keep);
         };

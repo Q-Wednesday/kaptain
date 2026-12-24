@@ -23,6 +23,11 @@ const MIRROR_POD: &str = "kubernetes.io/config.mirror";
 const POD_SUCCEEDED: &str = "Succeeded";
 const POD_FAILED: &str = "Failed";
 
+pub(crate) fn bound(pod: &Pod) -> Option<&str> {
+    let name = pod.spec.as_ref()?.node_name.as_deref()?;
+    (!name.is_empty() && !completed(pod) && !node_local(pod)).then_some(name)
+}
+
 pub(crate) fn node_local(pod: &Pod) -> bool {
     pod.annotations().contains_key(MIRROR_POD)
         || pod.owner_references().iter().any(|owner| {
