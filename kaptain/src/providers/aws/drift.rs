@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Check EC2 machine properties, the launch role, and the running AMI.
+//! Check EC2 machine properties, the launch role, the running AMI and networking.
+
+mod network;
 
 #[cfg(test)]
 mod tests;
@@ -67,7 +69,10 @@ impl DriftProvider for AWSProvider {
         if matches!(role, DriftStatus::Changed(..)) {
             return role;
         }
-        self.image_drift(ni, template).await.merge(role)
+        self.image_drift(ni, template)
+            .await
+            .merge(role)
+            .merge(network::check(ni, template))
     }
 }
 

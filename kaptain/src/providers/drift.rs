@@ -18,6 +18,8 @@ use kaptain_api::v1alpha1::NodeInstance;
 
 use super::instance::InstanceProvider;
 
+pub(crate) const DRIFTED: &str = "Drifted";
+
 pub(crate) trait DriftProvider: InstanceProvider {
     /// Only these labels can be recovered from the machine catalog before registration.
     fn is_machine_label(key: &str) -> bool;

@@ -18,9 +18,9 @@ use super::*;
 use crate::providers::aws::drift_fixture;
 use crate::providers::drift::DriftStatus::{Changed, Current, Unknown};
 
-fn instance() -> NodeInstance {
+pub(super) fn instance() -> NodeInstance {
     serde_json::from_value(json!({
-        "metadata": {"labels": {LABEL_INSTANCE_TYPE: "m5.large"}},
+        "metadata": {"generation": 1, "labels": {LABEL_INSTANCE_TYPE: "m5.large"}},
         "spec": {"templateRef": {"kind": "AWSNodeTemplate", "name": "default"}, "requirements": []},
         "status": {"imageID": "ami-test"}
     }))
