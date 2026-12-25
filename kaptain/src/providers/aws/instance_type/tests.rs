@@ -533,3 +533,40 @@ async fn catalog_records_cpu_performance_without_changing_resource_fit() {
         );
     }
 }
+
+#[test]
+fn catalog_looks_up_cached_on_demand_and_zonal_spot_prices() {
+    let mut catalog = launch_catalog();
+    Arc::get_mut(&mut catalog.types)
+        .unwrap()
+        .get_mut("m5.large")
+        .unwrap()
+        .on_demand = Some(HourlyPrice(96_000));
+    let mut spot = pricing::SpotPrices::default();
+    spot.record(
+        aws_sdk_ec2::types::SpotPrice::builder()
+            .instance_type(aws_sdk_ec2::types::InstanceType::M5Large)
+            .availability_zone("us-east-1a")
+            .spot_price("0.031")
+            .timestamp(aws_sdk_ec2::primitives::DateTime::from_secs(100))
+            .build(),
+    );
+    catalog.spot = Arc::new(spot);
+
+    assert_eq!(
+        catalog.price("m5.large", "us-east-1a", CapacityType::OnDemand),
+        Some(HourlyPrice(96_000))
+    );
+    assert_eq!(
+        catalog.price("m5.large", "us-east-1a", CapacityType::Spot),
+        Some(HourlyPrice(31_000))
+    );
+    assert_eq!(
+        catalog.price("m5.large", "us-east-1b", CapacityType::Spot),
+        None
+    );
+    assert_eq!(
+        catalog.price("unknown.large", "us-east-1a", CapacityType::OnDemand),
+        None
+    );
+}

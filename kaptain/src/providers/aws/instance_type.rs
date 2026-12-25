@@ -249,24 +249,27 @@ impl InstanceTypeCatalog {
             unavailable: UnavailableOfferings::default(),
         }
     }
-}
 
-impl InstanceSpec {
-    fn offerings(
+    /// Look up the cached hourly price for a running offering from this snapshot.
+    pub(crate) fn price(
         &self,
-        name: &str,
-        zones: &BTreeSet<&str>,
-        spot: &pricing::SpotPrices,
-    ) -> Vec<Offering> {
-        self.zones
+        instance_type: &str,
+        zone: &str,
+        capacity_type: CapacityType,
+    ) -> Option<HourlyPrice> {
+        match capacity_type {
+            CapacityType::OnDemand => self.types.get(instance_type)?.on_demand,
+            CapacityType::Spot => self.spot.price(instance_type, zone),
+        }
+    }
+
+    fn offerings(&self, name: &str, spec: &InstanceSpec, zones: &BTreeSet<&str>) -> Vec<Offering> {
+        spec.zones
             .iter()
             .filter(|zone| zones.contains(zone.as_str()))
             .flat_map(|zone| {
-                self.capacity_types.iter().map(move |&capacity_type| {
-                    let price = match capacity_type {
-                        CapacityType::OnDemand => self.on_demand,
-                        CapacityType::Spot => spot.price(name, zone),
-                    };
+                spec.capacity_types.iter().map(move |&capacity_type| {
+                    let price = self.price(name, zone, capacity_type);
                     Offering {
                         zone: zone.clone(),
                         capacity_type,
@@ -276,7 +279,9 @@ impl InstanceSpec {
             })
             .collect()
     }
+}
 
+impl InstanceSpec {
     fn from_ec2(info: &InstanceTypeInfo) -> Option<(String, Self)> {
         let name = info.instance_type()?.as_str();
         let virtualization = info.supported_virtualization_types();

@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use k8s_openapi::api::apps::v1::DaemonSet;
-use kaptain_api::v1alpha1::NodePool;
 use kaptain_api::v1alpha1::node_pool::PoolLifecycle;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::runtime::reflector::ObjectRef;
 use kube::{Resource, ResourceExt};
 
@@ -30,7 +30,8 @@ pub(super) use self::pool::PoolResources;
 use self::pool::{DaemonSets, PoolCandidates};
 use super::conditions::{READY, STATUS_TRUE, condition_status};
 use super::node_template::NodeTemplate;
-use crate::model::instance_type::InstanceType;
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
+use crate::model::instance_type::{CapacityType, HourlyPrice, InstanceType};
 use crate::runtime::SharedStore;
 
 pub(super) trait InstanceCatalog: Send + Sync + 'static {
@@ -50,12 +51,43 @@ pub(super) trait InstanceCatalog: Send + Sync + 'static {
         template: &Self::Template,
         cached: Option<Self::Cached>,
     ) -> Option<(Self::Cached, Arc<[InstanceType]>)>;
+
+    /// Look up the cached hourly price for a running offering from the same snapshot.
+    fn price(
+        snapshot: &Self::Snapshot,
+        instance_type: &str,
+        zone: &str,
+        capacity_type: CapacityType,
+    ) -> Option<HourlyPrice>;
 }
 
 /// Provisioning borrows the pool choices without depending on the provider's template cache.
-pub(super) struct ResolvedCandidates<'a> {
+pub(super) struct ResolvedCandidates<'a, C: InstanceCatalog> {
     pub(super) template_count: usize,
     pub(super) pools: &'a BTreeMap<String, PoolCandidates>,
+    snapshot: C::Snapshot,
+}
+
+impl<C: InstanceCatalog> ResolvedCandidates<'_, C> {
+    fn price(&self, instance: &NodeInstance) -> Option<HourlyPrice> {
+        let labels = instance.labels();
+        let machine = labels.get(LABEL_INSTANCE_TYPE)?;
+        let zone = labels.get(LABEL_ZONE)?;
+        let raw = labels.get(LABEL_CAPACITY_TYPE)?;
+        let capacity = [CapacityType::Spot, CapacityType::OnDemand]
+            .into_iter()
+            .find(|c| c.as_str() == raw)?;
+        C::price(&self.snapshot, machine, zone, capacity)
+    }
+
+    pub(super) fn total_price(&self, instances: &[&NodeInstance]) -> Option<HourlyPrice> {
+        instances
+            .iter()
+            .try_fold(0_u64, |sum, instance| {
+                sum.checked_add(self.price(instance)?.0)
+            })
+            .map(HourlyPrice)
+    }
 }
 
 pub(super) struct CandidateResolver<C: InstanceCatalog> {
@@ -83,7 +115,7 @@ impl<C: InstanceCatalog> CandidateResolver<C> {
         usage: &HashMap<String, PoolResources>,
         mut daemon_sets: Vec<Arc<DaemonSet>>,
         cpu_baseline: Option<&str>,
-    ) -> Option<ResolvedCandidates<'_>> {
+    ) -> Option<ResolvedCandidates<'_, C>> {
         let pools = pools.ready().await.ok()?;
         let templates = self.templates.ready().await.ok()?;
         let snapshot = self.catalog.snapshot(cpu_baseline).await?;
@@ -129,6 +161,7 @@ impl<C: InstanceCatalog> CandidateResolver<C> {
         Some(ResolvedCandidates {
             template_count: self.template_cache.len(),
             pools: &self.pool_cache,
+            snapshot,
         })
     }
 }

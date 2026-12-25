@@ -102,6 +102,14 @@ impl<C: InstanceCatalog> Simulator for Scheduler<C> {
         if plan.rejected != 0 || plan.deferred != 0 {
             return None;
         }
+        let source_price = source_instances(&instances, sources)
+            .and_then(|matched| resolved.total_price(&matched));
+        tracing::debug!(
+            ?sources,
+            ?source_price,
+            replacements = plan.nodes.len(),
+            "Simulated replacement nodes"
+        );
         let existing: HashSet<_> = instances
             .iter()
             .filter_map(|ni| ni.metadata.name.as_deref())
@@ -122,6 +130,25 @@ impl<C: InstanceCatalog> Simulator for Scheduler<C> {
         }
         Some(replacements)
     }
+}
+
+fn source_instances<'a>(
+    instances: &'a [Arc<NodeInstance>],
+    sources: &[&str],
+) -> Option<Vec<&'a NodeInstance>> {
+    let mut matched = Vec::with_capacity(sources.len());
+    for &name in sources {
+        let mut live = instances.iter().filter(|ni| {
+            ni.metadata.deletion_timestamp.is_none()
+                && ni.status.as_ref().and_then(|s| s.node_name.as_deref()) == Some(name)
+        });
+        let ni = live.next()?;
+        if live.next().is_some() {
+            return None;
+        }
+        matched.push(ni.as_ref());
+    }
+    Some(matched)
 }
 
 impl<C: InstanceCatalog> ReplacementWriter for Scheduler<C> {

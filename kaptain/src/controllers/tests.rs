@@ -22,18 +22,19 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::networking::v1::ServiceCIDR;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::{AWSNodeTemplate, NodePool};
+use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance, NodePool};
 use kube::client::Body;
 use kube::runtime::reflector;
 use kube::runtime::watcher::Event;
-use kube::{Api, Client};
+use kube::{Api, Client, ResourceExt};
 use tokio::sync::mpsc;
 
 use super::conditions::{STATUS_TRUE, set_ready};
 use super::instance_type::{CandidateResolver, InstanceCatalog};
 use super::node_template::NodeTemplate;
 use super::register_with_templates;
-use crate::model::instance_type::InstanceType;
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
+use crate::model::instance_type::{CapacityType, HourlyPrice, InstanceType};
 use crate::runtime::{Manager, SharedStore, WatchedResource};
 
 // A different cluster-scoped kind exercises registration without a second cloud SDK.
@@ -68,6 +69,19 @@ impl InstanceCatalog for ExampleCatalog {
     ) -> Option<((), Arc<[InstanceType]>)> {
         count.fetch_add(1, Ordering::Relaxed);
         Some(((), Arc::from([])))
+    }
+
+    fn price(
+        _: &Self::Snapshot,
+        instance_type: &str,
+        zone: &str,
+        capacity_type: CapacityType,
+    ) -> Option<HourlyPrice> {
+        match (instance_type, zone, capacity_type) {
+            ("m5.large", "us-east-1a", CapacityType::OnDemand) => Some(HourlyPrice(96_000)),
+            ("m5.large", "us-east-1a", CapacityType::Spot) => Some(HourlyPrice(31_000)),
+            _ => None,
+        }
     }
 }
 
@@ -153,4 +167,46 @@ async fn ready_pools_share_one_template_resolution_per_batch() {
         .unwrap();
     assert_eq!(catalog.resolutions.load(Ordering::Relaxed), 1);
     assert!(resolved.pools.keys().map(String::as_str).eq(["a", "b"]));
+}
+
+#[tokio::test]
+async fn resolved_candidates_price_running_instances_from_the_same_snapshot() {
+    let catalog = Arc::new(ExampleCatalog::default());
+    let mut resolver = CandidateResolver::new(catalog, synced([]));
+    let resolved = resolver
+        .resolve(&synced([]), &Default::default(), vec![], Some("m5.large"))
+        .await
+        .unwrap();
+
+    let labeled = |machine: &str, zone: &str, capacity: &str| {
+        let mut ni = NodeInstance::new(
+            "ni",
+            serde_saphyr::from_str(
+                "templateRef: {kind: AWSNodeTemplate, name: shared}\nrequirements: []",
+            )
+            .unwrap(),
+        );
+        ni.labels_mut().extend([
+            (LABEL_INSTANCE_TYPE.into(), machine.into()),
+            (LABEL_ZONE.into(), zone.into()),
+            (LABEL_CAPACITY_TYPE.into(), capacity.into()),
+        ]);
+        ni
+    };
+    let on_demand = labeled("m5.large", "us-east-1a", "on-demand");
+    let spot = labeled("m5.large", "us-east-1a", "spot");
+    let unknown = labeled("m5.large", "us-east-1b", "spot");
+    let invalid = labeled("m5.large", "us-east-1a", "reserved");
+    assert_eq!(
+        resolved.total_price(&[&on_demand]),
+        Some(HourlyPrice(96_000))
+    );
+    assert_eq!(resolved.total_price(&[&spot]), Some(HourlyPrice(31_000)));
+    assert_eq!(resolved.total_price(&[&unknown]), None);
+    assert_eq!(resolved.total_price(&[&invalid]), None);
+    assert_eq!(
+        resolved.total_price(&[&on_demand, &spot]),
+        Some(HourlyPrice(127_000))
+    );
+    assert_eq!(resolved.total_price(&[&on_demand, &unknown]), None);
 }
