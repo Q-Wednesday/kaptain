@@ -92,8 +92,12 @@ spec:
                       minimum: 0.0
                       type: integer
                     reasons:
+                      description: >-
+                        All enables every reason, including ones added later, and must be the only
+                        entry.
                       items:
                         enum:
+                        - All
                         - Empty
                         - Drifted
                         - Cheaper
@@ -102,6 +106,9 @@ spec:
                       minItems: 1
                       type: array
                       x-kubernetes-list-type: set
+                      x-kubernetes-validations:
+                      - message: All cannot be combined with other reasons
+                        rule: "!('All' in self) || size(self) == 1"
                     schedule:
                       maxLength: 256
                       minLength: 1

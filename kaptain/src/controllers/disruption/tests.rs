@@ -18,6 +18,7 @@ use std::convert::Infallible;
 use http::{Method, StatusCode};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty};
+use kaptain_api::v1alpha1::node_pool::DisruptionRuleReason;
 use kube::client::Body;
 use kube::runtime::reflector;
 use kube::runtime::watcher::Event;
@@ -107,7 +108,7 @@ pub(super) fn workload() -> Pod {
 pub(super) fn ready_pool() -> NodePool {
     let mut pool = pool();
     pool.metadata.generation = Some(1);
-    pool.spec.disruption_rules[0].reasons = vec![Drifted];
+    pool.spec.disruption_rules[0].reasons = vec![Drifted.into()];
     set_ready(
         &mut pool.status.get_or_insert_default().conditions,
         STATUS_TRUE,
@@ -344,7 +345,7 @@ fn empty_and_drifted_keep_independent_validation_times() {
     let instances = [Arc::new(ni)];
     let mut pool = ready_pool();
     pool.spec.consolidate_after = "0s".into();
-    pool.spec.disruption_rules[0].reasons.push(Empty);
+    pool.spec.disruption_rules[0].reasons.push(Empty.into());
     let pools = [Arc::new(pool)];
     let active = active_pools(&pools);
     let activity = Activity::default();
@@ -399,6 +400,33 @@ fn budgets_count_recent_and_unfinished_starts_across_maintenance_windows() {
 }
 
 #[test]
+fn all_enables_every_strategy_and_shares_one_budget() {
+    let mut pool = ready_pool();
+    let rule = &mut pool.spec.disruption_rules[0];
+    rule.reasons = vec![DisruptionRuleReason::All];
+    rule.node_budget = 3;
+    for reason in strategy::ORDER {
+        assert!(
+            strategy::Strategy::active(reason, &pool).is_some(),
+            "{reason:?}"
+        );
+    }
+    let rules = &pool.spec.disruption_rules;
+    let mut records = serde_json::from_value::<Vec<DisruptionRecord>>(json!([
+        {"providerID":"empty", "reason":"Empty", "startedAt":"2026-12-22T01:00:00Z"},
+        {"providerID":"drifted", "reason":"Drifted", "startedAt":"2026-12-22T01:01:00Z"}
+    ]))
+    .unwrap();
+    let now = "2026-12-22T01:02:00Z".parse().unwrap();
+    for reason in strategy::ORDER {
+        let slots = remaining(&reason, rules, &records, |_| false, now).unwrap();
+        assert_eq!(slots, 1, "{reason:?}");
+    }
+    prune(rules, &mut records, |_| false, now);
+    assert_eq!(records.len(), 2);
+}
+
+#[test]
 fn invalid_maintenance_schedule_identifies_the_rule_and_field() {
     let mut rules = pool().spec.disruption_rules;
     let mut scheduled = rules[0].clone();
@@ -417,7 +445,7 @@ fn invalid_maintenance_schedule_identifies_the_rule_and_field() {
 #[test]
 fn a_rotation_requires_budget_for_every_source() {
     let mut pool = pool();
-    pool.spec.disruption_rules[0].reasons = vec![Empty, Drifted];
+    pool.spec.disruption_rules[0].reasons = vec![Empty.into(), Drifted.into()];
     let (ni, node) = worker();
     let (second, other) = second_worker(ni.clone(), node.clone());
     let now = Timestamp::now();

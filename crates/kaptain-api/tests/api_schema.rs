@@ -171,6 +171,22 @@ fn omitted_and_empty_disruption_rules_have_distinct_meanings() {
 }
 
 #[test]
+fn all_selects_reasons_in_rules_but_not_in_records() {
+    let crd = NodePool::crd();
+    let mut value = sample::<NodePool>(POOL);
+    value["spec"]["disruptionRules"] =
+        json!([{"reasons": ["All"], "nodeBudget": 1, "window": "1h"}]);
+    assert!(accepts::<NodePoolSpec>(&crd, &value));
+    assert!(serde_json::from_value::<NodePool>(value.clone()).is_ok());
+    value["status"] = json!({"disruptions": [{
+        "providerID": "example:///instance",
+        "reason": "All",
+        "startedAt": "2026-01-01T00:00:00Z"
+    }]});
+    assert!(!accepts::<NodePoolSpec>(&crd, &value));
+}
+
+#[test]
 fn node_pool_status_tracks_each_disruption_start() {
     let crd = NodePool::crd();
     let mut value = sample::<NodePool>(POOL);
@@ -325,6 +341,7 @@ fn pool_rejects_inconsistent_requirements_and_windows() {
     }
     for rule in [
         json!({"reasons": [], "nodeBudget": 1, "window": "1h"}),
+        json!({"reasons": ["All", "Empty"], "nodeBudget": 1, "window": "1h"}),
         json!({"reasons": ["Empty"], "nodeBudget": 1, "window": "0s"}),
         json!({"reasons": ["Empty"], "nodeBudget": 1, "window": "1h", "schedule": "0 9 * * *"}),
     ] {

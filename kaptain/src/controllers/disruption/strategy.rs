@@ -63,7 +63,7 @@ impl Strategy {
             || !spec
                 .disruption_rules
                 .iter()
-                .any(|rule| rule.reasons.contains(&reason))
+                .any(|rule| rule.applies_to(reason))
         {
             return None;
         }
