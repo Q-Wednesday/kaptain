@@ -20,7 +20,7 @@ cargo run --locked --jobs 1 -p kaptain -- --version
 
 ## Local development with Cloudemu
 
-Install Docker, kind, kubectl, [RKO](https://github.com/kaptain-sh/rko), and jq.
+Install Docker, kind, kubectl, [RKO](https://github.com/kaptain-sh/rko), OpenSSL, and jq.
 Cloudemu supplies the AWS endpoints and profile. No AWS credentials are needed.
 
 ### 1. Select the cluster in both terminals
@@ -55,8 +55,9 @@ start Cloudemu with `./kaptain-dev/dev.sh up --kwok`. Choose one backend per clu
 
 ### 3. Deploy Kaptain and check template resolution
 
-In the second terminal, run the Kaptain script to install the CRDs and deploy
-the controller with RKO. Repeat this command after Kaptain code changes.
+In the second terminal, run the Kaptain script to install the CRDs, configure
+the [Node status webhook](../config/dev/kaptain-webhook.yaml) and deploy the
+controller with RKO. Repeat this command after Kaptain code changes.
 
 ```sh
 ./hack/local-kind-dev.sh up
@@ -139,5 +140,7 @@ cargo test --locked --jobs 1 -p kaptain --lib providers::aws::instance_type::cpu
 
 ### Enable CPU normalization
 
-Set `cpuNormalizationBaseline: m5.large` in the [kaptain-config ConfigMap](../config/dev/kaptain-kind.yaml)
-and restart Kaptain. Omit the field to keep normalization disabled.
+CPU normalization is disabled by default. To enable it, uncomment
+`cpuNormalizationBaseline: m5.large` in the [dev ConfigMap](../config/dev/kaptain-kind.yaml)
+before deployment. If Kaptain is already running, reapply the ConfigMap and
+restart the Deployment.

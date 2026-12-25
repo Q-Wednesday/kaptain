@@ -44,11 +44,12 @@ const NODE_POOL_SNAPSHOT: &str = "kaptain.sh/nodepool-snapshot";
 /// Run the resource controllers until shutdown.
 ///
 /// # Errors
-/// Returns an error if cloud initialization or shutdown signal handling fails.
+/// Returns an error if cloud initialization, the webhook or shutdown signal handling fails.
 pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Error>> {
     let baseline = config
         .cpu_normalization_baseline
         .filter(|name| !name.is_empty());
+    let normalize_cpu = baseline.is_some();
     let mut manager = Manager::default();
     match config.cloud_provider {
         CloudProvider::AWS => {
@@ -77,8 +78,11 @@ pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Erro
             register_with_templates(&mut manager, kube_client, template_api, provider, baseline);
         }
     }
-    manager.run().await?;
-    Ok(())
+    tokio::select! {
+        biased;
+        result = crate::webhook::serve(), if normalize_cpu => result,
+        result = manager.run() => Ok(result?),
+    }
 }
 
 // Keep the template API and its matching catalog in the same provider branch.

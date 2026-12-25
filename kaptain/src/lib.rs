@@ -32,6 +32,7 @@ mod model;
 mod providers;
 mod runtime;
 mod scheduling;
+mod webhook;
 
 pub use config::{CloudProvider, Config, ConfigError};
 pub use controllers::run;

@@ -79,12 +79,19 @@ spec:
       serviceAccountName: kaptain
       nodeSelector:
         node-role.kubernetes.io/control-plane: ""
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
       containers:
         - name: kaptain
           image: rko://kaptain
           imagePullPolicy: Never
           args:
             - --config=/etc/kaptain/config.yaml
+          ports:
+            - name: webhook
+              containerPort: 9443
           env:
             - name: HOME
               value: /home/kaptain
@@ -100,6 +107,9 @@ spec:
             - name: config
               mountPath: /etc/kaptain
               readOnly: true
+            - name: webhook-tls
+              mountPath: /etc/kaptain/tls
+              readOnly: true
             - name: aws-profile
               mountPath: /home/kaptain/.aws
               readOnly: true
@@ -107,6 +117,10 @@ spec:
         - name: config
           configMap:
             name: kaptain-config
+        - name: webhook-tls
+          secret:
+            secretName: kaptain-webhook-tls
+            optional: true
         - name: aws-profile
           configMap:
             name: kaptain-dev-aws-profile

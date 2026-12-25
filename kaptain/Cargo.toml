@@ -28,11 +28,15 @@ croner = { version = "5.1", default-features = false, features = ["chrono"] }
 futures-util = "0.3"
 getrandom = "0.4"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+json-patch = "4"
 k8s-openapi.workspace = true
 k8s-quantity = { version = "0.10", features = ["k8s-openapi"] }
 kaptain-api.workspace = true
 kaptain-packing.workspace = true
-kube = { workspace = true, features = ["client", "unstable-runtime", "rustls-tls"] }
+kube = { workspace = true, features = ["admission", "client", "unstable-runtime", "rustls-tls"] }
 num-bigint = "0.4"
 num-rational = "0.4"
 serde.workspace = true
@@ -40,7 +44,8 @@ serde_json = { workspace = true, features = ["raw_value"] }
 serde-saphyr.workspace = true
 sha2 = "0.11"
 thiserror = "2.0"
-tokio = { workspace = true, features = ["signal", "sync", "time"] }
+tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
+tokio-rustls = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

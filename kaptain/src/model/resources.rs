@@ -46,8 +46,13 @@ pub(crate) fn normalized_cpu(raw: i64, measured: f64, baseline: f64) -> Option<(
     let ratio = (decimal(measured)? / decimal(baseline)?)
         .with_scale_round(30, RoundingMode::Up)
         .normalized();
-    let cpu = (BigDecimal::from(raw) * &ratio).to_i64()?;
+    let cpu = scale_cpu(raw, &ratio)?;
     (cpu > 0).then_some((cpu, ratio))
+}
+
+/// Both provisioning and Node admission round down to whole millicores.
+pub(crate) fn scale_cpu(raw: i64, ratio: &BigDecimal) -> Option<i64> {
+    (BigDecimal::from(raw) * ratio).to_i64()
 }
 
 pub(crate) fn resource_list(values: Allocatable) -> ResourceList {
