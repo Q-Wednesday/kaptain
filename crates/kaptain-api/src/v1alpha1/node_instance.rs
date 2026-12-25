@@ -68,6 +68,10 @@ use super::common::{Requirement, ResourceRef, nonnegative_quantity, taint_list};
 #[x_kube(validation = ("self == oldSelf", "spec is immutable"))]
 pub struct NodeInstanceSpec {
     pub template_ref: ResourceRef,
+    /// Global CPU normalization baseline recorded by the controller at provisioning time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 253), regex(pattern = r"^\S+$"))]
+    pub cpu_normalization_baseline: Option<String>,
     /// Every candidate must satisfy the combined pool, pod and topology constraints.
     pub requirements: Vec<Requirement>,
     /// Additional constraints for the first attempt. Retry without them only
@@ -94,6 +98,9 @@ pub struct NodeInstanceSpec {
 pub struct NodeInstanceStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_name: Option<String>,
+    /// Decimal throughput ratio of the launched type relative to the requested baseline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_normalization_ratio: Option<String>,
     #[serde(rename = "providerID", skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
     #[serde(rename = "imageID", skip_serializing_if = "Option::is_none")]

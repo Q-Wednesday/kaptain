@@ -145,10 +145,13 @@ impl Provisioner {
                     .unwrap_or_default()
             });
             if plan.try_reserve(budget) {
-                requests.push(build(plan, pools, nominations, |name| {
+                let mut instance = build(plan, pools, nominations, |name| {
                     writer.pending.contains_key(name)
                         || batch.instances.get(&ObjectRef::new(name)).is_some()
-                }));
+                });
+                // Launch retries must use the CPU units in which this plan was made.
+                instance.spec.cpu_normalization_baseline = self.cpu_baseline.clone();
+                requests.push(instance);
             }
         }
         requests

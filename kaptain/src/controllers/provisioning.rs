@@ -44,6 +44,7 @@ const TRIGGER_BUFFER: usize = 128;
 const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 struct Provisioner {
+    cpu_baseline: Option<String>,
     pods: SharedStore<Pod>,
     nodes: SharedStore<Node>,
     daemon_sets: SharedStore<DaemonSet>,
@@ -59,10 +60,12 @@ pub(super) fn register(
     kube_client: Client,
     candidates: CandidateResolver<impl InstanceCatalog>,
     activity: Activity,
+    cpu_baseline: Option<String>,
 ) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
     let api = Api::all(kube_client.clone());
     let provisioner = Arc::new(Provisioner {
+        cpu_baseline,
         pods: pod::register(manager, kube_client.clone(), tx),
         nodes: manager.store(&Api::all(kube_client.clone())),
         daemon_sets: manager.store(&Api::all(kube_client.clone())),
@@ -134,8 +137,9 @@ async fn run(
         let (templates, pools, offerings) = if unplaced == 0 {
             (0, 0, 0)
         } else {
+            let baseline = provisioner.cpu_baseline.as_deref();
             let Some(resolved) = candidates
-                .resolve(&provisioner.pools, &capacity.pools, daemon_sets)
+                .resolve(&provisioner.pools, &capacity.pools, daemon_sets, baseline)
                 .await
             else {
                 tracing::debug!("Deferring provisioning until candidate caches are ready");

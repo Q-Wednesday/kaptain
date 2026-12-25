@@ -49,7 +49,10 @@ pub(super) fn build(
     capacity: CapacityType,
 ) -> Result<Vec<Plan>, LaunchTemplateError> {
     let requirements = resolve_requirements(instance, &status.subnets, capacity)?;
-    let groups = group_offerings(catalog, template, &requirements)?;
+    let catalog = catalog
+        .clone()
+        .with_cpu_baseline(instance.spec.cpu_normalization_baseline.as_deref())?;
+    let groups = group_offerings(&catalog, template, &requirements)?;
     let mut plans = Vec::with_capacity(groups.len());
     for (group, overrides) in groups {
         let data = TemplateData {

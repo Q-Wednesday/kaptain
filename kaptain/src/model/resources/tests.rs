@@ -15,6 +15,16 @@
 use super::*;
 
 #[test]
+fn normalized_cpu_rounds_down_after_scaling() {
+    let (cpu, ratio) = normalized_cpu(2000, 1.001, 1.0).unwrap();
+    assert_eq!((cpu, ratio.to_plain_string()), (2002, "1.001".into()));
+    assert_eq!(normalized_cpu(1000, 1.0, 1.5).unwrap().0, 666);
+    assert_eq!(normalized_cpu(3000, 1.0, 3.0).unwrap().0, 1000);
+    assert_eq!(normalized_cpu(1000, f64::MAX, 1.0), None);
+    assert_eq!(normalized_cpu(1000, 1.0, 0.0), None);
+}
+
+#[test]
 fn requests_include_running_sidecars_and_apply_overhead_after_pod_overrides() {
     let mut spec: PodSpec = serde_saphyr::from_str(
         r#"

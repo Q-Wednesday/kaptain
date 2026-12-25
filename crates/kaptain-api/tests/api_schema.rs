@@ -84,6 +84,7 @@ fn documented_examples_match_types_and_admission_rules() {
 
 fn node_instance() -> NodeInstance {
     let spec = NodeInstanceSpec {
+        cpu_normalization_baseline: None,
         template_ref: ResourceRef {
             kind: "AWSNodeTemplate".into(),
             name: "example".into(),
@@ -104,11 +105,15 @@ fn node_instance() -> NodeInstance {
 #[test]
 fn node_instance_allows_launch_results_but_rejects_spec_changes() {
     let original = node_instance();
+    let mut normalized = original.clone();
+    normalized.spec.cpu_normalization_baseline = Some("m5.large".into());
+    assert!(validate_cel_update(&normalized, &original).is_err());
     let mut launched = original.clone();
     launched
         .labels_mut()
         .insert("topology.kubernetes.io/zone".into(), "us-east-1a".into());
     launched.status = Some(NodeInstanceStatus {
+        cpu_normalization_ratio: Some("1.25".into()),
         provider_id: Some("example:///instance".into()),
         image_id: Some("ami-example".into()),
         subnet_id: Some("subnet-example".into()),
@@ -118,6 +123,7 @@ fn node_instance_allows_launch_results_but_rejects_spec_changes() {
     });
     validate_cel_update(&launched, &original).unwrap();
     let value = serde_json::to_value(&launched).unwrap();
+    assert_eq!(value["status"]["cpuNormalizationRatio"], "1.25");
     assert_eq!(value["status"]["providerID"], "example:///instance");
     assert_eq!(value["status"]["imageID"], "ami-example");
     assert_eq!(value["status"]["subnetID"], "subnet-example");

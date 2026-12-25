@@ -387,6 +387,7 @@ fn registration_requires_one_node_and_removes_only_the_bootstrap_taint() {
         patch["spec"]["taints"],
         json!([{"key":"dedicated", "effect":"NoSchedule"}])
     );
+    assert!(patch["metadata"].get("annotations").is_none());
     let mut other = node.clone();
     other.metadata.name = Some("other".into());
     let duplicates = [Arc::new(node), Arc::new(other)];
@@ -394,6 +395,34 @@ fn registration_requires_one_node_and_removes_only_the_bootstrap_taint() {
     assert!(matches!(
         registration(&ni, &duplicates, &now),
         Some(Registration::Multiple)
+    ));
+}
+
+#[test]
+fn publishing_the_cpu_ratio_keeps_the_bootstrap_taint() {
+    use crate::model::node::CPU_NORMALIZATION_RATIO;
+    let mut ni = launched();
+    ni.spec.cpu_normalization_baseline = Some("m5.large".into());
+    ni.status.as_mut().unwrap().cpu_normalization_ratio = Some("1.2".into());
+    let mut node = worker_node();
+    node.status.as_mut().unwrap().conditions.as_mut().unwrap()[0].status = STATUS_TRUE.into();
+    let patch = registration_patch(&ni, &node, Default::default(), false).unwrap();
+    assert_eq!(
+        patch["metadata"]["annotations"],
+        json!({CPU_NORMALIZATION_RATIO: "1.2"})
+    );
+    assert!(patch.get("spec").is_none());
+
+    node.annotations_mut()
+        .insert(CPU_NORMALIZATION_RATIO.into(), "1.2".into());
+    let nodes = [Arc::new(node)];
+    let step = registration(&ni, &nodes, &Time(Timestamp::UNIX_EPOCH)).unwrap();
+    assert!(matches!(
+        step,
+        Registration::Matched {
+            blocker: Some((STARTUP_TAINTS_EXIST, _)),
+            ..
+        }
     ));
 }
 

@@ -58,6 +58,8 @@ data:
     cloudProvider: aws
     clusterName: kind
     vmMemoryOverhead: "7.5%"
+    # Disabled by default. Requires node-side CPU normalization.
+    # cpuNormalizationBaseline: m5.large
 ---
 apiVersion: apps/v1
 kind: Deployment

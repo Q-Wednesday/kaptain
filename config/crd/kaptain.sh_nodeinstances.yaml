@@ -42,6 +42,15 @@ spec:
               Controller-generated request for one instance. Labels record the selected
               instance type, zone and capacity type.
             properties:
+              cpuNormalizationBaseline:
+                description: >-
+                  Global CPU normalization baseline recorded by the controller at provisioning
+                  time.
+                maxLength: 253
+                minLength: 1
+                nullable: true
+                pattern: ^\S+$
+                type: string
               preferredRequirements:
                 description: |-
                   Additional constraints for the first attempt. Retry without them only
@@ -289,6 +298,12 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              cpuNormalizationRatio:
+                description: >-
+                  Decimal throughput ratio of the launched type relative to the requested
+                  baseline.
+                nullable: true
+                type: string
               imageID:
                 nullable: true
                 type: string

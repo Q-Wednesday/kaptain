@@ -136,6 +136,28 @@ fn groups_compatible_types_and_preserves_their_pod_limits() {
 }
 
 #[test]
+fn launch_rechecks_normalized_cpu_for_the_planned_baseline() {
+    let mut ni = instance_for(
+        &["m5.large", "c5.large"],
+        &["us-east-1a"],
+        CapacityType::OnDemand,
+    );
+    ni.spec
+        .requests
+        .insert(RESOURCE_CPU.into(), Quantity("2200m".into()));
+    let t = template();
+    assert!(build(&ni, &t, CapacityType::OnDemand).is_err());
+    ni.spec.cpu_normalization_baseline = Some("m5.large".into());
+    let groups = build(&ni, &t, CapacityType::OnDemand).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].overrides.len(), 1);
+    assert_eq!(
+        groups[0].overrides[0].instance_type().unwrap().as_str(),
+        "c5.large"
+    );
+}
+
+#[test]
 fn applies_remaining_requirements_after_catalog_lookup() {
     let t = template();
     let mut ni = instance();

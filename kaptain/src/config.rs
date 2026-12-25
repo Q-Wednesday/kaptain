@@ -27,6 +27,8 @@ pub struct Config {
     pub cloud_provider: CloudProvider,
     /// EKS cluster to describe when preparing a launch template.
     pub cluster_name: Option<String>,
+    /// Measured instance type for CPU normalization. Disabled when omitted or empty.
+    pub cpu_normalization_baseline: Option<String>,
     /// VM memory overhead in basis points, configured as a percentage (e.g. "7.5%").
     #[serde(
         rename = "vmMemoryOverhead",

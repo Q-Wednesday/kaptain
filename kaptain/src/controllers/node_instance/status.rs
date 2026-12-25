@@ -253,9 +253,10 @@ impl<P: InstanceProvider> Controller<P> {
             return Err(Error::Invalid("instance details are incomplete"));
         };
         let template = self.template(ni).await?;
-        let (capacity, allocatable) = self
+        let baseline = ni.spec.cpu_normalization_baseline.as_deref();
+        let resources = self
             .provider
-            .launched_resources(&template, &machine)
+            .launched_resources(&template, &machine, baseline)
             .await
             .map_err(Error::instance)?;
         let mut status = launch_status(ni, STATUS_TRUE, String::new());
@@ -264,8 +265,9 @@ impl<P: InstanceProvider> Controller<P> {
         status.subnet_id = instance.subnet_id.clone();
         status.security_group_ids = instance.security_group_ids;
         status.power_state = Some(instance.power_state);
-        status.capacity = capacity.resources;
-        status.allocatable = resource_list(allocatable);
+        status.capacity = resources.capacity.resources;
+        status.allocatable = resource_list(resources.allocatable);
+        status.cpu_normalization_ratio = resources.cpu_ratio.map(|r| r.to_plain_string());
         self.save_status(ni, status).await?;
         tracing::info!(node_instance = %ni.name_any(), id, machine, zone, subnet = instance.subnet_id, "Launched instance");
         Ok(Action::await_change())

@@ -44,8 +44,8 @@ use crate::labels::{
     LABEL_ZONE,
 };
 use crate::model::node::{
-    NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNINITIALIZED, TAINT_UNREACHABLE,
-    TAINT_UNREGISTERED, TAINT_UNSCHEDULABLE,
+    CPU_NORMALIZATION_RATIO, NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNINITIALIZED,
+    TAINT_UNREACHABLE, TAINT_UNREGISTERED, TAINT_UNSCHEDULABLE,
 };
 use crate::model::resources::units;
 use crate::providers::drift::DriftProvider;
@@ -265,10 +265,20 @@ pub(super) fn registration_patch(
         .filter(|t| t.key != TAINT_UNREGISTERED || t.effect != NO_EXECUTE)
         .collect();
     let mut patch = finalizer_patch(node).unwrap_or_default();
+    // Normalized nodes keep the bootstrap taint until node-side setup releases it.
+    if ni.spec.cpu_normalization_baseline.is_some()
+        && let Some(ratio) = ni
+            .status
+            .as_ref()
+            .and_then(|s| s.cpu_normalization_ratio.as_ref())
+        && node.annotations().get(CPU_NORMALIZATION_RATIO) != Some(ratio)
+    {
+        patch["metadata"]["annotations"][CPU_NORMALIZATION_RATIO] = json!(ratio);
+    }
     if !labels.is_empty() {
         patch["metadata"]["labels"] = json!(labels);
     }
-    if keep.len() != taints.len() {
+    if keep.len() != taints.len() && ni.spec.cpu_normalization_baseline.is_none() {
         patch["spec"] = json!({"taints": keep});
     }
     (!patch.is_null()).then_some(patch)
@@ -293,6 +303,12 @@ fn initialization_blocker(ni: &NodeInstance, node: &Node) -> Option<(&'static st
         .into_iter()
         .flatten()
     {
+        if ni.spec.cpu_normalization_baseline.is_some()
+            && t.key == TAINT_UNREGISTERED
+            && t.effect == NO_EXECUTE
+        {
+            return Some((STARTUP_TAINTS_EXIST, "Waiting for CPU normalization".into()));
+        }
         if ni
             .spec
             .startup_taints

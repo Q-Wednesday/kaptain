@@ -56,7 +56,8 @@ impl InstanceCatalog for ExampleCatalog {
     type Snapshot = Arc<AtomicUsize>;
     type Cached = ();
 
-    async fn snapshot(&self) -> Option<Self::Snapshot> {
+    async fn snapshot(&self, cpu_baseline: Option<&str>) -> Option<Self::Snapshot> {
+        assert_eq!(cpu_baseline, Some("m5.large"));
         Some(self.resolutions.clone())
     }
 
@@ -87,6 +88,7 @@ async fn shared_controllers_watch_the_selected_template_kind() {
         client,
         templates,
         Arc::new(ExampleCatalog::default()),
+        None,
     );
 
     // Hold each initial list open so a duplicate watch produces a duplicate request.
@@ -146,7 +148,7 @@ async fn ready_pools_share_one_template_resolution_per_batch() {
     let catalog = Arc::new(ExampleCatalog::default());
     let mut resolver = CandidateResolver::new(catalog.clone(), synced([template]));
     let resolved = resolver
-        .resolve(&pools, &Default::default(), vec![])
+        .resolve(&pools, &Default::default(), vec![], Some("m5.large"))
         .await
         .unwrap();
     assert_eq!(catalog.resolutions.load(Ordering::Relaxed), 1);

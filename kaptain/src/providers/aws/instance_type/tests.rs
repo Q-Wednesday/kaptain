@@ -108,6 +108,11 @@ pub(in crate::providers::aws) fn launch_catalog() -> InstanceTypeCatalog {
         ))
         .unwrap();
         spec.vcpus = vcpus;
+        spec.cpu_performance_ratio = match name.as_str() {
+            "m5.large" => Some(1.25),
+            "c5.large" => Some(1.5),
+            _ => None,
+        };
         spec.memory_mib = memory_mib;
         spec.max_enis = Some(enis);
         spec.ipv4_per_eni = Some(ips);
@@ -391,15 +396,17 @@ fn bottlerocket_reserves_memory_for_the_configured_pod_limit() {
     let mut template = template(&["us-east-1a"]);
     template.spec.ami_family = AMIFamily::Bottlerocket;
     template.spec.kubelet.as_mut().unwrap().max_pods = Some(20);
-    let (_, allocatable) = catalog.types["m5.large"]
+    let resources = catalog.types["m5.large"]
         .resources(
             &template.spec,
             ARCH_AMD64,
             None,
             catalog.vm_memory_overhead_bps,
+            None,
         )
         .unwrap();
-    assert_eq!(allocatable[RESOURCE_MEMORY], 7002 << 20);
+    assert_eq!(resources.allocatable[RESOURCE_MEMORY], 7002 << 20);
+    assert!(resources.cpu_ratio.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -447,6 +454,49 @@ async fn repeated_shortage_extends_expiry_without_rebuilding_candidates() {
     assert!(Arc::ptr_eq(&previous, &cached.types));
     tokio::time::advance(Duration::from_hours(1)).await;
     assert_eq!(resolve(Some(cached)).await.types, all);
+}
+
+#[test]
+fn cpu_normalization_baseline_requires_a_measured_instance_type() {
+    assert!(AWSProvider::supports_cpu_baseline("m5.large"));
+    for name in ["m5", "m5.typo", " m5.large", "unknown.large"] {
+        assert!(!AWSProvider::supports_cpu_baseline(name), "{name}");
+    }
+}
+
+#[test]
+fn cpu_normalization_scales_allocatable_once_against_the_selected_baseline() {
+    let catalog = launch_catalog();
+    let mut template = template(&["us-east-1a"]);
+    template.metadata.resource_version = Some("1".into());
+    let raw = catalog.resolve(&template, None).unwrap();
+    let snapshot = catalog.clone().with_cpu_baseline(Some("m5.large")).unwrap();
+    let normalized = snapshot.resolve(&template, Some(raw)).unwrap();
+    assert_eq!(normalized.types.len(), 2);
+    for (name, cpu, ratio) in [("m5.large", 1930, "1"), ("c5.large", 2316, "1.2")] {
+        let machine = normalized.types.iter().find(|m| m.name == name).unwrap();
+        assert_eq!(machine.capacity.cpu_cores, 2);
+        assert_eq!(machine.allocatable[RESOURCE_CPU], cpu);
+        let resources = snapshot.launched_resources(&template, name).unwrap();
+        assert_eq!(resources.capacity, machine.capacity);
+        assert_eq!(resources.allocatable, machine.allocatable);
+        assert_eq!(resources.cpu_ratio.unwrap().to_plain_string(), ratio);
+    }
+
+    let rebased = snapshot
+        .with_cpu_baseline(Some("c5.large"))
+        .unwrap()
+        .resolve(&template, Some(normalized))
+        .unwrap();
+    let slower = rebased.types.iter().find(|m| m.name == "m5.large").unwrap();
+    assert_eq!(slower.allocatable[RESOURCE_CPU], 1608);
+    let absent = catalog
+        .clone()
+        .with_cpu_baseline(Some("m5.2xlarge"))
+        .unwrap();
+    assert!(!absent.types.contains_key("m5.2xlarge"));
+    assert_eq!(absent.cpu_baseline, Some(1.0));
+    assert!(catalog.with_cpu_baseline(Some("m5.typo")).is_err());
 }
 
 #[tokio::test]

@@ -36,6 +36,15 @@ pub(super) fn lookup(name: &str) -> Option<f64> {
     RATIOS.lookup(name)
 }
 
+pub(super) fn baseline(name: &str) -> Option<f64> {
+    // Exact measurements can cover types newer than the SDK. Validate the size for family fallback.
+    name.split_once('.')?;
+    if aws_sdk_ec2::types::InstanceType::values().contains(&name) {
+        return lookup(name);
+    }
+    RATIOS.0.get(name).copied()
+}
+
 #[derive(Deserialize)]
 struct Benchmark {
     ratio: f64,

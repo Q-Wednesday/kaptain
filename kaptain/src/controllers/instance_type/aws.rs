@@ -38,8 +38,12 @@ impl InstanceCatalog for AWSProvider {
     type Snapshot = InstanceTypeCatalog;
     type Cached = ResolvedTemplate;
 
-    async fn snapshot(&self) -> Option<Self::Snapshot> {
-        self.instance_types().await
+    async fn snapshot(&self, cpu_baseline: Option<&str>) -> Option<Self::Snapshot> {
+        self.instance_types()
+            .await?
+            .with_cpu_baseline(cpu_baseline)
+            .inspect_err(|error| tracing::warn!(cpu_baseline, %error))
+            .ok()
     }
 
     fn resolve(

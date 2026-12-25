@@ -52,6 +52,35 @@ fn pod(name: &str, cpu: i64, extra: &str) -> Pod {
 }
 
 #[tokio::test]
+async fn normalized_targets_accept_request_only_pods_up_to_available_cpu() {
+    let mut node = worker("worker");
+    Arc::make_mut(&mut node).annotations_mut().insert(
+        crate::model::node::CPU_NORMALIZATION_RATIO.into(),
+        "1.2".into(),
+    );
+    let mut ni = instance();
+    ni.spec.cpu_normalization_baseline = Some("m5.large".into());
+    let job = pod(
+        "app",
+        500,
+        "initContainers: [{name: setup, resources: {requests: {cpu: 600m}}}]",
+    );
+    let extra = pod("extra", 1, "");
+    let result = place(
+        &[&job, &job, &extra],
+        &[node],
+        &[Arc::new(ni)],
+        &mut HashMap::from([("worker".into(), free(600, 2))]),
+        &mut HashMap::from([("launching".into(), free(600, 2))]),
+        &AntiAffinity::default(),
+        usize::MAX,
+    )
+    .await;
+    assert_eq!((result.ready, result.in_flight), (1, 1));
+    assert_eq!(remaining(&result), [&extra]);
+}
+
+#[tokio::test]
 async fn replicas_consume_only_remaining_capacity_in_a_stable_order() {
     let nodes = [worker("z"), worker("y")];
     let instances = [Arc::new(instance())];

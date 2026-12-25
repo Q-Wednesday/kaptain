@@ -22,8 +22,7 @@ use kaptain_api::v1alpha1::node_instance::PowerState;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::model::instance_type::{Capacity, CapacityType};
-use crate::model::resources::Allocatable;
+use crate::model::instance_type::{CapacityType, InstanceResources};
 use crate::runtime::WatchedResource;
 
 pub(crate) const NODE_TEMPLATE_SNAPSHOT: &str = "kaptain.sh/nodetemplate-snapshot";
@@ -72,7 +71,8 @@ pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
         &self,
         template: &Self::Template,
         machine: &str,
-    ) -> impl Future<Output = Result<(Capacity, Allocatable), Self::Error>> + Send;
+        cpu_baseline: Option<&str>,
+    ) -> impl Future<Output = Result<InstanceResources, Self::Error>> + Send;
 
     fn registration_labels(
         &self,

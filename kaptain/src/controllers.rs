@@ -45,9 +45,18 @@ const NODE_POOL_SNAPSHOT: &str = "kaptain.sh/nodepool-snapshot";
 /// # Errors
 /// Returns an error if cloud initialization or shutdown signal handling fails.
 pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Error>> {
+    let baseline = config
+        .cpu_normalization_baseline
+        .filter(|name| !name.is_empty());
     let mut manager = Manager::default();
     match config.cloud_provider {
         CloudProvider::AWS => {
+            if let Some(name) = baseline.as_deref() {
+                if !AWSProvider::supports_cpu_baseline(name) {
+                    return Err("cpuNormalizationBaseline requires a measured instance type".into());
+                }
+                tracing::info!(baseline = name, "CPU normalization enabled for new nodes");
+            }
             let provider = Arc::new(
                 AWSProvider::load()
                     .await?
@@ -64,7 +73,7 @@ pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Erro
                 provider.clone(),
             );
             instance_type::aws::register(&mut manager, provider.clone());
-            register_with_templates(&mut manager, kube_client, template_api, provider);
+            register_with_templates(&mut manager, kube_client, template_api, provider, baseline);
         }
     }
     manager.run().await?;
@@ -77,10 +86,11 @@ fn register_with_templates<C: InstanceCatalog>(
     kube_client: Client,
     template_api: Api<C::Template>,
     catalog: Arc<C>,
+    baseline: Option<String>,
 ) {
     let candidates = CandidateResolver::new(catalog, manager.store(&template_api));
     let activity = disruption::register::<C::Template>(manager, kube_client.clone());
-    provisioning::register(manager, kube_client.clone(), candidates, activity);
+    provisioning::register(manager, kube_client.clone(), candidates, activity, baseline);
     node_pool::register(manager, kube_client, template_api);
 }
 

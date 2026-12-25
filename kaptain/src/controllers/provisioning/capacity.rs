@@ -105,8 +105,14 @@ impl Capacity {
                 {
                     return;
                 }
-                if !relocating && node.is_none() && active_until(instance, now).is_some() {
-                    result.launching(instance);
+                if node.is_none()
+                    || (instance.spec.cpu_normalization_baseline.is_some()
+                        && !has_condition(instance, READY))
+                {
+                    if !relocating && active_until(instance, now).is_some() {
+                        result.launching(instance);
+                    }
+                    return;
                 }
             }
             if let Some(node) = node {

@@ -344,6 +344,33 @@ fn job() -> Pod {
 }
 
 #[tokio::test]
+async fn normalized_capacity_stays_in_flight_until_registration_finishes() {
+    let now = Timestamp::UNIX_EPOCH;
+    let mut ni = in_flight("default/job");
+    ni.spec.cpu_normalization_baseline = Some("m5.large".into());
+    ni.spec.requests = serde_saphyr::from_str("{cpu: 500m}").unwrap();
+    ni.status = Some(
+        serde_saphyr::from_str(
+            "providerID: test://worker\nallocatable: {cpu: 2316m}\ncpuNormalizationRatio: '1.2'",
+        )
+        .unwrap(),
+    );
+    let instances = [Arc::new(ni)];
+    let selected = selection::select(&[], &instances, vec![], now);
+    let capacity = Capacity::snapshot(
+        &[worker()],
+        &instances,
+        &selected,
+        now,
+        &[],
+        &mut PodRequests::default(),
+    )
+    .await;
+    assert!(capacity.nodes.is_empty());
+    assert_eq!(capacity.in_flight["worker"][RESOURCE_CPU], 1816);
+}
+
+#[tokio::test]
 async fn registration_keeps_daemon_reservation_until_binding() {
     let now = Timestamp::UNIX_EPOCH;
     let mut instance = in_flight("default/job,default/job");
@@ -692,6 +719,7 @@ async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows
         std::future::ready(Ok::<_, std::convert::Infallible>(response))
     });
     let mut provisioner = Provisioner {
+        cpu_baseline: Some("m5.large".into()),
         pods,
         daemon_sets: watched([]).0,
         pools: SharedStore::track(pool_store).0,
@@ -722,6 +750,7 @@ async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows
     assert!(pending.values().any(|p| matches!(p,
         Pending::Created(ni, _) if ni.annotations()[NOMINATED_PODS] == next
             && ni.annotations()[NODE_POOL_SNAPSHOT] == snapshot
+            && ni.spec.cpu_normalization_baseline.as_deref() == Some("m5.large")
     )));
 }
 

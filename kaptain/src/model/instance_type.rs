@@ -32,6 +32,13 @@ pub(crate) struct InstanceType {
     pub offerings: Vec<Offering>,
 }
 
+/// Resource estimates for one resolved machine, including its optional CPU multiplier.
+pub(crate) struct InstanceResources {
+    pub capacity: Capacity,
+    pub allocatable: Allocatable,
+    pub cpu_ratio: Option<bigdecimal::BigDecimal>,
+}
+
 /// Keep whole-machine limits comparable without parsing Kubernetes quantities per pool.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Capacity {

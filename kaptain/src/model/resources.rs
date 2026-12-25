@@ -36,6 +36,20 @@ pub(crate) type ResourceList = BTreeMap<String, Quantity>;
 /// Scheduler units: CPU in millicores, memory and storage in bytes, other resources in units.
 pub(crate) type Allocatable = BTreeMap<String, i64>;
 
+/// Use the same decimal multiplier for the node agent and the planner.
+pub(crate) fn normalized_cpu(raw: i64, measured: f64, baseline: f64) -> Option<(i64, BigDecimal)> {
+    let decimal = |score: f64| score.to_string().parse::<BigDecimal>().ok();
+    if baseline <= 0.0 {
+        return None;
+    }
+    // Round repeating ratios up at the last decimal so 3000m * (1/3) stays 1000m.
+    let ratio = (decimal(measured)? / decimal(baseline)?)
+        .with_scale_round(30, RoundingMode::Up)
+        .normalized();
+    let cpu = (BigDecimal::from(raw) * &ratio).to_i64()?;
+    (cpu > 0).then_some((cpu, ratio))
+}
+
 pub(crate) fn resource_list(values: Allocatable) -> ResourceList {
     values
         .into_iter()

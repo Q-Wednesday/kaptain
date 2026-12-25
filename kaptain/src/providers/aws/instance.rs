@@ -36,8 +36,7 @@ use super::fleet::single_offering;
 use super::launch_template::{CLUSTER_TAG, PreparedTemplates};
 use super::{AWSProvider, add_tag_filters, tag_value};
 use crate::labels::LABEL_NODE_POOL;
-use crate::model::instance_type::{Capacity, CapacityType};
-use crate::model::resources::Allocatable;
+use crate::model::instance_type::{CapacityType, InstanceResources};
 use crate::providers::instance::{
     CloudInstance, InstanceProvider, LaunchAttempt, LaunchFailure, LaunchPlan, Termination,
 };
@@ -170,12 +169,15 @@ impl InstanceProvider for AWSProvider {
         &self,
         template: &AWSNodeTemplate,
         machine: &str,
-    ) -> Result<(Capacity, Allocatable), InstanceError> {
+        cpu_baseline: Option<&str>,
+    ) -> Result<InstanceResources, InstanceError> {
         let catalog = self
             .instance_types()
             .await
             .ok_or(Invalid("EC2 instance types not ready"))?;
-        Ok(catalog.launched_resources(template, machine)?)
+        Ok(catalog
+            .with_cpu_baseline(cpu_baseline)?
+            .launched_resources(template, machine)?)
     }
 
     async fn registration_labels(&self, machine: &str) -> Option<BTreeMap<String, String>> {
