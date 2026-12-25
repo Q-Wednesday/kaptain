@@ -94,12 +94,12 @@ fn launched() -> NodeInstance {
 fn registration_deadline_survives_reconciliation_and_keeps_ec2_cleanup() {
     let mut ni = launched();
     let before = Time(Timestamp::from_second(899).unwrap());
-    let step = registration(&ni, &[], &before).unwrap();
+    let step = registration(&ni, &[], &before, true).unwrap();
     assert!(matches!(step, Registration::Waiting(d) if d == Duration::from_secs(1)));
     ni.status = Some(status::node_status(&ni, &step, &before));
 
     let deadline = Time(Timestamp::from_second(900).unwrap());
-    let step = registration(&ni, &[], &deadline).unwrap();
+    let step = registration(&ni, &[], &deadline, true).unwrap();
     let updated = status::node_status(&ni, &step, &deadline);
     let condition = current_condition(&updated.conditions, REGISTERED, Some(1)).unwrap();
     assert_eq!(condition.reason, REGISTRATION_TIMEOUT);
@@ -308,7 +308,7 @@ fn replacement_waits_for_uncordon_and_taint_removal() {
     let initialized = |node: &Node| {
         let nodes = [Arc::new(node.clone())];
         matches!(
-            registration(&ni, &nodes, &now),
+            registration(&ni, &nodes, &now, true),
             Some(Registration::Matched { blocker: None, .. })
         )
     };
@@ -338,7 +338,7 @@ fn registered_node_can_finish_initializing_after_the_deadline() {
     let mut check = |node: &Node, second, reason| {
         let now = Time(Timestamp::from_second(second).unwrap());
         let nodes = [Arc::new(node.clone())];
-        let step = registration(&ni, &nodes, &now).unwrap();
+        let step = registration(&ni, &nodes, &now, true).unwrap();
         let updated = status::node_status(&ni, &step, &now);
         let initialized = current_condition(&updated.conditions, INITIALIZED, Some(1)).unwrap();
         assert_eq!(initialized.reason, reason);
@@ -355,7 +355,7 @@ fn registered_node_can_finish_initializing_after_the_deadline() {
         assert!(has_condition(&ni, REGISTERED));
         assert_eq!(has_condition(&ni, READY), reason == INITIALIZED);
         assert!(!matches!(
-            registration(&ni, &[], &now),
+            registration(&ni, &[], &now, true),
             Some(Registration::TimedOut)
         ));
     };
@@ -377,7 +377,7 @@ fn registration_requires_one_node_and_removes_only_the_bootstrap_taint() {
     let mut node = worker_node();
     node.finalizers_mut().push("other".into());
     let labels = [(LABEL_INSTANCE_FAMILY.into(), "g5".into())].into();
-    let changes = registration_patch(&ni, &node, labels, false).unwrap();
+    let changes = registration_patch(&ni, &node, labels, false, true).unwrap();
     let patch = versioned_patch(&node, changes).unwrap();
     assert_eq!(patch["metadata"]["resourceVersion"], "42");
     assert_eq!(patch["metadata"]["finalizers"], json!(["other", FINALIZER]));
@@ -393,37 +393,92 @@ fn registration_requires_one_node_and_removes_only_the_bootstrap_taint() {
     let duplicates = [Arc::new(node), Arc::new(other)];
     let now = Time(Timestamp::from_second(901).unwrap());
     assert!(matches!(
-        registration(&ni, &duplicates, &now),
+        registration(&ni, &duplicates, &now, true),
         Some(Registration::Multiple)
     ));
 }
 
 #[test]
-fn publishing_the_cpu_ratio_keeps_the_bootstrap_taint() {
-    use crate::model::node::CPU_NORMALIZATION_RATIO;
+fn normalized_registration_waits_for_the_ratio_allocatable_and_agent() {
+    use crate::model::node::{CPU_NORMALIZATION_RATIO, cpu_normalization_ready};
     let mut ni = launched();
     ni.spec.cpu_normalization_baseline = Some("m5.large".into());
-    ni.status.as_mut().unwrap().cpu_normalization_ratio = Some("1.2".into());
+    ni.spec
+        .requests
+        .insert("cpu".into(), Quantity("2200m".into()));
+    let status = ni.status.as_mut().unwrap();
+    status.cpu_normalization_ratio = Some("1.2".into());
+    status
+        .allocatable
+        .insert("cpu".into(), Quantity("2316m".into()));
     let mut node = worker_node();
     node.status.as_mut().unwrap().conditions.as_mut().unwrap()[0].status = STATUS_TRUE.into();
-    let patch = registration_patch(&ni, &node, Default::default(), false).unwrap();
+    let first = registration_patch(&ni, &node, Default::default(), false, false).unwrap();
     assert_eq!(
-        patch["metadata"]["annotations"],
+        first["metadata"]["annotations"],
         json!({CPU_NORMALIZATION_RATIO: "1.2"})
     );
-    assert!(patch.get("spec").is_none());
+    assert!(first.get("spec").is_none());
+    let now = Time(Timestamp::UNIX_EPOCH);
+    for (ratio, cpu, agent, ready) in [
+        ("1", "2316m", true, false),
+        ("1.2", "1930m", true, false),
+        ("1.2", "2316m", false, false),
+        ("1.2", "2.316", true, true),
+        // The actual kubelet reserve can differ from the EKS estimate.
+        ("1.2", "2250m", true, true),
+        ("1.2", "2400m", true, true),
+    ] {
+        node.annotations_mut()
+            .insert(CPU_NORMALIZATION_RATIO.into(), ratio.into());
+        node.status.as_mut().unwrap().allocatable =
+            Some([("cpu".into(), Quantity(cpu.into()))].into());
+        let confirmed = cpu_normalization_ready(&ni, &node) && agent;
+        let nodes = [Arc::new(node.clone())];
+        let step = registration(&ni, &nodes, &now, confirmed).unwrap();
+        let updated = status::node_status(&ni, &step, &now);
+        let initialized = current_condition(&updated.conditions, READY, Some(1))
+            .unwrap()
+            .status
+            == STATUS_TRUE;
+        assert_eq!(initialized, ready);
+        let patch =
+            registration_patch(&ni, &node, Default::default(), initialized, confirmed).unwrap();
+        assert_eq!(patch.get("spec").is_some(), ready);
+    }
+}
 
-    node.annotations_mut()
-        .insert(CPU_NORMALIZATION_RATIO.into(), "1.2".into());
-    let nodes = [Arc::new(node)];
-    let step = registration(&ni, &nodes, &Time(Timestamp::UNIX_EPOCH)).unwrap();
-    assert!(matches!(
-        step,
-        Registration::Matched {
-            blocker: Some((STARTUP_TAINTS_EXIST, _)),
-            ..
-        }
-    ));
+#[tokio::test]
+async fn only_a_ready_pod_of_the_current_agent_daemonset_on_this_node_counts() {
+    use crate::controllers::tests::synced;
+    use k8s_openapi::api::{apps::v1::DaemonSet, core::v1::Pod};
+    use kube::runtime::reflector::ObjectRef;
+
+    let ds: DaemonSet = serde_json::from_value(json!({"metadata":{
+        "name":"kaptain-cpu-agent","namespace":"system","uid":"current"
+    }}))
+    .unwrap();
+    let key = ObjectRef::from_obj(&ds);
+    let sets = synced([ds]);
+    let node = worker_node();
+    for (uid, host, state, expected) in [
+        ("current", "other", "True", false),
+        ("stale", "worker", "True", false),
+        ("current", "worker", "False", false),
+        ("current", "worker", "True", true),
+    ] {
+        let pod: Pod = serde_json::from_value(json!({
+          "metadata":{"namespace":"system","name":"agent","ownerReferences":[{
+            "apiVersion":"apps/v1","kind":"DaemonSet","name":"kaptain-cpu-agent","uid":uid,"controller":true
+          }]},
+          "spec":{"nodeName":host,"containers":[{"name":"agent"}]},
+          "status":{"phase":"Running","conditions":[{"type":"Ready","status":state}]}
+        })).unwrap();
+        assert_eq!(
+            super::registration::agent_ready(&synced([pod]), &sets, &key, &node).await,
+            expected
+        );
+    }
 }
 
 #[test]

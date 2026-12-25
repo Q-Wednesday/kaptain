@@ -15,9 +15,43 @@
 //! Node identity and taints shared by scheduling, bootstrap and registration.
 
 use k8s_openapi::api::core::v1::{Node, Taint};
+use kaptain_api::v1alpha1::NodeInstance;
 pub(crate) use kaptain_api::v1alpha1::common::{NO_EXECUTE, NO_SCHEDULE};
+use kube::ResourceExt;
+
+use super::resources::{RESOURCE_CPU, units};
 
 pub(crate) const CPU_NORMALIZATION_RATIO: &str = "kaptain.sh/cpu-normalization-ratio";
+
+/// Check the published ratio and workload fit. Kubelet reservations can differ from the estimate.
+pub(crate) fn cpu_normalization_ready(ni: &NodeInstance, node: &Node) -> bool {
+    if ni.spec.cpu_normalization_baseline.is_none() {
+        return true;
+    }
+    let Some(planned) = &ni.status else {
+        return false;
+    };
+    let Some(ratio) = &planned.cpu_normalization_ratio else {
+        return false;
+    };
+    let Ok(requested) = ni
+        .spec
+        .requests
+        .get(RESOURCE_CPU)
+        .map(|q| units(RESOURCE_CPU, q))
+        .transpose()
+    else {
+        return false;
+    };
+    let observed = node
+        .status
+        .as_ref()
+        .and_then(|s| s.allocatable.as_ref()?.get(RESOURCE_CPU))
+        .and_then(|q| units(RESOURCE_CPU, q).ok());
+    node.annotations().get(CPU_NORMALIZATION_RATIO) == Some(ratio)
+        && observed.is_some_and(|cpu| cpu > 0 && cpu >= requested.unwrap_or_default())
+}
+
 pub(crate) const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 pub(crate) const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 pub(crate) const TAINT_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/uninitialized";

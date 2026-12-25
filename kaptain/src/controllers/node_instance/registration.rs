@@ -18,7 +18,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::apps::v1::DaemonSet;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
@@ -26,6 +27,7 @@ use kaptain_api::v1alpha1::node_instance::NodeInstanceStatus;
 use kube::ResourceExt;
 use kube::core::{FinalizerExt, PartialObjectMeta};
 use kube::runtime::controller::Action;
+use kube::runtime::reflector::ObjectRef;
 use serde_json::{Value, json};
 
 use self::Registration::{InitializationTimedOut, Matched, Multiple, TimedOut, Waiting};
@@ -33,7 +35,7 @@ use super::drift::DriftCheck;
 use super::{Controller, Error, FINALIZER, metadata, status};
 use crate::controllers::conditions::{
     EPHEMERAL_TAINTS_EXIST, LAUNCHED, NODE_NOT_READY, READY, REGISTERED, RESOURCE_NOT_REGISTERED,
-    STARTUP_TAINTS_EXIST, has_condition, ready_status, true_since,
+    STARTUP_TAINTS_EXIST, STATUS_TRUE, has_condition, ready_status, true_since,
 };
 use crate::controllers::defaults::{
     DRIFT_REFRESH_INTERVAL, INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS,
@@ -45,11 +47,11 @@ use crate::labels::{
 };
 use crate::model::node::{
     CPU_NORMALIZATION_RATIO, NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNINITIALIZED,
-    TAINT_UNREACHABLE, TAINT_UNREGISTERED, TAINT_UNSCHEDULABLE,
+    TAINT_UNREACHABLE, TAINT_UNREGISTERED, TAINT_UNSCHEDULABLE, cpu_normalization_ready,
 };
 use crate::model::resources::units;
 use crate::providers::drift::DriftProvider;
-use crate::runtime::{CONFLICT_RETRY_INTERVAL, RETRY_INTERVAL};
+use crate::runtime::{CONFLICT_RETRY_INTERVAL, RETRY_INTERVAL, SharedStore};
 
 pub(super) enum Registration<'a> {
     Waiting(Duration),
@@ -72,11 +74,12 @@ pub(super) fn registration<'a>(
     ni: &NodeInstance,
     nodes: &'a [Arc<Node>],
     now: &Time,
+    cpu_ready: bool,
 ) -> Option<Registration<'a>> {
     let expired = initialization_remaining(ni, now).is_zero();
     match nodes {
         [node] if node.metadata.deletion_timestamp.is_none() => {
-            let blocker = initialization_blocker(ni, node);
+            let blocker = initialization_blocker(ni, node, cpu_ready);
             Some(if expired && blocker.is_some() {
                 InitializationTimedOut
             } else {
@@ -98,6 +101,46 @@ pub(super) fn registration<'a>(
         [_] => None, // Wait for the deleting Node to leave the cache.
         _ => Some(Multiple),
     }
+}
+
+/// Ready certifies that the agent observed the webhook's scaled CPU and enabled its quota hook.
+pub(super) async fn agent_ready(
+    pods: &SharedStore<Pod>,
+    sets: &SharedStore<DaemonSet>,
+    key: &ObjectRef<DaemonSet>,
+    node: &Node,
+) -> bool {
+    let Ok(Some(ds)) = sets.get(key).await else {
+        return false;
+    };
+    let (Some(uid), Some(name), Ok(pods)) =
+        (&ds.metadata.uid, &node.metadata.name, pods.ready().await)
+    else {
+        return false;
+    };
+    ds.metadata.deletion_timestamp.is_none()
+        && pods
+            .find(|pod| {
+                pod.metadata.namespace == ds.metadata.namespace
+                    && pod.metadata.deletion_timestamp.is_none()
+                    && pod.spec.as_ref().and_then(|s| s.node_name.as_ref()) == Some(name)
+                    && pod.owner_references().iter().any(|owner| {
+                        owner.controller == Some(true)
+                            && owner.api_version == "apps/v1"
+                            && owner.kind == "DaemonSet"
+                            && owner.name == key.name
+                            && &owner.uid == uid
+                    })
+                    && pod.status.as_ref().is_some_and(|status| {
+                        status.phase.as_deref() == Some("Running")
+                            && status
+                                .conditions
+                                .iter()
+                                .flatten()
+                                .any(|c| c.type_ == READY && c.status == STATUS_TRUE)
+                    })
+            })
+            .is_some()
 }
 
 impl<P: DriftProvider> Controller<P> {
@@ -142,7 +185,14 @@ impl<P: DriftProvider> Controller<P> {
             return self.save_ready(ni, status.clone(), &matches).await;
         }
         let now = Time(Timestamp::now());
-        let Some(step) = registration(ni, &matches, &now) else {
+        let cpu_ready = match matches.as_slice() {
+            [node] if ni.spec.cpu_normalization_baseline.is_some() => {
+                cpu_normalization_ready(ni, node)
+                    && agent_ready(&self.pods, &self.daemon_sets, &self.agent_key, node).await
+            }
+            _ => true,
+        };
+        let Some(step) = registration(ni, &matches, &now, cpu_ready) else {
             return Ok(Action::requeue(initialization_remaining(ni, &now)));
         };
         let updated = status::node_status(ni, &step, &now);
@@ -160,11 +210,18 @@ impl<P: DriftProvider> Controller<P> {
                 return status::delete_failed(&self.api, &self.events, ni, REGISTERED).await;
             }
             Matched { node, blocker } => {
-                self.sync_node(ni, node, blocker.is_none()).await?;
+                self.sync_node(ni, node, blocker.is_none(), cpu_ready)
+                    .await?;
                 if blocker.is_none() {
                     return self.save_ready(ni, updated, &matches).await;
                 }
-                Action::requeue(initialization_remaining(ni, &now))
+                // Agent readiness can change without a Node event. Stop polling at the deadline.
+                let delay = initialization_remaining(ni, &now);
+                Action::requeue(if cpu_ready {
+                    delay
+                } else {
+                    delay.min(RETRY_INTERVAL)
+                })
             }
             _ => Action::await_change(),
         };
@@ -211,6 +268,7 @@ impl<P: DriftProvider> Controller<P> {
         ni: &NodeInstance,
         node: &Node,
         initialized: bool,
+        cpu_ready: bool,
     ) -> Result<(), Error> {
         let machine = ni
             .labels()
@@ -221,7 +279,7 @@ impl<P: DriftProvider> Controller<P> {
             .registration_labels(machine)
             .await
             .ok_or(Error::Invalid("launched instance type is unavailable"))?;
-        if let Some(patch) = registration_patch(ni, node, labels, initialized) {
+        if let Some(patch) = registration_patch(ni, node, labels, initialized, cpu_ready) {
             patch_node(&self.node_api, node, patch).await?;
         }
         Ok(())
@@ -243,6 +301,7 @@ pub(super) fn registration_patch(
     node: &Node,
     mut labels: BTreeMap<String, String>,
     initialized: bool,
+    cpu_ready: bool,
 ) -> Option<Value> {
     for key in [
         LABEL_NODE_POOL,
@@ -265,7 +324,6 @@ pub(super) fn registration_patch(
         .filter(|t| t.key != TAINT_UNREGISTERED || t.effect != NO_EXECUTE)
         .collect();
     let mut patch = finalizer_patch(node).unwrap_or_default();
-    // Normalized nodes keep the bootstrap taint until node-side setup releases it.
     if ni.spec.cpu_normalization_baseline.is_some()
         && let Some(ratio) = ni
             .status
@@ -278,16 +336,26 @@ pub(super) fn registration_patch(
     if !labels.is_empty() {
         patch["metadata"]["labels"] = json!(labels);
     }
-    if keep.len() != taints.len() && ni.spec.cpu_normalization_baseline.is_none() {
+    if keep.len() != taints.len() && cpu_ready {
         patch["spec"] = json!({"taints": keep});
     }
     (!patch.is_null()).then_some(patch)
 }
 
-fn initialization_blocker(ni: &NodeInstance, node: &Node) -> Option<(&'static str, String)> {
+fn initialization_blocker(
+    ni: &NodeInstance,
+    node: &Node,
+    cpu_ready: bool,
+) -> Option<(&'static str, String)> {
     let Some(status) = ready_status(node) else {
         return Some((NODE_NOT_READY, "Node is not ready".into()));
     };
+    if !cpu_ready {
+        return Some((
+            RESOURCE_NOT_REGISTERED,
+            "Waiting for CPU normalization".into(),
+        ));
+    }
     // Keep nominations until both the cordon and its asynchronous taint have cleared.
     if node
         .spec
@@ -303,12 +371,6 @@ fn initialization_blocker(ni: &NodeInstance, node: &Node) -> Option<(&'static st
         .into_iter()
         .flatten()
     {
-        if ni.spec.cpu_normalization_baseline.is_some()
-            && t.key == TAINT_UNREGISTERED
-            && t.effect == NO_EXECUTE
-        {
-            return Some((STARTUP_TAINTS_EXIST, "Waiting for CPU normalization".into()));
-        }
         if ni
             .spec
             .startup_taints
