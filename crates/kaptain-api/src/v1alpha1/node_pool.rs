@@ -163,9 +163,13 @@ pub struct PoolLimits {
     "schedule and duration must be supplied together"
 ))]
 pub struct DisruptionRule {
+    /// All enables every reason, including ones added later, and must be the only entry.
     #[schemars(length(min = 1, max = 3))]
-    #[x_kube(merge_strategy = ListMerge::Set)]
-    pub reasons: Vec<DisruptionReason>,
+    #[x_kube(
+        merge_strategy = ListMerge::Set,
+        validation = ("!('All' in self) || size(self) == 1", "All cannot be combined with other reasons")
+    )]
+    pub reasons: Vec<DisruptionRuleReason>,
     #[schemars(with = "i64", range(min = 0, max = 4_294_967_295.0))]
     pub node_budget: u32,
     #[schemars(schema_with = "positive_duration")]
@@ -182,11 +186,38 @@ pub struct DisruptionRule {
     pub time_zone: String,
 }
 
+impl DisruptionRule {
+    pub fn applies_to(&self, reason: DisruptionReason) -> bool {
+        self.reasons
+            .iter()
+            .any(|r| *r == DisruptionRuleReason::All || *r == reason.into())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, PartialEq, Serialize)]
 pub enum DisruptionReason {
     Empty,
     Drifted,
     Cheaper,
+}
+
+// Kept separate from DisruptionReason so a DisruptionRecord cannot store All.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+pub enum DisruptionRuleReason {
+    All,
+    Empty,
+    Drifted,
+    Cheaper,
+}
+
+impl From<DisruptionReason> for DisruptionRuleReason {
+    fn from(reason: DisruptionReason) -> Self {
+        match reason {
+            DisruptionReason::Empty => Self::Empty,
+            DisruptionReason::Drifted => Self::Drifted,
+            DisruptionReason::Cheaper => Self::Cheaper,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
@@ -210,7 +241,7 @@ fn default_time_zone() -> String {
 
 fn default_disruption_rules() -> Vec<DisruptionRule> {
     vec![DisruptionRule {
-        reasons: vec![DisruptionReason::Empty],
+        reasons: vec![DisruptionRuleReason::Empty],
         node_budget: 1,
         window: "5m".into(),
         schedule: None,

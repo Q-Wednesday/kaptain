@@ -74,7 +74,7 @@ pub(super) fn prune(
     records.retain(|r| {
         in_progress(&r.provider_id)
             || windows.iter().any(|(rule, window)| {
-                rule.reasons.contains(&r.reason) && !elapsed(r.started_at.0, now, *window)
+                rule.applies_to(r.reason) && !elapsed(r.started_at.0, now, *window)
             })
     });
 }
@@ -89,13 +89,13 @@ pub(super) fn remaining(
     let mut remaining = None;
     for (index, rule) in rules.iter().enumerate() {
         let window = duration(&rule.window).ok_or((index, RuleError::Invalid("window")))?;
-        if !rule.reasons.contains(reason) || !active(rule, now).map_err(|error| (index, error))? {
+        if !rule.applies_to(*reason) || !active(rule, now).map_err(|error| (index, error))? {
             continue;
         }
         let used = records
             .iter()
             .filter(|r| {
-                rule.reasons.contains(&r.reason)
+                rule.applies_to(r.reason)
                     && (!elapsed(r.started_at.0, now, window) || in_progress(&r.provider_id))
             })
             .count();
