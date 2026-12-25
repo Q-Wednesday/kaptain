@@ -240,7 +240,7 @@ impl InstanceTypeCatalog {
             .iter()
             .filter(|ami| spec.matches_ami(ami, arch))
             .min_by_key(|ami| &ami.id)?;
-        let offerings = spec.offerings(name, zones, &self.spot);
+        let offerings = self.offerings(name, spec, zones);
         if offerings.is_empty() {
             return None;
         }

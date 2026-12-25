@@ -22,7 +22,7 @@ use kube::ResourceExt;
 use tokio::time::sleep;
 
 use super::InstanceCatalog;
-use crate::model::instance_type::InstanceType;
+use crate::model::instance_type::{CapacityType, HourlyPrice, InstanceType};
 use crate::providers::aws::{AWSProvider, DiscoveryError, InstanceTypeCatalog, ResolvedTemplate};
 use crate::runtime::{Manager, RETRY_INTERVAL};
 
@@ -60,6 +60,15 @@ impl InstanceCatalog for AWSProvider {
         };
         let types = entry.types.clone();
         Some((entry, types))
+    }
+
+    fn price(
+        snapshot: &Self::Snapshot,
+        instance_type: &str,
+        zone: &str,
+        capacity_type: CapacityType,
+    ) -> Option<HourlyPrice> {
+        snapshot.price(instance_type, zone, capacity_type)
     }
 }
 
