@@ -31,6 +31,7 @@ http = "1"
 k8s-openapi.workspace = true
 k8s-quantity = { version = "0.10", features = ["k8s-openapi"] }
 kaptain-api.workspace = true
+kaptain-packing.workspace = true
 kube = { workspace = true, features = ["client", "unstable-runtime", "rustls-tls"] }
 num-bigint = "0.4"
 num-rational = "0.4"

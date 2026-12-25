@@ -2028,6 +2028,7 @@ dependencies = [
  "k8s-openapi",
  "k8s-quantity",
  "kaptain-api",
+ "kaptain-packing",
  "kube",
  "num-bigint",
  "num-rational",

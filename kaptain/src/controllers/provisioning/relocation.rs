@@ -22,9 +22,13 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
-use super::{Capacity, PlacementMode, PodRequests, Provisioner, plan_nodes, selection, submission};
+use super::{
+    Capacity, MATCH_CACHE_BYTES, PlacementMode, PodRequests, Provisioner, plan_nodes, selection,
+    submission,
+};
 use crate::controllers::instance_type::{CandidateResolver, InstanceCatalog};
 use crate::model::pod::bound;
+use crate::scheduling::{BatchMatches, PlannedNode, PoolView};
 
 pub(in crate::controllers) trait Simulator: Send + 'static {
     /// Return all required NodeInstances, an empty list if the Pods fit on Ready nodes,
@@ -32,6 +36,14 @@ pub(in crate::controllers) trait Simulator: Send + 'static {
     fn simulate(
         &mut self,
         sources: &[&str],
+        workloads: Vec<Pod>,
+    ) -> impl Future<Output = Option<Vec<NodeInstance>>> + Send;
+
+    /// Return cheaper replacement NodeInstances (empty if existing Ready nodes fit),
+    /// or None if placement cannot be proven or no strictly cheaper plan exists.
+    fn simulate_cheaper(
+        &mut self,
+        sources: &[(&NodeInstance, &str)],
         workloads: Vec<Pod>,
     ) -> impl Future<Output = Option<Vec<NodeInstance>>> + Send;
 }
@@ -50,11 +62,12 @@ pub(super) struct Scheduler<C: InstanceCatalog> {
     pub(super) provisioner: Arc<Provisioner>,
 }
 
-impl<C: InstanceCatalog> Simulator for Scheduler<C> {
-    async fn simulate(
+impl<C: InstanceCatalog> Scheduler<C> {
+    async fn plan_relocation(
         &mut self,
         sources: &[&str],
         mut workloads: Vec<Pod>,
+        cheaper_sources: Option<&[&NodeInstance]>,
     ) -> Option<Vec<NodeInstance>> {
         if sources.is_empty() {
             return None;
@@ -98,37 +111,37 @@ impl<C: InstanceCatalog> Simulator for Scheduler<C> {
             )
             .await?;
         let pools: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
-        let plan = plan_nodes(placement.unplaced, &pools, &capacity).await;
-        if plan.rejected != 0 || plan.deferred != 0 {
-            return None;
-        }
-        let source_price = source_instances(&instances, sources)
-            .and_then(|matched| resolved.total_price(&matched));
+        let (plan, source_price) = match cheaper_sources {
+            Some(source_instances) => {
+                let source_price = resolved.total_price(source_instances)?;
+                let mut batch = BatchMatches::new(&pools, MATCH_CACHE_BYTES);
+                let plan = batch
+                    .pack_cheaper(placement.unplaced, &capacity.anti_affinity, source_price)
+                    .await?;
+                (plan, Some(source_price))
+            }
+            None => {
+                let plan = plan_nodes(placement.unplaced, &pools, &capacity).await;
+                if plan.rejected != 0 || plan.deferred != 0 {
+                    return None;
+                }
+                let source_price = source_instances(&instances, sources)
+                    .and_then(|matched| resolved.total_price(&matched));
+                (plan, source_price)
+            }
+        };
         tracing::debug!(
             ?sources,
             ?source_price,
             replacements = plan.nodes.len(),
             "Simulated replacement nodes"
         );
-        let existing: HashSet<_> = instances
-            .iter()
-            .filter_map(|ni| ni.metadata.name.as_deref())
-            .collect();
-        let mut replacements = Vec::new();
-        for node in &plan.nodes {
-            let mut names = Vec::new();
-            for pod in &node.pods {
-                names.push(format!("{}/{}", pod.namespace()?, pod.name_any()));
-            }
-            names.sort_unstable();
-            let mut instance = submission::build(node, &pools, names.join(","), |name| {
-                existing.contains(name)
-            });
-            // Launch retries must use the CPU units in which this plan was made.
-            instance.spec.cpu_normalization_baseline = provisioner.cpu_baseline.clone();
-            replacements.push(instance);
-        }
-        Some(replacements)
+        build_replacements(
+            &plan.nodes,
+            &pools,
+            &instances,
+            provisioner.cpu_baseline.as_ref(),
+        )
     }
 }
 
@@ -149,6 +162,54 @@ fn source_instances<'a>(
         matched.push(ni.as_ref());
     }
     Some(matched)
+}
+
+fn build_replacements(
+    nodes: &[PlannedNode<'_>],
+    pools: &[PoolView<'_>],
+    instances: &[Arc<NodeInstance>],
+    cpu_baseline: Option<&String>,
+) -> Option<Vec<NodeInstance>> {
+    let mut existing: HashSet<String> = instances
+        .iter()
+        .filter_map(|ni| ni.metadata.name.clone())
+        .collect();
+    let mut replacements = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let mut names = Vec::with_capacity(node.pods.len());
+        for pod in &node.pods {
+            names.push(format!("{}/{}", pod.namespace()?, pod.name_any()));
+        }
+        names.sort_unstable();
+        let mut instance =
+            submission::build(node, pools, names.join(","), |name| existing.contains(name));
+        // Launch retries must use the CPU units in which this plan was made.
+        instance.spec.cpu_normalization_baseline = cpu_baseline.cloned();
+        existing.insert(instance.name_any());
+        replacements.push(instance);
+    }
+    Some(replacements)
+}
+
+impl<C: InstanceCatalog> Simulator for Scheduler<C> {
+    async fn simulate(
+        &mut self,
+        sources: &[&str],
+        workloads: Vec<Pod>,
+    ) -> Option<Vec<NodeInstance>> {
+        self.plan_relocation(sources, workloads, None).await
+    }
+
+    async fn simulate_cheaper(
+        &mut self,
+        sources: &[(&NodeInstance, &str)],
+        workloads: Vec<Pod>,
+    ) -> Option<Vec<NodeInstance>> {
+        let names: Vec<_> = sources.iter().map(|&(_, name)| name).collect();
+        let instances: Vec<_> = sources.iter().map(|&(ni, _)| ni).collect();
+        self.plan_relocation(&names, workloads, Some(&instances))
+            .await
+    }
 }
 
 impl<C: InstanceCatalog> ReplacementWriter for Scheduler<C> {

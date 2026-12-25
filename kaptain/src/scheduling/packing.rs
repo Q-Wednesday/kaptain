@@ -14,6 +14,7 @@
 
 //! Pack unplaced pods into batch-local node plans. IDs stay paired with their pool snapshot.
 
+mod cheaper;
 mod quota;
 mod spec;
 

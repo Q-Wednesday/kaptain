@@ -69,10 +69,11 @@ impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Planner<P, S> {
         sources: &[(&NodeInstance, &Node)],
         limits: Option<EvictionLimits>,
     ) -> Result<Option<Vec<NodeInstance>>, kube::Error> {
-        let names: Vec<_> = sources
+        let pairs: Vec<_> = sources
             .iter()
-            .filter_map(|(_, node)| node.metadata.name.as_deref())
+            .filter_map(|&(ni, node)| Some((ni, node.metadata.name.as_deref()?)))
             .collect();
+        let names: Vec<_> = pairs.iter().map(|&(_, name)| name).collect();
         if names.is_empty()
             || names.len() != sources.len()
             || snapshot
@@ -96,6 +97,9 @@ impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Planner<P, S> {
         let (true, Some(pods)) = (valid, pods) else {
             return Ok(None);
         };
-        Ok(self.scheduler.simulate(&names, pods).await)
+        Ok(match reason {
+            DisruptionReason::Cheaper => self.scheduler.simulate_cheaper(&pairs, pods).await,
+            _ => self.scheduler.simulate(&names, pods).await,
+        })
     }
 }

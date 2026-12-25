@@ -25,7 +25,8 @@ use bit_set::BitSet;
 use k8s_openapi::api::core::v1::PodSpec;
 
 use self::cache::{FitCache, Group};
-use self::fit::{Fit, offering_fit};
+use self::fit::Fit;
+pub(in crate::scheduling) use self::fit::offering_fit;
 use super::constraints::{MatchResult, PodConstraints};
 use super::{CHECKS_PER_YIELD, Demand, Eligibility, OfferingIndex, PoolView};
 use crate::model::resources::Requests;
