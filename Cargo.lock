@@ -2056,6 +2056,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaptain-packing"
+version = "0.1.0"
+
+[[package]]
 name = "konst"
 version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
