@@ -19,7 +19,11 @@ use bit_set::BitSet;
 use super::{CHECKS_PER_YIELD, Eligibility, PoolView, Requests};
 use crate::model::resources::check_fit;
 
-pub(super) fn offering_fit(pool: PoolView<'_>, id: usize, requests: &Requests<'_>) -> Eligibility {
+pub(in crate::scheduling) fn offering_fit(
+    pool: PoolView<'_>,
+    id: usize,
+    requests: &Requests<'_>,
+) -> Eligibility {
     let available = &pool.types[pool.indices[id].0].allocatable;
     let (reserved, state) = match pool.overhead.and_then(|o| o.get(id)) {
         Some((reserved, state)) => (Some(reserved), state),

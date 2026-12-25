@@ -566,3 +566,116 @@ async fn unrelated_pod_indices_do_not_split_the_anti_affinity_cursor() {
     assert_eq!(plan.nodes.len(), 1000);
     assert_eq!(batch.stats().plan_attempts, 999);
 }
+
+#[tokio::test]
+async fn cheaper_packing_splits_workloads_and_respects_price_and_quota_ceilings() {
+    let pool = pool("spot", 0);
+    let mut small = machine("us-east-1a", 8, Some(180_000));
+    small.offerings.push(Offering {
+        zone: "us-east-1b".into(),
+        capacity_type: CapacityType::Spot,
+        price: Some(HourlyPrice(400_000)),
+    });
+    let mut alt = machine("us-east-1b", 8, Some(190_000));
+    alt.name = "type-8-alt".into();
+    let big = machine("us-east-1a", 16, Some(480_000));
+    let unpriced = machine("us-east-1a", 8, None);
+    let types = [small, alt, big, unpriced];
+    let index = OnceCell::new();
+    let indices = [(0, 0), (0, 1), (1, 0), (2, 0), (3, 0)];
+    let mut spot = PoolView {
+        pool: &pool,
+        types: &types,
+        index: &index,
+        overhead: None,
+        indices: &indices,
+        budget: PoolBudget {
+            nodes: 4,
+            cores: 32,
+            memory_mib: 32 * 1024,
+        },
+    };
+    let replicas = [pod(3000, ""), pod(3000, ""), pod(3000, ""), pod(3000, "")];
+
+    // Two 8-core nodes ($0.36) beat one 16-core node ($0.48) and source ($0.51).
+    let pools = [spot];
+    let plan = BatchMatches::new(&pools, usize::MAX)
+        .pack_cheaper(
+            replicas.iter().map(demand).collect(),
+            &AntiAffinity::default(),
+            HourlyPrice(510_000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.nodes.len(), 2);
+    for node in &plan.nodes {
+        assert_eq!(node.pods.len(), 2);
+        let (spec, _) = node.to_spec(&pools);
+        let zones = spec
+            .requirements
+            .iter()
+            .find(|r| r.key == LABEL_ZONE)
+            .unwrap();
+        // Expensive us-east-1b offering ($0.40) for type-8 must never enter the Cartesian product.
+        assert_eq!(zones.values, ["us-east-1a"]);
+    }
+
+    // Mixed workloads also split across two cheaper nodes via Beam Search.
+    let mixed = [pod(5000, ""), pod(4000, ""), pod(3000, ""), pod(2000, "")];
+    let mixed_plan = BatchMatches::new(&pools, usize::MAX)
+        .pack_cheaper(
+            mixed.iter().map(demand).collect(),
+            &AntiAffinity::default(),
+            HourlyPrice(510_000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed_plan.nodes.len(), 2);
+    assert_eq!(
+        mixed_plan.nodes.iter().map(|n| n.pods.len()).sum::<usize>(),
+        4
+    );
+
+    // With only one node of quota left, fall back to the single 16-core replacement ($0.48 < $0.51).
+    spot.budget.nodes = 1;
+    let limited = [spot];
+    let fallback = BatchMatches::new(&limited, usize::MAX)
+        .pack_cheaper(
+            replicas.iter().map(demand).collect(),
+            &AntiAffinity::default(),
+            HourlyPrice(510_000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback.nodes.len(), 1);
+    assert_eq!(fallback.nodes[0].pods.len(), 4);
+
+    // Reject when no feasible replacement is strictly cheaper than the source.
+    assert!(
+        BatchMatches::new(&pools, usize::MAX)
+            .pack_cheaper(
+                replicas.iter().map(demand).collect(),
+                &AntiAffinity::default(),
+                HourlyPrice(360_000),
+            )
+            .await
+            .is_none()
+    );
+
+    // A PVC-backed pod with identical Demand must not reuse a cached plain-pod group.
+    let plain = pod(3000, "");
+    let pvc = pod(
+        3000,
+        "volumes: [{name: data, persistentVolumeClaim: {claimName: db}}]",
+    );
+    assert!(
+        BatchMatches::new(&pools, usize::MAX)
+            .pack_cheaper(
+                [&plain, &pvc].map(demand).into(),
+                &AntiAffinity::default(),
+                HourlyPrice(510_000),
+            )
+            .await
+            .is_none()
+    );
+}

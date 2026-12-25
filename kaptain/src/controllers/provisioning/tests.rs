@@ -44,8 +44,10 @@ use crate::controllers::conditions::{
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::nomination::{ATTEMPT, FINALIZER, NOMINATED_PODS};
 use crate::controllers::tests::synced;
-use crate::labels::LABEL_NODE_POOL;
-use crate::model::instance_type::InstanceType;
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
+use crate::model::instance_type::{
+    Capacity as MachineCapacity, CapacityType, HourlyPrice, InstanceType, Offering,
+};
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
 use crate::runtime::{SharedStore, WatchedResource};
 use crate::scheduling::{PlannedNode, PoolView};
@@ -919,4 +921,182 @@ fn only_own_confirmed_writes_preserve_the_submission_snapshot() {
     assert!(!changes.all_known(|key| acknowledge(&mut pending, key)));
     apply(Event::InitDone);
     assert!(!changes.all_known(|_| true));
+}
+
+struct PricedCatalog {
+    types: Arc<[InstanceType]>,
+    prices: HashMap<(&'static str, &'static str, CapacityType), HourlyPrice>,
+}
+
+impl InstanceCatalog for PricedCatalog {
+    type Template = AWSNodeTemplate;
+    type Snapshot = (
+        Arc<[InstanceType]>,
+        HashMap<(&'static str, &'static str, CapacityType), HourlyPrice>,
+    );
+    type Cached = ();
+
+    async fn snapshot(&self, _: Option<&str>) -> Option<Self::Snapshot> {
+        Some((self.types.clone(), self.prices.clone()))
+    }
+
+    fn resolve(
+        snapshot: &Self::Snapshot,
+        _: &Self::Template,
+        _: Option<()>,
+    ) -> Option<((), Arc<[InstanceType]>)> {
+        Some(((), snapshot.0.clone()))
+    }
+
+    fn price(
+        snapshot: &Self::Snapshot,
+        instance_type: &str,
+        zone: &str,
+        capacity_type: CapacityType,
+    ) -> Option<HourlyPrice> {
+        snapshot
+            .1
+            .iter()
+            .find(|&(&(m, z, c), _)| m == instance_type && z == zone && c == capacity_type)
+            .map(|(_, &price)| price)
+    }
+}
+
+#[tokio::test]
+async fn cheaper_simulation_handles_ready_capacity_splits_and_missing_or_cheapest_sources() {
+    let mut template: AWSNodeTemplate = serde_saphyr::from_str(
+        "metadata: {name: default, generation: 1}\nspec:\n  amiFamily: AL2023\n  role: r\n  subnetSelectorTerms: [{id: s}]\n  securityGroupSelectorTerms: [{id: sg}]",
+    )
+    .unwrap();
+    let mut ready = Vec::new();
+    set_condition(
+        &mut ready,
+        "Ready",
+        STATUS_TRUE,
+        "",
+        String::new(),
+        1,
+        &Time(Timestamp::UNIX_EPOCH),
+    );
+    template.status.get_or_insert_default().conditions = ready.clone();
+
+    let mut pool: NodePool = serde_saphyr::from_str(
+        "metadata: {name: workers, generation: 1}\nspec:\n  templateRef: {kind: AWSNodeTemplate, name: default}",
+    )
+    .unwrap();
+    pool.status.get_or_insert_default().conditions = ready;
+
+    let priced = |name: &str, cores: i32, memory_gib: i64, pods: i64, price: u64| InstanceType {
+        name: name.into(),
+        labels: [(LABEL_INSTANCE_TYPE.into(), name.into())].into(),
+        capacity: MachineCapacity::new(cores, memory_gib * 1024),
+        allocatable: [
+            (RESOURCE_CPU.into(), i64::from(cores) * 1000),
+            (RESOURCE_MEMORY.into(), memory_gib << 30),
+            (RESOURCE_PODS.into(), pods),
+        ]
+        .into(),
+        offerings: vec![Offering {
+            zone: "us-east-1a".into(),
+            capacity_type: CapacityType::Spot,
+            price: Some(HourlyPrice(price)),
+        }],
+    };
+    let catalog = Arc::new(PricedCatalog {
+        types: Arc::from([
+            priced("m5.2xlarge", 8, 32, 20, 180_000),
+            priced("m5.4xlarge", 16, 64, 40, 510_000),
+        ]),
+        prices: HashMap::from([
+            (
+                ("m5.4xlarge", "us-east-1a", CapacityType::Spot),
+                HourlyPrice(510_000),
+            ),
+            (
+                ("m5.2xlarge", "us-east-1a", CapacityType::Spot),
+                HourlyPrice(180_000),
+            ),
+        ]),
+    });
+    let mut source = in_flight("");
+    source.metadata.name = Some("source-ni".into());
+    source.status.get_or_insert_default().node_name = Some("source".into());
+    source.labels_mut().extend([
+        (LABEL_INSTANCE_TYPE.into(), "m5.4xlarge".into()),
+        (LABEL_ZONE.into(), "us-east-1a".into()),
+        (LABEL_CAPACITY_TYPE.into(), "spot".into()),
+    ]);
+
+    let make_pod = |name: &str, cpu: &str| {
+        let mut p = job();
+        p.metadata.name = Some(name.into());
+        p.spec.as_mut().unwrap().node_name = Some("source".into());
+        p.spec.as_mut().unwrap().containers[0].resources =
+            Some(serde_saphyr::from_str(&format!("{{requests: {{cpu: '{cpu}'}}}}")).unwrap());
+        p
+    };
+    let pods: Vec<_> = (0..4).map(|i| make_pod(&format!("p-{i}"), "3")).collect();
+    let service = tower::service_fn(|request: http::Request<kube::client::Body>| {
+        std::future::ready(Ok::<_, std::convert::Infallible>(http::Response::new(
+            request.into_body(),
+        )))
+    });
+    let mut scheduler = Scheduler {
+        resolver: CandidateResolver::new(catalog, synced([template])),
+        provisioner: Arc::new(Provisioner {
+            cpu_baseline: Some("m5.large".into()),
+            pods: synced(pods.clone()),
+            nodes: synced([(*worker()).clone()]),
+            pools: synced([pool]),
+            instances: synced([source.clone()]),
+            daemon_sets: synced([]),
+            activity: Activity::default(),
+            writer: Mutex::new(Writer::new(Api::all(Client::new(service, "default")))),
+        }),
+    };
+
+    // 1 -> 2 split: 4 x 3-core pods on m5.4xlarge ($0.51) split onto two m5.2xlarge ($0.36).
+    let replacements = scheduler
+        .simulate_cheaper(&[(&source, "source")], pods)
+        .await
+        .unwrap();
+    assert_eq!(replacements.len(), 2);
+    assert!(
+        replacements
+            .iter()
+            .all(|ni| ni.spec.cpu_normalization_baseline.as_deref() == Some("m5.large"))
+    );
+
+    // 1 -> 0: small pod fits on the existing Ready worker node without provisioning.
+    let small_pod = make_pod("tiny", "500m");
+    assert!(
+        scheduler
+            .simulate_cheaper(&[(&source, "source")], vec![small_pod])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Already cheapest source ($0.18) rejects replacement when a new node would cost $0.18.
+    source
+        .labels_mut()
+        .insert(LABEL_INSTANCE_TYPE.into(), "m5.2xlarge".into());
+    let big_pod = make_pod("big", "3");
+    assert!(
+        scheduler
+            .simulate_cheaper(&[(&source, "source")], vec![big_pod.clone()])
+            .await
+            .is_none()
+    );
+
+    // Missing source price skips Cheaper when new nodes would be needed.
+    source
+        .labels_mut()
+        .insert(LABEL_INSTANCE_TYPE.into(), "unknown.xlarge".into());
+    assert!(
+        scheduler
+            .simulate_cheaper(&[(&source, "source")], vec![big_pod])
+            .await
+            .is_none()
+    );
 }
