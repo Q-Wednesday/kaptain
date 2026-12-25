@@ -26,7 +26,7 @@ use kaptain_api::v1alpha1::node_pool::{DisruptionReason, DisruptionRecord, Disru
 use kube::ResourceExt;
 use thiserror::Error;
 
-use super::{Candidate, Snapshot, duration, elapsed, history};
+use super::{Candidate, Snapshot, duration, elapsed, history, strategy};
 
 #[derive(Debug, Error)]
 pub(super) enum RuleError {
@@ -57,20 +57,38 @@ fn active(rule: &DisruptionRule, now: Timestamp) -> Result<bool, RuleError> {
     }
 }
 
-/// Prune completed history only after all applicable rules have been validated.
 /// Inactive rules still need their history when their schedule opens again.
-pub(super) fn remaining(
-    reason: &DisruptionReason,
+pub(super) fn prune(
     rules: &[DisruptionRule],
     records: &mut Vec<DisruptionRecord>,
     in_progress: impl Fn(&str) -> bool,
     now: Timestamp,
-) -> Result<usize, (usize, RuleError)> {
+) {
     let mut windows = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let Some(window) = duration(&rule.window) else {
+            return;
+        };
+        windows.push((rule, window));
+    }
+    records.retain(|r| {
+        in_progress(&r.provider_id)
+            || windows.iter().any(|(rule, window)| {
+                rule.reasons.contains(&r.reason) && !elapsed(r.started_at.0, now, *window)
+            })
+    });
+}
+
+pub(super) fn remaining(
+    reason: &DisruptionReason,
+    rules: &[DisruptionRule],
+    records: &[DisruptionRecord],
+    in_progress: impl Fn(&str) -> bool,
+    now: Timestamp,
+) -> Result<usize, (usize, RuleError)> {
     let mut remaining = None;
     for (index, rule) in rules.iter().enumerate() {
         let window = duration(&rule.window).ok_or((index, RuleError::Invalid("window")))?;
-        windows.push((rule, window));
         if !rule.reasons.contains(reason) || !active(rule, now).map_err(|error| (index, error))? {
             continue;
         }
@@ -84,34 +102,27 @@ pub(super) fn remaining(
         let available = (rule.node_budget as usize).saturating_sub(used);
         remaining = Some(available.min(remaining.unwrap_or(available)));
     }
-    records.retain(|r| {
-        in_progress(&r.provider_id)
-            || windows.iter().any(|(rule, window)| {
-                rule.reasons.contains(&r.reason) && !elapsed(r.started_at.0, now, *window)
-            })
-    });
     Ok(remaining.unwrap_or(0))
 }
 
-// Skip the PDB request if the pool has no free slots.
+// Check before loading PDBs. Planning checks again after simulation because
+// a schedule can close while the controller waits for live cluster data.
 pub(super) fn available(
     pool: &NodePool,
     reason: DisruptionReason,
     snapshot: &Snapshot<'_>,
+    current: &[DisruptionRecord],
 ) -> bool {
-    slots(
-        pool,
-        &reason,
-        &mut history(pool).to_vec(),
-        snapshot,
-        Timestamp::now(),
-    ) > 0
+    let mut records = history(pool).to_vec();
+    // A queued rotation already owns its slots. Revalidate all of them together.
+    records.retain(|record| !current.contains(record));
+    slots(pool, &reason, &records, snapshot, Timestamp::now()) >= current.len().max(1)
 }
 
 fn slots(
     pool: &NodePool,
     reason: &DisruptionReason,
-    records: &mut Vec<DisruptionRecord>,
+    records: &[DisruptionRecord],
     snapshot: &Snapshot<'_>,
     now: Timestamp,
 ) -> usize {
@@ -132,8 +143,8 @@ fn slots(
     }
 }
 
-pub(super) struct Plan<'a> {
-    pub records: Vec<DisruptionRecord>,
+pub(super) struct Batch<'a> {
+    pub reservations: Vec<DisruptionRecord>,
     pub candidates: Vec<Candidate<'a>>,
     pub started_at: Timestamp,
 }
@@ -141,31 +152,37 @@ pub(super) struct Plan<'a> {
 pub(super) fn plan<'a>(
     pool: &NodePool,
     reason: DisruptionReason,
-    mut records: Vec<DisruptionRecord>,
     mut candidates: Vec<Candidate<'a>>,
     snapshot: &Snapshot<'_>,
-) -> Plan<'a> {
+) -> Batch<'a> {
     let now = Timestamp::now();
-    let slots = slots(pool, &reason, &mut records, snapshot, now);
-    if slots > 0 && !candidates.is_empty() {
-        // Never reuse a reservation recovered from this same snapshot.
-        let reserved: HashSet<_> = history(pool)
-            .iter()
-            .map(|r| r.provider_id.as_str())
-            .collect();
-        candidates.retain(|c| !reserved.contains(c.id));
+    let slots = slots(pool, &reason, history(pool), snapshot, now);
+    let mut reserved: HashSet<_> = history(pool)
+        .iter()
+        .map(|r| r.provider_id.as_str())
+        .collect();
+    if slots == 0 {
+        candidates.clear();
+    } else if strategy::independent(reason) {
+        candidates.retain(|c| reserved.insert(c.id));
         candidates.sort_unstable_by_key(|c| (c.idle, c.ni.metadata.name.as_deref()));
+        candidates.truncate(slots);
+    } else if candidates.len() > slots || candidates.iter().any(|c| !reserved.insert(c.id)) {
+        // A placement simulated for several sources cannot be applied to a subset.
+        candidates.clear();
     }
-    candidates.truncate(slots);
     // Kubernetes Time serializes to whole seconds.
     let started_at = Timestamp::from_second(now.as_second()).expect("valid whole seconds");
-    records.extend(candidates.iter().map(|candidate| DisruptionRecord {
-        provider_id: candidate.id.into(),
-        reason: reason.clone(),
-        started_at: Time(started_at),
-    }));
-    Plan {
-        records,
+    let reservations = candidates
+        .iter()
+        .map(|candidate| DisruptionRecord {
+            provider_id: candidate.id.into(),
+            reason,
+            started_at: Time(started_at),
+        })
+        .collect();
+    Batch {
+        reservations,
         candidates,
         started_at,
     }

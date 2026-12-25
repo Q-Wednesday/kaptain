@@ -33,8 +33,9 @@ use kube::api::{Patch, PatchParams};
 use kube::{Api, Client, ResourceExt};
 use serde_json::Value;
 
-use self::instance_type::{CandidateResolver, InstanceCatalog};
+use self::instance_type::InstanceCatalog;
 use crate::providers::aws::AWSProvider;
+use crate::providers::drift::DriftProvider;
 use crate::runtime::Manager;
 use crate::{CloudProvider, Config};
 
@@ -81,16 +82,34 @@ pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Erro
 }
 
 // Keep the template API and its matching catalog in the same provider branch.
-fn register_with_templates<C: InstanceCatalog>(
+fn register_with_templates<
+    T: node_template::NodeTemplate,
+    C: InstanceCatalog<Template = T> + DriftProvider<Template = T>,
+>(
     manager: &mut Manager,
     kube_client: Client,
-    template_api: Api<C::Template>,
+    template_api: Api<T>,
     catalog: Arc<C>,
     baseline: Option<String>,
 ) {
-    let candidates = CandidateResolver::new(catalog, manager.store(&template_api));
-    let activity = disruption::register::<C::Template>(manager, kube_client.clone());
-    provisioning::register(manager, kube_client.clone(), candidates, activity, baseline);
+    let activity = disruption::Activity::default();
+    let templates = manager.store(&template_api);
+    let scheduler = provisioning::register(
+        manager,
+        kube_client.clone(),
+        catalog.clone(),
+        templates,
+        activity.clone(),
+        baseline,
+    );
+    disruption::register(
+        manager,
+        kube_client.clone(),
+        template_api.clone(),
+        catalog,
+        scheduler,
+        activity,
+    );
     node_pool::register(manager, kube_client, template_api);
 }
 

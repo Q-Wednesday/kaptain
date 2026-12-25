@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Check eviction eligibility before choosing a drifted node.
+//! Check eviction eligibility before choosing a source and again before retiring it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -29,6 +29,29 @@ use crate::controllers::conditions::{READY, STATUS_FALSE};
 use crate::model::pod::bound;
 
 const ALWAYS_ALLOW: &str = "AlwaysAllow";
+
+pub(super) async fn load_movable(
+    api: &Api<Pod>,
+    nodes: &[&str],
+    budgets: &Api<PodDisruptionBudget>,
+    limits: Option<EvictionLimits>,
+) -> Result<Option<Vec<Pod>>, kube::Error> {
+    let mut pods = Vec::new();
+    for node in nodes {
+        let params = ListParams::default().fields(&format!("spec.nodeName={node}"));
+        pods.extend(api.list(&params).await?.items);
+    }
+    pods.retain(|pod| bound(pod).is_some());
+    if pods.is_empty() {
+        return Ok(Some(pods));
+    }
+    // Revalidation after tainting must use fresh budgets.
+    let limits = match limits {
+        Some(limits) => limits,
+        None => EvictionLimits::load(budgets).await?,
+    };
+    Ok(pods.iter().all(|pod| limits.allows(pod)).then_some(pods))
+}
 
 fn movable(pod: &Pod) -> bool {
     pod.metadata.deletion_timestamp.is_none()
@@ -116,10 +139,7 @@ impl EvictionLimits {
         candidates: &mut Vec<(&NodePool, Candidate<'_>)>,
         pods: &[Arc<Pod>],
     ) {
-        let mut eligible: HashSet<_> = candidates
-            .iter()
-            .filter_map(|(_, c)| c.node.metadata.name.as_deref())
-            .collect();
+        let mut eligible: HashSet<_> = candidates.iter().map(|(_, c)| c.node_name).collect();
         for pod in pods {
             if let Some(name) = bound(pod)
                 && eligible.contains(name)
@@ -128,13 +148,7 @@ impl EvictionLimits {
                 eligible.remove(name);
             }
         }
-        candidates.retain(|(_, c)| {
-            c.node
-                .metadata
-                .name
-                .as_deref()
-                .is_some_and(|name| eligible.contains(name))
-        });
+        candidates.retain(|(_, c)| eligible.contains(c.node_name));
     }
 }
 

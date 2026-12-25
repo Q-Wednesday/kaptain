@@ -33,6 +33,8 @@ use kube::{Api, Client};
 use tokio::sync::{Mutex, mpsc};
 
 use self::capacity::{Capacity, PodRequests};
+use self::relocation::Scheduler;
+pub(super) use self::relocation::{ReplacementWriter, Simulator};
 use self::selection::PlacementMode;
 use self::submission::Writer;
 use super::disruption::Activity;
@@ -55,13 +57,14 @@ struct Provisioner {
     writer: Mutex<Writer>,
 }
 
-pub(super) fn register(
+pub(super) fn register<C: InstanceCatalog>(
     manager: &mut Manager,
     kube_client: Client,
-    candidates: CandidateResolver<impl InstanceCatalog>,
+    catalog: Arc<C>,
+    templates: SharedStore<C::Template>,
     activity: Activity,
     cpu_baseline: Option<String>,
-) {
+) -> impl Simulator + ReplacementWriter {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
     let api = Api::all(kube_client.clone());
     let provisioner = Arc::new(Provisioner {
@@ -74,7 +77,12 @@ pub(super) fn register(
         activity,
         writer: Mutex::new(Writer::new(api)),
     });
-    manager.add(run(rx, provisioner, candidates));
+    let candidates = CandidateResolver::new(catalog.clone(), templates.clone());
+    manager.add(run(rx, provisioner.clone(), candidates));
+    Scheduler {
+        resolver: CandidateResolver::new(catalog, templates),
+        provisioner,
+    }
 }
 
 impl Provisioner {
@@ -95,6 +103,8 @@ impl Provisioner {
         let mut capacity =
             Capacity::snapshot(&nodes, instances, selection, now, &daemon_sets, requests).await;
         if let PlacementMode::Relocate { .. } = selection.mode {
+            // Include retirements whose DELETE event has not reached the watch yet.
+            capacity.draining.extend(self.activity.draining());
             let reserved = capacity.reserve_draining(&nodes, selection.pods).await?;
             self.activity.nominate(reserved);
         }
@@ -204,5 +214,7 @@ async fn plan_nodes<'a>(
     plan
 }
 
+#[cfg(test)]
+pub(super) use tests::test_simulator;
 #[cfg(test)]
 mod tests;
