@@ -18,11 +18,7 @@ jobs:
     name: Checks
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    container:
-      image: rust:1.100.1-bookworm
-      options: --memory=8g --memory-swap=8g --cpus=1 --pids-limit=256
     env:
-      CARGO_BUILD_JOBS: "1"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -31,23 +27,25 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust components
-        run: rustup component add rustfmt clippy
+      - name: Install Rust toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy --no-self-update
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          cache-bin: false
 
       - name: Check committed CRDs
-        run: cargo run --locked --quiet --jobs 1 --bin crdgen -- --check
+        run: cargo run --locked --quiet --bin crdgen -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked --jobs 1 -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Generate CRDs
-        run: cargo run --locked --quiet --jobs 1 --bin crdgen -- --output-dir /tmp/kaptain-crds
+        run: cargo run --locked --quiet --bin crdgen -- --output-dir /tmp/kaptain-crds
 
       - name: Upload generated CRDs
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -57,10 +55,10 @@ jobs:
           if-no-files-found: error
 
       - name: Run tests
-        run: cargo test --workspace --locked --jobs 1 -- --test-threads=1
+        run: cargo test --workspace --locked
 
       - name: Build documentation
-        run: cargo doc --workspace --no-deps --locked --jobs 1
+        run: cargo doc --workspace --no-deps --locked
 
       - name: Run binary
-        run: cargo run --locked --quiet --jobs 1 -p kaptain -- --version
+        run: cargo run --locked --quiet -p kaptain -- --version
