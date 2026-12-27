@@ -1,5 +1,11 @@
 [workspace]
-members = ["kaptain", "crates/kaptain-api", "crates/kaptain-packing", "hack/generate-pricing"]
+members = [
+    "kaptain",
+    "crates/kaptain-api",
+    "crates/kaptain-node-agent",
+    "crates/kaptain-packing",
+    "hack/generate-pricing",
+]
 resolver = "3"
 
 [workspace.package]
