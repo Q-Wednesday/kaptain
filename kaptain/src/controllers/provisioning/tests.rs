@@ -48,6 +48,9 @@ use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, L
 use crate::model::instance_type::{
     Capacity as MachineCapacity, CapacityType, HourlyPrice, InstanceType, Offering,
 };
+use crate::model::node::{
+    NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREGISTERED, disruption_taints,
+};
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
 use crate::runtime::{SharedStore, WatchedResource};
 use crate::scheduling::{PlannedNode, PoolView};
@@ -396,6 +399,85 @@ async fn normalized_capacity_stays_in_flight_until_registration_finishes() {
     .await;
     assert!(capacity.nodes.is_empty());
     assert_eq!(capacity.in_flight["worker"][RESOURCE_CPU], 1816);
+}
+
+#[tokio::test]
+async fn initializing_node_stays_in_flight_until_ready_and_registered() {
+    let now = Timestamp::UNIX_EPOCH;
+    let mut ni = in_flight("default/job");
+    ni.spec.requests = serde_saphyr::from_str("{cpu: 500m}").unwrap();
+    ni.spec.startup_taints =
+        serde_saphyr::from_str("[{key: cilium/not-ready, effect: NoSchedule}]").unwrap();
+    ni.status = Some(
+        serde_saphyr::from_str("providerID: test://worker\nallocatable: {cpu: 1900m}").unwrap(),
+    );
+    let snapshot = |node: Node, instance: &NodeInstance| {
+        let instances = [Arc::new(instance.clone())];
+        async move {
+            let selected = selection::select(&[], &instances, vec![], now);
+            Capacity::snapshot(
+                &[Arc::new(node)],
+                &instances,
+                &selected,
+                now,
+                &[],
+                &mut PodRequests::default(),
+            )
+            .await
+        }
+    };
+
+    let mut not_ready = (*worker()).clone();
+    not_ready.status.as_mut().unwrap().conditions =
+        Some(serde_saphyr::from_str("[{type: Ready, status: 'False'}]").unwrap());
+    let tainted = |key: &str, effect: &str| {
+        let mut node = (*worker()).clone();
+        node.spec.as_mut().unwrap().taints =
+            Some(serde_saphyr::from_str(&format!("[{{key: {key}, effect: {effect}}}]")).unwrap());
+        node
+    };
+    for node in [
+        not_ready.clone(),
+        tainted(TAINT_UNREGISTERED, NO_EXECUTE),
+        tainted(TAINT_NOT_READY, NO_SCHEDULE),
+        tainted("cilium/not-ready", NO_SCHEDULE),
+    ] {
+        let capacity = snapshot(node, &ni).await;
+        assert!(capacity.nodes.is_empty());
+        assert_eq!(capacity.in_flight["worker"][RESOURCE_CPU], 1400);
+    }
+
+    // Missing requested extended resources also keep the instance in_flight.
+    let mut gpu_ni = ni.clone();
+    gpu_ni.spec.requests = serde_saphyr::from_str("{cpu: 500m, 'nvidia.com/gpu': '1'}").unwrap();
+    let gpu_capacity = snapshot((*worker()).clone(), &gpu_ni).await;
+    assert!(gpu_capacity.nodes.is_empty());
+    assert_eq!(gpu_capacity.in_flight["worker"][RESOURCE_CPU], 1400);
+
+    // Deleting, cordoned, or disrupting nodes must never stay in in_flight capacity.
+    let mut deleting = not_ready.clone();
+    deleting.metadata.deletion_timestamp = Some(Time(now));
+    let mut cordoned = not_ready.clone();
+    cordoned.spec.as_mut().unwrap().unschedulable = Some(true);
+    let mut disrupted = not_ready.clone();
+    disrupted.spec.as_mut().unwrap().taints = Some(disruption_taints(&disrupted, true));
+    for node in [deleting, cordoned, disrupted] {
+        let capacity = snapshot(node, &ni).await;
+        assert!(capacity.nodes.is_empty());
+        assert!(capacity.in_flight.is_empty());
+    }
+
+    // A previously Ready instance that later turns NotReady must not return to in_flight.
+    set_ready(
+        &mut ni.status.as_mut().unwrap().conditions,
+        STATUS_TRUE,
+        String::new(),
+        1,
+        &Time(now),
+    );
+    let degraded = snapshot(not_ready, &ni).await;
+    assert!(degraded.nodes.is_empty());
+    assert!(degraded.in_flight.is_empty());
 }
 
 #[tokio::test]
