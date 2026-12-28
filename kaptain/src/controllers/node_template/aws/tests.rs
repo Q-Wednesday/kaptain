@@ -24,12 +24,12 @@ use kube::{Api, Client};
 use serde_json::json;
 
 use super::gc::protected_profiles;
-use super::status::template_status;
-use super::{ReconcileError, ensure_unreferenced, refresh_interval};
-use crate::controllers::conditions::{
-    BLOCK_DEVICE_MAPPINGS_READY, INVALID_BLOCK_DEVICE_MAPPING, READY, STATUS_FALSE, STATUS_TRUE,
-    UNSUPPORTED_AMI_FAMILY,
+use super::status::{
+    BLOCK_DEVICE_MAPPINGS_READY, INVALID_BLOCK_DEVICE_MAPPING, UNSUPPORTED_AMI_FAMILY,
+    template_status,
 };
+use super::{ReconcileError, ensure_unreferenced, refresh_interval};
+use crate::controllers::conditions::{READY, STATUS_FALSE, STATUS_TRUE};
 use crate::controllers::defaults::DRIFT_REFRESH_INTERVAL;
 use crate::providers::aws::{
     AMIS_READY, InstanceProfileError, SubnetResolutionError, profile_name,

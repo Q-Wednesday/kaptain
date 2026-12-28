@@ -36,10 +36,11 @@ use kube::api::{Patch, PatchParams};
 use kube::{Api, Client, ResourceExt};
 use serde_json::{Value, json};
 
-use self::instance_type::InstanceCatalog;
 use crate::config::InterruptionStrategy;
 use crate::model::node::{disrupting, disruption_taints, unschedulable};
+use crate::providers::NodeTemplate;
 use crate::providers::aws::AWSProvider;
+use crate::providers::catalog::InstanceCatalog;
 use crate::providers::drift::DriftProvider;
 use crate::runtime::{LeaderElection, Manager};
 use crate::{CloudProvider, Config};
@@ -81,7 +82,7 @@ pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Erro
                 &template_api,
                 provider.clone(),
             );
-            instance_type::aws::register(&mut manager, provider.clone());
+            provider.clone().register_catalog(&mut manager);
             register_with_templates(
                 &mut manager,
                 kube_client,
@@ -102,7 +103,7 @@ pub async fn run(config: Config, kube_client: Client) -> Result<(), Box<dyn Erro
 
 // Keep the template API and its matching catalog in the same provider branch.
 fn register_with_templates<
-    T: node_template::NodeTemplate,
+    T: NodeTemplate,
     C: InstanceCatalog<Template = T> + DriftProvider<Template = T>,
 >(
     manager: &mut Manager,

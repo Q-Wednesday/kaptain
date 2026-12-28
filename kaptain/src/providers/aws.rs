@@ -15,6 +15,7 @@
 //! Shared AWS clients using the SDK's refreshable default credentials chain.
 
 mod ami;
+mod catalog;
 mod disk;
 mod drift;
 mod fleet;
@@ -36,11 +37,11 @@ use tokio::sync::RwLock;
 pub(crate) use ami::AMIResolutionError;
 pub(crate) use disk::validate_disks;
 pub(crate) use instance_profile::{InstanceProfileError, profile_name};
-pub(crate) use instance_type::{DiscoveryError, InstanceTypeCatalog, ResolvedTemplate};
 pub(crate) use launch_template::validate_launch_family;
 pub(crate) use security_group::SecurityGroupResolutionError;
 pub(crate) use subnet::SubnetResolutionError;
 
+use self::instance_type::{DiscoveryError, InstanceTypeCatalog, ResolvedTemplate};
 use self::launch_template::LaunchTemplates;
 
 pub(crate) const AMIS_READY: &str = "AMIsReady";
@@ -180,7 +181,7 @@ impl AWSProvider {
         })
     }
 
-    pub(crate) fn region(&self) -> &str {
+    fn region(&self) -> &str {
         &self.region
     }
 

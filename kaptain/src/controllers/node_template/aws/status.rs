@@ -23,15 +23,23 @@ use kaptain_api::v1alpha1::aws_node_template::{
 };
 
 use crate::controllers::conditions::{
-    AMI_NOT_FOUND, BLOCK_DEVICE_MAPPINGS_READY, INSTANCE_PROFILE_CONFLICT, INSTANCE_PROFILE_READY,
-    INVALID_BLOCK_DEVICE_MAPPING, INVALID_SELECTOR, READY, RESOLUTION_FAILED, ROLE_NOT_FOUND,
-    SECURITY_GROUPS_NOT_FOUND, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, SUBNETS_NOT_FOUND,
-    UNSUPPORTED_AMI_FAMILY, condition_status, set_condition, set_ready,
+    INVALID_SELECTOR, READY, RESOLUTION_FAILED, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN,
+    condition_status, set_condition, set_ready,
 };
 use crate::providers::aws::{
     AMIResolutionError, AMIS_READY, InstanceProfileError, SECURITY_GROUPS_READY, SUBNETS_READY,
     SecurityGroupResolutionError, SubnetResolutionError, validate_disks, validate_launch_family,
 };
+
+pub(super) const BLOCK_DEVICE_MAPPINGS_READY: &str = "BlockDeviceMappingsReady";
+pub(super) const INVALID_BLOCK_DEVICE_MAPPING: &str = "InvalidBlockDeviceMapping";
+pub(super) const INSTANCE_PROFILE_READY: &str = "InstanceProfileReady";
+const SUBNETS_NOT_FOUND: &str = "SubnetsNotFound";
+const SECURITY_GROUPS_NOT_FOUND: &str = "SecurityGroupsNotFound";
+const AMI_NOT_FOUND: &str = "AMINotFound";
+pub(super) const UNSUPPORTED_AMI_FAMILY: &str = "UnsupportedAMIFamily";
+const ROLE_NOT_FOUND: &str = "RoleNotFound";
+const INSTANCE_PROFILE_CONFLICT: &str = "InstanceProfileConflict";
 
 pub(super) const DEPENDENCIES: [&str; 5] = [
     SUBNETS_READY,

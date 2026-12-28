@@ -29,12 +29,12 @@ use kube::{Api, Client, ResourceExt};
 use tokio::sync::Mutex;
 
 use super::disruption::Activity;
-use super::instance_type::InstanceCatalog;
 use super::provisioning::{ReplacementWriter, Simulator};
 use crate::config::InterruptionStrategy;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
 use crate::model::instance_type::CapacityType;
 use crate::model::node::{interrupted, provider_id};
+use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::{CONFLICT_RETRY_INTERVAL, Manager, Reconciler, SharedStore};
 
 struct Controller<C, S> {

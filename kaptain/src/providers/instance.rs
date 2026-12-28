@@ -22,13 +22,13 @@ use kaptain_api::v1alpha1::node_instance::PowerState;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use super::NodeTemplate;
 use crate::model::instance_type::{CapacityType, InstanceResources};
-use crate::runtime::WatchedResource;
 
 pub(crate) const NODE_TEMPLATE_SNAPSHOT: &str = "kaptain.sh/nodetemplate-snapshot";
 
 pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
-    type Template: WatchedResource;
+    type Template: NodeTemplate;
     type Request: Send;
     type Identity: Clone + Eq + Serialize + DeserializeOwned + Send + Sync;
     type Error: Error + Send + Sync + 'static;

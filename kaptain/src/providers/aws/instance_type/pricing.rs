@@ -80,7 +80,9 @@ impl SpotPrices {
 }
 
 impl AWSProvider {
-    pub(crate) async fn refresh_spot_prices(&self) -> Result<(), DiscoveryError> {
+    pub(in crate::providers::aws) async fn refresh_spot_prices(
+        &self,
+    ) -> Result<(), DiscoveryError> {
         // EC2 includes the price in effect at StartTime, even if it changed earlier.
         let mut pages = self
             .ec2

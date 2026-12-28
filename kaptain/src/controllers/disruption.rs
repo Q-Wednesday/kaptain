@@ -33,7 +33,7 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::node_pool::DisruptionRecord;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::{Patch, PatchParams};
-use kube::{Api, Client, ResourceExt};
+use kube::{Api, Client, Resource, ResourceExt};
 use serde_json::json;
 use tokio::time::sleep;
 
@@ -41,7 +41,6 @@ pub(super) use self::activity::Activity;
 pub(super) use self::candidate::owned_by;
 use self::candidate::{Candidate, Snapshot, Waiting, active_pools};
 use self::planner::Planner;
-use super::node_template::NodeTemplate;
 use super::provisioning::{ReplacementWriter, Simulator};
 use crate::providers::drift::DriftProvider;
 use crate::runtime::{ErrorPolicy, Manager, SharedStore};
@@ -80,11 +79,11 @@ struct Controller {
     kind: String,
 }
 
-pub(super) fn register<T: NodeTemplate>(
+pub(super) fn register<P: DriftProvider>(
     manager: &mut Manager,
     client: Client,
-    templates: Api<T>,
-    provider: Arc<impl DriftProvider<Template = T>>,
+    templates: Api<P::Template>,
+    provider: Arc<P>,
     scheduler: impl Simulator + ReplacementWriter,
     activity: Activity,
 ) {
@@ -105,7 +104,7 @@ pub(super) fn register<T: NodeTemplate>(
         pod_api,
         activity,
         queue: HashMap::new(),
-        kind: T::kind(&()).into_owned(),
+        kind: P::Template::kind(&()).into_owned(),
     };
     manager.add(controller.run(planner));
 }
@@ -113,10 +112,7 @@ pub(super) fn register<T: NodeTemplate>(
 impl Controller {
     async fn run(
         mut self,
-        mut planner: Planner<
-            impl DriftProvider<Template: NodeTemplate>,
-            impl Simulator + ReplacementWriter,
-        >,
+        mut planner: Planner<impl DriftProvider, impl Simulator + ReplacementWriter>,
     ) {
         let mut waiting = Waiting::default();
         loop {
@@ -131,10 +127,7 @@ impl Controller {
     async fn scan(
         &mut self,
         waiting: &mut Waiting,
-        planner: &mut Planner<
-            impl DriftProvider<Template: NodeTemplate>,
-            impl Simulator + ReplacementWriter,
-        >,
+        planner: &mut Planner<impl DriftProvider, impl Simulator + ReplacementWriter>,
     ) -> Option<()> {
         let pools = self
             .pools

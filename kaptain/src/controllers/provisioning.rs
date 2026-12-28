@@ -38,7 +38,8 @@ pub(super) use self::relocation::{ReplacementWriter, Simulator};
 use self::selection::PlacementMode;
 use self::submission::Writer;
 use super::disruption::Activity;
-use super::instance_type::{CandidateResolver, InstanceCatalog};
+use super::instance_type::CandidateResolver;
+use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::{Manager, SharedStore};
 use crate::scheduling::{BatchMatches, Demand, Placement, Plan, PoolView};
 

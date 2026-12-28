@@ -30,11 +30,12 @@ use kube::{Api, Client, ResourceExt};
 use tokio::sync::mpsc;
 
 use super::conditions::{STATUS_TRUE, set_ready};
-use super::instance_type::{CandidateResolver, InstanceCatalog};
-use super::node_template::NodeTemplate;
+use super::instance_type::CandidateResolver;
 use super::register_with_templates;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
 use crate::model::instance_type::{CapacityType, HourlyPrice, InstanceType};
+use crate::providers::NodeTemplate;
+use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::{Manager, SharedStore, WatchedResource};
 
 // A different cluster-scoped kind exercises registration without a second cloud SDK.

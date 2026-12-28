@@ -40,14 +40,6 @@ const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
 const INSTANCE_PAGE_SIZE: u32 = 500;
 
-impl super::NodeTemplate for AWSNodeTemplate {
-    fn conditions(&self) -> &[Condition] {
-        self.status
-            .as_ref()
-            .map_or(&[], |status| &status.conditions)
-    }
-}
-
 struct Controller {
     template_api: Api<AWSNodeTemplate>,
     instance_api: Api<NodeInstance>,

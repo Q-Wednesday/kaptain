@@ -20,14 +20,14 @@ use kube::{Api, Resource};
 
 use crate::controllers::conditions::{READY, STATUS_TRUE, condition_status, has_condition};
 use crate::controllers::node_instance::still_drifted;
-use crate::controllers::node_template::NodeTemplate;
+use crate::providers::NodeTemplate;
 use crate::providers::drift::{DRIFTED, DriftProvider};
 
 pub(super) fn eligible(ni: &NodeInstance) -> bool {
     has_condition(ni, DRIFTED)
 }
 
-pub(super) async fn recheck<P: DriftProvider<Template: NodeTemplate>>(
+pub(super) async fn recheck<P: DriftProvider>(
     provider: &P,
     templates: &Api<P::Template>,
     pool: &NodePool,

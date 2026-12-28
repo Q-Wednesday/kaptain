@@ -26,8 +26,9 @@ use super::{
     Capacity, MATCH_CACHE_BYTES, PlacementMode, PodRequests, Provisioner, plan_nodes, selection,
     submission,
 };
-use crate::controllers::instance_type::{CandidateResolver, InstanceCatalog};
+use crate::controllers::instance_type::CandidateResolver;
 use crate::model::pod::bound;
+use crate::providers::catalog::InstanceCatalog;
 use crate::scheduling::{BatchMatches, PlannedNode, PoolView};
 
 pub(in crate::controllers) trait Simulator: Send + 'static {

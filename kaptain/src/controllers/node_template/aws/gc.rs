@@ -21,8 +21,9 @@ use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kube::ResourceExt;
 use kube::runtime::reflector::Store;
 
+use super::status::INSTANCE_PROFILE_READY;
 use super::{Controller, ReconcileError, template_uid};
-use crate::controllers::conditions::{INSTANCE_PROFILE_READY, STATUS_TRUE};
+use crate::controllers::conditions::STATUS_TRUE;
 use crate::providers::aws::{InstanceProfileError, profile_name};
 use crate::runtime::SharedStore;
 
