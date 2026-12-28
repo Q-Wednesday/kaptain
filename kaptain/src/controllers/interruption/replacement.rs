@@ -27,8 +27,10 @@ use serde_json::json;
 
 use super::Controller;
 use crate::controllers::conditions::{FAILED, RELEASED, ready_status};
+use crate::controllers::ops::{
+    ReplacementProgress, cordon_node, replacement_progress, versioned_patch,
+};
 use crate::controllers::provisioning::{ReplacementWriter, Simulator};
-use crate::controllers::{ReplacementProgress, cordon_node, replacement_progress, versioned_patch};
 use crate::model::node::{disrupting, interrupted, unschedulable};
 use crate::model::pod::{bound, movable};
 use crate::providers::catalog::InstanceCatalog;

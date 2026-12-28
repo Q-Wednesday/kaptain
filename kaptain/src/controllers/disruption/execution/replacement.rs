@@ -27,8 +27,8 @@ use super::super::planner::Planner;
 use super::super::{Controller, VALIDATION_DELAY, elapsed, history, strategy};
 use super::{Command, CommandState, marked, still_valid};
 use crate::controllers::conditions::{FAILED, RELEASED};
+use crate::controllers::ops::{ReplacementProgress, replacement_progress};
 use crate::controllers::provisioning::{ReplacementWriter, Simulator};
-use crate::controllers::{ReplacementProgress, replacement_progress};
 use crate::model::node::disrupting;
 use crate::providers::drift::{DRIFTED, DriftProvider};
 

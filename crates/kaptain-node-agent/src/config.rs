@@ -19,6 +19,7 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
+pub(crate) use kaptain_api::cloud::CloudProvider;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -27,14 +28,6 @@ use thiserror::Error;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Config {
     pub(crate) cloud_provider: CloudProvider,
-}
-
-/// Cloud metadata implementations supported by this binary.
-#[expect(clippy::upper_case_acronyms, reason = "preserve cloud acronym")]
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum CloudProvider {
-    AWS,
 }
 
 #[derive(Debug, Error)]

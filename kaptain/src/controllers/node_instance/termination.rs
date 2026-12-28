@@ -28,7 +28,7 @@ use serde_json::json;
 use tokio::time::timeout;
 
 use super::{Controller, Error, FINALIZER, LiveList};
-use crate::controllers::{cordon_node, patch_node};
+use crate::controllers::ops::{cordon_node, patch_node};
 use crate::model::pod::{completed, node_local};
 use crate::providers::instance::InstanceProvider;
 

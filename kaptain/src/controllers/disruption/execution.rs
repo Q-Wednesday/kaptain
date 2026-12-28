@@ -31,7 +31,7 @@ use serde_json::json;
 use super::candidate::{Snapshot, eligible_since, id};
 use super::planner::{Plan, Planner};
 use super::{Controller, REASON, Waiting, budget, history, strategy};
-use crate::controllers::patch_node;
+use crate::controllers::ops::patch_node;
 use crate::controllers::provisioning::{ReplacementWriter, Simulator};
 use crate::model::node::{disrupting, disruption_taints};
 use crate::providers::drift::DriftProvider;
