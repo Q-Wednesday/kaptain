@@ -18,17 +18,20 @@ use http::{Method, StatusCode};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty};
+use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty, Retiring};
+use kaptain_api::v1alpha1::node_pool::PoolLifecycle;
 use serde_json::Value;
 
 use super::super::tests::{
-    candidate, controller, destination, drift_waiting, drifted_worker, planner, pool, ready_pool,
-    second_worker, source, worker, workload,
+    candidate, controller, destination, drifted_worker, planner, pool, ready_pool, second_worker,
+    source, waiting_for, worker, workload,
 };
 use super::*;
 use crate::controllers::conditions::{FAILED, STATUS_TRUE, set_condition};
+use crate::controllers::nomination::NOMINATED_PODS;
 use crate::controllers::tests::synced;
 use crate::labels::LABEL_NODE_POOL;
+use crate::model::node::{retiring, retiring_taints};
 use crate::providers::aws::{AWSProvider, test_provider};
 use crate::providers::drift::DRIFTED;
 
@@ -94,25 +97,30 @@ async fn retire_in_one_scan_when_existing_nodes_fit_all_workloads() {
     assert_retired(ni, node, ready_pool(), Arc::new(provider), template, None).await;
 }
 
-#[tokio::test]
-async fn reserve_before_create_then_delete_only_the_source_after_revalidation() {
-    let (ni, node, provider, template) = source();
-    let live_template = template.clone();
-    let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
+fn rotation_controller(
+    ni: &NodeInstance,
+    node: Node,
+    pool: NodePool,
+    template: Option<AWSNodeTemplate>,
+) -> (Controller, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+    let source = node.clone();
+    let (tx, writes) = tokio::sync::mpsc::unbounded_channel();
     let mut c = controller(move |method, path, body| match (method, path) {
-        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => {
-            Ok(json!(live_template))
-        }
+        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => Ok(json!(
+            template
+                .as_ref()
+                .expect("only drift checks the live template")
+        )),
         (Method::GET, "/api/v1/pods") => Ok(json!({"items":[workload()]})),
         (Method::GET, "/apis/policy/v1/poddisruptionbudgets") => Ok(json!({"items":[]})),
         (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
-            let mut saved = json!(ready_pool());
+            let mut saved = json!(pool);
             saved["status"]["disruptions"] = body["status"]["disruptions"].clone();
             tx.send(saved.clone()).unwrap();
             Ok(saved)
         }
         (Method::PATCH, "/api/v1/nodes/node") => {
-            let mut marked = json!(worker().1);
+            let mut marked = json!(source);
             marked["spec"]["taints"] = body["spec"]["taints"].clone();
             marked["metadata"]["annotations"] = body["metadata"]["annotations"].clone();
             tx.send(marked.clone()).unwrap();
@@ -124,12 +132,19 @@ async fn reserve_before_create_then_delete_only_the_source_after_revalidation() 
         }
         other => panic!("unexpected request {other:?}"),
     });
-    c.pools = synced([ready_pool()]);
     c.nodes = synced([node]);
     c.pods = synced([workload()]);
     c.instances = synced([ni.clone()]);
+    (c, writes)
+}
+
+#[tokio::test]
+async fn reserve_before_create_then_delete_only_the_source_after_revalidation() {
+    let (ni, node, provider, template) = source();
+    let (mut c, mut writes) = rotation_controller(&ni, node, ready_pool(), Some(template.clone()));
+    c.pools = synced([ready_pool()]);
     let mut planner = planner(&c, provider, Some(template.clone()));
-    let mut waiting = drift_waiting(&ni);
+    let mut waiting = waiting_for(Drifted, &ni);
     c.scan(&mut waiting, &mut planner).await.unwrap();
     let pool: NodePool = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
     let marked: Node = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
@@ -223,7 +238,7 @@ async fn assert_retired(
     c.pods = synced([workload()]);
     c.instances = synced(std::iter::once(ni.clone()).chain(replacement));
     let mut planner = planner(&c, provider, None);
-    let mut waiting = drift_waiting(&ni);
+    let mut waiting = waiting_for(Drifted, &ni);
     c.scan(&mut waiting, &mut planner).await.unwrap();
     assert_eq!(
         deletes.try_recv().unwrap(),
@@ -293,17 +308,13 @@ async fn recovery_checks_the_owner_and_invalidates_the_delete_even_after_label_c
 #[tokio::test]
 async fn only_queued_rotations_wait_for_replacements_after_a_scan() {
     let (ni, node) = drifted_worker();
-    let node = marked_node(&node, DRIFTED);
     let (second, second_node) = second_worker(ni.clone(), node.clone());
-    let mut pool = ready_pool();
-    pool.spec.disruption_rules[0].node_budget = 2;
     let started = Time(Timestamp::now());
-    let record = |ni| DisruptionRecord {
+    let record = |ni, reason| DisruptionRecord {
         provider_id: id(ni).unwrap().into(),
-        reason: Drifted,
+        reason,
         started_at: started.clone(),
     };
-    pool.status.as_mut().unwrap().disruptions = vec![record(&ni), record(&second)];
     // A deleting instance in another pool must not block this reservation.
     let mut other = ready_pool();
     other.metadata.name = Some("other".into());
@@ -312,10 +323,21 @@ async fn only_queued_rotations_wait_for_replacements_after_a_scan() {
     draining.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
     draining.metadata.owner_references.as_mut().unwrap()[0].uid = "other".into();
     draining.status.as_mut().unwrap().provider_id = Some("example:///draining".into());
-    other.status.as_mut().unwrap().disruptions = vec![record(&draining)];
+    other.status.as_mut().unwrap().disruptions = vec![record(&draining, Drifted)];
     let provider = Arc::new(test_provider());
-    // A fresh controller knows only the budget history. It must not resume the old command.
-    for (queued, failed) in [(true, false), (true, true), (false, false)] {
+    for (reason, queued, failed) in [
+        (Drifted, true, false),
+        (Drifted, true, true),
+        (Drifted, false, false), // A restart loses the queued command.
+        (Retiring, true, false), // The pool is Active again.
+    ] {
+        let mut pool = ready_pool();
+        pool.spec.disruption_rules[0].node_budget = 2;
+        pool.spec.disruption_rules[0].reasons = vec![reason.into()];
+        pool.status.as_mut().unwrap().disruptions =
+            vec![record(&ni, reason), record(&second, reason)];
+        let node = marked_node(&node, strategy::marker(reason));
+        let second_node = marked_node(&second_node, strategy::marker(reason));
         let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
         let mut replacement = ni.clone();
         replacement.status = None;
@@ -334,8 +356,6 @@ async fn only_queued_rotations_wait_for_replacements_after_a_scan() {
         let nodes = [node.clone(), second_node.clone()];
         let source = ni.clone();
         let second = second.clone();
-        let second_node = second_node.clone();
-        let node = node.clone();
         let mut c = controller(move |method, path, patch| match (method, path) {
             (Method::GET, "/api/v1/nodes/node-b") => Ok(json!(second_node)),
             (Method::GET, "/api/v1/nodes/node") => Ok(json!(node)),
@@ -372,13 +392,14 @@ async fn only_queued_rotations_wait_for_replacements_after_a_scan() {
                 },
             );
         }
-        c.pools = synced([other.clone(), pool.clone()]);
+        c.pools = synced([other.clone(), pool]);
         c.instances = synced(instances);
         c.nodes = synced(nodes);
         let mut planner = planner(&c, provider.clone(), None);
         c.scan(&mut Waiting::default(), &mut planner).await.unwrap();
-        assert_eq!(c.queue.is_empty(), !queued || failed);
-        if !queued || failed {
+        let cancelled = !queued || failed || reason == Retiring;
+        assert_eq!(c.queue.is_empty(), cancelled);
+        if cancelled {
             assert!(writes.try_recv().unwrap().is_null());
             assert!(writes.try_recv().unwrap().is_null());
             assert_eq!(writes.try_recv().unwrap(), json!([]));
@@ -455,12 +476,112 @@ async fn interrupted_empty_reservation_is_refunded_before_drift_planning() {
         }
         other => panic!("unexpected request before the refund is observed: {other:?}"),
     });
-    let mut waiting = drift_waiting(&ni);
+    let mut waiting = waiting_for(Drifted, &ni);
     c.pools = synced([pool]);
     c.instances = synced([ni]);
     c.nodes = synced([node]);
     let mut planner = planner(&c, test_provider(), None);
     c.scan(&mut waiting, &mut planner).await.unwrap();
     assert_eq!(writes.try_recv().unwrap(), json!([recent]));
+    assert!(writes.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn retiring_taint_follows_lifecycle_even_with_disruption_disabled() {
+    let (ni, node) = worker();
+    let mut tainted = node.clone();
+    tainted.spec.as_mut().unwrap().taints = retiring_taints(&node, true);
+    for (lifecycle, current, expected) in [
+        (PoolLifecycle::Retiring, &node, &tainted),
+        (PoolLifecycle::Active, &tainted, &node),
+    ] {
+        let mut pool = pool();
+        pool.spec.lifecycle = lifecycle;
+        pool.spec.disruption_rules.clear();
+        let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
+        let mut c = controller(move |method, path, patch| {
+            assert_eq!((method, path), (Method::PATCH, "/api/v1/nodes/node"));
+            tx.send(patch["spec"]["taints"].clone()).unwrap();
+            Ok(json!(worker().1))
+        });
+        c.pools = synced([pool]);
+        c.nodes = synced([current.clone()]);
+        c.instances = synced([ni.clone()]);
+        let mut p = planner(&c, test_provider(), None);
+        c.scan(&mut Waiting::default(), &mut p).await.unwrap();
+        assert_eq!(
+            writes.try_recv().unwrap(),
+            json!(expected.spec.as_ref().unwrap().taints)
+        );
+    }
+}
+
+#[tokio::test]
+async fn retiring_pool_deletes_an_empty_node_under_the_retiring_budget() {
+    let (ni, mut node) = worker();
+    node.spec.as_mut().unwrap().taints = retiring_taints(&node, true);
+    let mut pool = pool();
+    pool.spec.lifecycle = PoolLifecycle::Retiring;
+    pool.spec.disruption_rules[0].reasons = vec![Retiring.into(), Empty.into()];
+    let marked = marked_node(&node, "Retiring");
+    let live_ni = ni.clone();
+    let saved = pool.clone();
+    let (tx, deletes) = tokio::sync::mpsc::unbounded_channel();
+    let mut c = controller(move |method, path, body| match (method, path) {
+        (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
+            assert_eq!(body["status"]["disruptions"][0]["reason"], "Retiring");
+            let mut updated = json!(saved);
+            updated["status"] = body["status"].clone();
+            Ok(updated)
+        }
+        (Method::PATCH, "/api/v1/nodes/node") => {
+            assert_eq!(body["metadata"]["annotations"][REASON], "Retiring");
+            Ok(json!(marked))
+        }
+        (Method::GET, "/api/v1/pods") => Ok(json!({"items":[]})),
+        (Method::GET, "/api/v1/nodes/node") => Ok(json!(marked)),
+        (Method::GET, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => Ok(json!(live_ni)),
+        (Method::GET, "/apis/kaptain.sh/v1alpha1/nodepools/workers") => Ok(json!(saved)),
+        (Method::DELETE, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => {
+            tx.send(()).unwrap();
+            Ok(json!(live_ni))
+        }
+        other => panic!("unexpected request {other:?}"),
+    });
+    let mut waiting = waiting_for(Retiring, &ni);
+    c.pools = synced([pool]);
+    c.instances = synced([ni]);
+    c.nodes = synced([node]);
+    let mut p = planner(&c, test_provider(), None);
+    c.scan(&mut waiting, &mut p).await.unwrap();
+    assert_eq!(deletes.len(), 1);
+}
+
+#[tokio::test]
+async fn retiring_rotation_launches_in_an_active_pool() {
+    let (ni, mut node, provider, template) = source();
+    node.spec.as_mut().unwrap().taints = retiring_taints(&node, true);
+    let mut old = pool();
+    old.spec.lifecycle = PoolLifecycle::Retiring;
+    old.spec.disruption_rules[0].reasons = vec![Retiring.into()];
+    let mut new = ready_pool();
+    new.metadata.name = Some("replacement-pool".into());
+    new.metadata.uid = Some("replacement-pool-uid".into());
+    let (mut c, mut writes) = rotation_controller(&ni, node, old.clone(), None);
+    c.pools = synced([old, new]);
+    let mut p = planner(&c, provider, Some(template));
+    c.scan(&mut waiting_for(Retiring, &ni), &mut p)
+        .await
+        .unwrap();
+    let saved: NodePool = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
+    let marked: Node = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
+    let created: NodeInstance = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
+    assert_eq!(history(&saved)[0].reason, Retiring);
+    assert!(c.queue.contains_key(&saved.uid().unwrap()));
+    assert!(retiring(&marked));
+    assert!(disrupting(&marked));
+    assert_eq!(marked.annotations()[REASON], "Retiring");
+    assert_eq!(created.labels()[LABEL_NODE_POOL], "replacement-pool");
+    assert_eq!(created.annotations()[NOMINATED_PODS], "default/api");
     assert!(writes.try_recv().is_err());
 }

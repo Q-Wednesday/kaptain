@@ -23,19 +23,19 @@ use kube::ResourceExt;
 use serde_json::json;
 
 use super::super::tests::{
-    controller, controller_with_uri, destination, drift_waiting, drifted_worker, planner, pool,
-    ready_pool, second_worker, source, workload,
+    controller, controller_with_uri, destination, drifted_worker, planner, pool, ready_pool,
+    second_worker, source, waiting_for, workload,
 };
 use super::super::workload::EvictionLimits;
 use super::super::{Activity, VALIDATION_DELAY, active_pools};
 use super::*;
 use crate::controllers::nomination::NOMINATED_PODS;
 use crate::controllers::tests::synced;
-use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::providers::aws::test_provider;
 
 #[test]
-fn only_active_delete_pools_can_reclaim_empty_nodes() {
+fn empty_reclamation_requires_a_rule_and_uncoordinated_deletion() {
     let enabled = |pool: &NodePool| Strategy::active(Empty, pool).is_some();
     let mut pool = pool();
     assert!(enabled(&pool));
@@ -64,7 +64,7 @@ async fn planning_a_drifted_source_only_reads_cluster_state() {
     c.pools = synced([ready_pool()]);
     c.nodes = synced([node.clone()]);
     c.pods = synced([workload()]);
-    let mut waiting = drift_waiting(&ni);
+    let mut waiting = waiting_for(Drifted, &ni);
     let pools = [Arc::new(ready_pool())];
     let nodes = [Arc::new(node)];
     let instances = [Arc::new(ni)];
@@ -104,7 +104,7 @@ async fn exhausted_budget_skips_pdb_lookup() {
     c.pools = synced([pool]);
     c.nodes = synced([node]);
     c.pods = synced([workload()]);
-    let mut waiting = drift_waiting(&ni);
+    let mut waiting = waiting_for(Drifted, &ni);
     c.instances = synced([ni]);
     let mut planner = planner(&c, test_provider(), None);
     c.scan(&mut waiting, &mut planner).await.unwrap();
@@ -211,7 +211,7 @@ fn always_allow_only_exempts_explicitly_unready_pods() {
 #[test]
 fn candidate_filter_allows_sequential_eviction_but_skips_blocked_nodes() {
     let (ni, node) = drifted_worker();
-    let mut waiting = drift_waiting(&ni);
+    let mut waiting = waiting_for(Drifted, &ni);
     let instances = [Arc::new(ni)];
     let nodes = [Arc::new(node)];
     let mut second = workload();
@@ -578,5 +578,34 @@ async fn cheaper_multi_node_binary_searches_largest_merge_and_rotates_past_block
     assert_eq!(
         planned.create[0].annotations()[NOMINATED_PODS],
         "default/api-b,default/api-c"
+    );
+}
+
+#[test]
+fn retiring_never_falls_back_to_regular_disruptions() {
+    let mut pool = ready_pool();
+    pool.spec.lifecycle = PoolLifecycle::Retiring;
+    pool.spec.disruption_rules[0].reasons = vec![Empty.into(), Cheaper.into(), Drifted.into()];
+    assert!(active_pools(&[Arc::new(pool)]).is_empty());
+}
+
+#[tokio::test]
+async fn retiring_pool_cannot_host_migrated_pods_even_before_taint_sync() {
+    let (_, _, provider, template) = source();
+    let mut pool = ready_pool();
+    pool.spec.lifecycle = PoolLifecycle::Retiring;
+    let mut other = destination("other");
+    other
+        .labels_mut()
+        .insert(LABEL_NODE_POOL.into(), pool.name_any());
+    let mut c = controller(|_, _, _| panic!("simulation must not write"));
+    c.pools = synced([pool]);
+    c.nodes = synced([other]);
+    let mut simulator = planner(&c, provider, Some(template)).scheduler;
+    assert!(
+        simulator
+            .simulate(&["node"], vec![workload()])
+            .await
+            .is_none()
     );
 }

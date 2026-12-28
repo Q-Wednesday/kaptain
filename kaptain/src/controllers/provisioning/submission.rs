@@ -32,8 +32,8 @@ pub(super) use self::writer::Pending;
 pub(super) use self::writer::{Writer, acknowledge};
 use super::{Provisioner, capacity, pod};
 use crate::controllers::NODE_POOL_SNAPSHOT;
-use crate::controllers::disruption::owned_by;
 use crate::controllers::instance_type::{PoolResources, active_pool};
+use crate::controllers::node_pool::owned_by;
 use crate::controllers::nomination::{self, NOMINATED_PODS};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::model::pod::bound;
@@ -88,7 +88,7 @@ impl Provisioner {
         let mut requests = Vec::new();
         for plan in plans {
             let pool = pools[plan.pool].pool;
-            if !pool_current(&self.pools, pool).await {
+            if !pool_current(&batch.pools, pool) {
                 continue;
             }
             let Some(nominations) =
@@ -132,14 +132,14 @@ impl Provisioner {
         let Some(mut batch) = Submission::new(self, &mut writer, &mut reservations).await else {
             return false;
         };
-        let (Ok(pools), Ok(pods)) = (self.pools.ready().await, self.pods.ready().await) else {
+        let Ok(pods) = self.pods.ready().await else {
             return false;
         };
         for request in &requests {
             let Some(name) = request.labels().get(LABEL_NODE_POOL) else {
                 return false;
             };
-            let Some(pool) = pools.get(&ObjectRef::new(name)) else {
+            let Some(pool) = batch.pools.get(&ObjectRef::new(name)) else {
                 return false;
             };
             if !active_pool::<T>(&pool)
@@ -166,6 +166,7 @@ impl Provisioner {
 }
 
 struct Submission {
+    pools: Store<NodePool>,
     nodes: Store<Node>,
     instances: Store<NodeInstance>,
     node_changes: Changes<Node>,
@@ -183,12 +184,14 @@ impl Submission {
     ) -> Option<Self> {
         let node_changes = provisioner.nodes.changes();
         let instance_changes = provisioner.instances.changes();
+        let pools = provisioner.pools.ready().await.ok()?.clone();
         let nodes = provisioner.nodes.ready().await.ok()?.clone();
         let instances = provisioner.instances.ready().await.ok()?.clone();
         let snapshot = nodes.state();
         let machines = writer.with_pending(instances.state());
         let usage = capacity::pool_usage(&snapshot, &machines, reservations).await;
         let mut batch = Self {
+            pools,
             nodes,
             instances,
             node_changes,
@@ -234,7 +237,7 @@ impl Submission {
     }
 
     fn index(&mut self, instance: &NodeInstance, now: Timestamp) {
-        let Some(expiry) = nomination::active_until(instance, now) else {
+        let Some(expiry) = nomination::reservation_until(instance, &self.pools, now) else {
             return;
         };
         for pod in nomination::nominated_pods(instance) {
@@ -245,8 +248,8 @@ impl Submission {
     }
 }
 
-async fn pool_current(store: &SharedStore<NodePool>, planned: &NodePool) -> bool {
-    let Ok(Some(current)) = store.get(&ObjectRef::from_obj(planned)).await else {
+fn pool_current(store: &Store<NodePool>, planned: &NodePool) -> bool {
+    let Some(current) = store.get(&ObjectRef::from_obj(planned)) else {
         return false;
     };
     current.metadata.resource_version == planned.metadata.resource_version

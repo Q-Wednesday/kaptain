@@ -29,6 +29,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Controller, Error};
 use crate::controllers::NODE_POOL_SNAPSHOT;
+use crate::controllers::node_pool::controller_owner;
 use crate::controllers::ops::{patch_node, versioned_patch};
 use crate::labels::is_custom_node_key;
 use crate::providers::instance::InstanceProvider;
@@ -38,10 +39,7 @@ pub(super) fn resolve_pool(
     ni: &NodeInstance,
     pools: &SharedStore<NodePool>,
 ) -> Option<Arc<NodePool>> {
-    let owner = ni
-        .owner_references()
-        .iter()
-        .find(|r| r.controller == Some(true))?;
+    let owner = controller_owner(ni)?;
     let key = ObjectRef::from_owner_ref(None, owner, ())?;
     // Drift must not delay the first Ready update while the pool cache is syncing.
     let store = pools.ready().now_or_never()?.ok()?;

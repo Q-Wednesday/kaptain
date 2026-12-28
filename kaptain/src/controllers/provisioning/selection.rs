@@ -19,23 +19,20 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodeInstance;
-use kube::runtime::reflector::ObjectRef;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kube::runtime::reflector::{ObjectRef, Store};
 
 use super::pod;
-use crate::controllers::nomination::{active_until, nominated_pods};
+use crate::controllers::nomination::{nominated_pods, reservation_until};
 
-#[derive(Default)]
 pub(super) enum PlacementMode<'a> {
-    #[default]
     Provision,
-    Relocate {
-        sources: &'a [&'a str],
-    },
+    Relocate { sources: &'a [&'a str] },
 }
 
-#[derive(Default)]
 pub(super) struct Selection<'a> {
+    pub(super) pools: &'a Store<NodePool>,
+    pub(super) now: Timestamp,
     pub(super) mode: PlacementMode<'a>,
     pub(super) pending: Vec<&'a Pod>,
     pub(super) nominated: usize,
@@ -68,10 +65,11 @@ impl Selection<'_> {
 pub(super) fn select<'a>(
     pods: &'a [Arc<Pod>],
     instances: &'a [Arc<NodeInstance>],
+    pools: &'a Store<NodePool>,
     batch: Vec<ObjectRef<Pod>>,
     now: Timestamp,
 ) -> Selection<'a> {
-    let mut result = reservations(instances, now);
+    let mut result = reservations(instances, pools, now);
     result.pods = pods;
     let unbound: HashMap<_, _> = pods
         .iter()
@@ -101,11 +99,23 @@ pub(super) fn select<'a>(
     result
 }
 
-pub(super) fn reservations(instances: &[Arc<NodeInstance>], now: Timestamp) -> Selection<'_> {
-    let mut result = Selection::default();
+pub(super) fn reservations<'a>(
+    instances: &'a [Arc<NodeInstance>],
+    pools: &'a Store<NodePool>,
+    now: Timestamp,
+) -> Selection<'a> {
+    let mut result = Selection {
+        pools,
+        now,
+        mode: PlacementMode::Provision,
+        pending: Vec::new(),
+        nominated: 0,
+        pods: &[],
+        reservations: HashMap::new(),
+    };
     for instance in instances
         .iter()
-        .filter(|instance| active_until(instance, now).is_some())
+        .filter(|instance| reservation_until(instance, pools, now).is_some())
     {
         let Some(name) = instance.metadata.name.as_deref() else {
             continue;

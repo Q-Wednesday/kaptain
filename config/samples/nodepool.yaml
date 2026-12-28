@@ -49,4 +49,10 @@ spec:
       schedule: "0 0 * * *"
       duration: 8h
       timeZone: Asia/Shanghai
+    # Retiring or All authorizes retirement of both empty and busy nodes.
+    # - reasons: [Retiring]
+    #   nodeBudget: 1
+    #   window: 10m
+  # Retiring stops provisioning and applies kaptain.sh/retiring:NoSchedule.
+  # Empty, Cheaper and Drifted apply only to Active pools.
   lifecycle: Active

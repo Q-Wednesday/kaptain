@@ -40,7 +40,8 @@ use crate::providers::drift::{DRIFTED, DriftProvider};
 
 const MAX_CHEAPER_SIMULATIONS: usize = 8;
 
-pub(super) const ORDER: [DisruptionReason; 3] = [
+pub(super) const ORDER: [DisruptionReason; 4] = [
+    DisruptionReason::Retiring,
     DisruptionReason::Drifted,
     DisruptionReason::Empty,
     DisruptionReason::Cheaper,
@@ -50,6 +51,7 @@ pub(super) fn marker(reason: DisruptionReason) -> &'static str {
     match reason {
         DisruptionReason::Drifted => DRIFTED,
         DisruptionReason::Empty => "Empty",
+        DisruptionReason::Retiring => "Retiring",
         DisruptionReason::Cheaper => "Cheaper",
     }
 }
@@ -67,6 +69,7 @@ fn pool_ready(pool: &NodePool) -> bool {
 pub(super) enum Strategy {
     Drifted,
     Empty(Duration),
+    Retiring,
     Cheaper(Duration),
 }
 
@@ -74,7 +77,6 @@ impl Strategy {
     pub(super) fn active(reason: DisruptionReason, pool: &NodePool) -> Option<Self> {
         let spec = &pool.spec;
         if pool.metadata.deletion_timestamp.is_some()
-            || !matches!(spec.lifecycle, PoolLifecycle::Active)
             || spec.coordinated_disruption
             || !duration(&spec.reuse_ttl)?.is_zero()
             || !spec
@@ -84,7 +86,12 @@ impl Strategy {
         {
             return None;
         }
+        // A closed retirement window must never fall through to a routine disruption.
+        if spec.lifecycle == PoolLifecycle::Retiring {
+            return (reason == DisruptionReason::Retiring).then_some(Self::Retiring);
+        }
         match reason {
+            DisruptionReason::Retiring => None,
             DisruptionReason::Drifted => pool_ready(pool).then_some(Self::Drifted),
             DisruptionReason::Empty => Some(Self::Empty(duration(&spec.consolidate_after)?)),
             DisruptionReason::Cheaper => {
@@ -97,6 +104,7 @@ impl Strategy {
         match self {
             Self::Drifted => DisruptionReason::Drifted,
             Self::Empty(_) => DisruptionReason::Empty,
+            Self::Retiring => DisruptionReason::Retiring,
             Self::Cheaper(_) => DisruptionReason::Cheaper,
         }
     }
@@ -104,7 +112,7 @@ impl Strategy {
     pub(super) fn still_eligible(&self, ni: &NodeInstance) -> bool {
         match self {
             Self::Drifted => drifted::eligible(ni),
-            Self::Empty(_) | Self::Cheaper(_) => true,
+            Self::Empty(_) | Self::Retiring | Self::Cheaper(_) => true,
         }
     }
 
@@ -112,6 +120,7 @@ impl Strategy {
         match self {
             Self::Drifted => self.still_eligible(candidate.ni),
             Self::Empty(delay) => !candidate.busy && elapsed(candidate.last_activity, now, *delay),
+            Self::Retiring => true,
             Self::Cheaper(delay) => elapsed(candidate.last_activity, now, *delay),
         }
     }
@@ -127,7 +136,7 @@ pub(super) async fn plan<'a>(
 ) -> Result<Plans<'a>, kube::Error> {
     match reason {
         DisruptionReason::Empty => Ok(empty::plan(pools, candidates)),
-        DisruptionReason::Drifted | DisruptionReason::Cheaper => {
+        DisruptionReason::Drifted | DisruptionReason::Retiring | DisruptionReason::Cheaper => {
             plan_replacements(planner, controller, pools, snapshot, candidates, reason).await
         }
     }
@@ -222,7 +231,7 @@ pub(super) async fn recheck<P: DriftProvider>(
 ) -> Result<bool, kube::Error> {
     match reason {
         DisruptionReason::Empty => Ok(false),
-        DisruptionReason::Cheaper => Ok(true),
+        DisruptionReason::Retiring | DisruptionReason::Cheaper => Ok(true),
         DisruptionReason::Drifted => drifted::recheck(provider, templates, pool, sources).await,
     }
 }

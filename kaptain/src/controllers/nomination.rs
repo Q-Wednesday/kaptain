@@ -15,14 +15,16 @@
 //! Lifetime of a Pod reservation shared by provisioning and instance reconciliation.
 
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::PowerState;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
+use kube::runtime::reflector::Store;
 
 use super::conditions::{
     FAILED, INITIALIZED, LAUNCHED, READY, REGISTERED, RELEASED, has_condition, true_since,
 };
 use super::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS};
+use super::node_pool::in_retiring_pool;
 
 pub(super) const FINALIZER: &str = "kaptain.sh/nodeinstance";
 pub(super) const ATTEMPT: &str = "kaptain.sh/launch-attempt";
@@ -47,6 +49,15 @@ pub(super) fn deadline(instance: &NodeInstance) -> i64 {
         .map_or(i64::MAX, |time| {
             time.0.as_second() + NOMINATION_TIMEOUT_SECONDS
         })
+}
+
+// A retiring machine still consumes quota, but cannot serve a pending Pod.
+pub(super) fn reservation_until(
+    instance: &NodeInstance,
+    pools: &Store<NodePool>,
+    now: Timestamp,
+) -> Option<i64> {
+    active_until(instance, now).filter(|_| !in_retiring_pool(pools, Some(instance), None))
 }
 
 pub(super) fn active_until(instance: &NodeInstance, now: Timestamp) -> Option<i64> {

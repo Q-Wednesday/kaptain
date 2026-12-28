@@ -26,45 +26,63 @@ pub(crate) const TAINT_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/u
 pub(crate) const TAINT_UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
 pub(crate) const TAINT_UNREGISTERED: &str = "kaptain.sh/unregistered";
 const TAINT_DISRUPTING: &str = "kaptain.sh/disrupting";
+const TAINT_RETIRING: &str = "kaptain.sh/retiring";
 
-fn disruption_taint(t: &Taint) -> bool {
-    t.key == TAINT_DISRUPTING && t.effect == NO_SCHEDULE
+fn no_schedule_taint(key: &str) -> impl Fn(&Taint) -> bool + '_ {
+    move |t| t.key == key && t.effect == NO_SCHEDULE
 }
 
-pub(crate) fn disruption_taints(node: &Node, enable: bool) -> Vec<Taint> {
-    let mut taints = node
-        .spec
+fn taints(node: &Node) -> &[Taint] {
+    node.spec
         .as_ref()
-        .and_then(|s| s.taints.clone())
-        .unwrap_or_default();
-    if !enable {
-        taints
-            .retain(|t| !disruption_taint(t) || t.value.as_deref().is_some_and(|v| !v.is_empty()));
-    } else if !taints.iter().any(disruption_taint) {
-        taints.push(Taint {
-            key: TAINT_DISRUPTING.into(),
+        .and_then(|s| s.taints.as_deref())
+        .unwrap_or_default()
+}
+
+fn updated_taints(current: &[Taint], key: &str, enable: bool) -> Option<Vec<Taint>> {
+    let matches = no_schedule_taint(key);
+    if enable {
+        if current.iter().any(matches) {
+            return None;
+        }
+        let mut updated = current.to_vec();
+        updated.push(Taint {
+            key: key.into(),
             effect: NO_SCHEDULE.into(),
             ..Default::default()
         });
+        return Some(updated);
     }
-    taints
+    // Only empty-valued taints belong to the controller.
+    let index = current
+        .iter()
+        .position(|t| matches(t) && t.value.as_deref().is_none_or(str::is_empty))?;
+    let mut updated = current.to_vec();
+    updated.remove(index);
+    Some(updated)
 }
 
-fn has_taint(node: &Node, predicate: impl Fn(&Taint) -> bool) -> bool {
-    node.spec
-        .as_ref()
-        .and_then(|s| s.taints.as_ref())
-        .is_some_and(|taints| taints.iter().any(predicate))
+pub(crate) fn disruption_taints(node: &Node, enable: bool) -> Vec<Taint> {
+    let current = taints(node);
+    updated_taints(current, TAINT_DISRUPTING, enable).unwrap_or_else(|| current.to_vec())
+}
+
+pub(crate) fn retiring_taints(node: &Node, enable: bool) -> Option<Vec<Taint>> {
+    updated_taints(taints(node), TAINT_RETIRING, enable)
 }
 
 pub(crate) fn disrupting(node: &Node) -> bool {
-    has_taint(node, disruption_taint)
+    taints(node).iter().any(no_schedule_taint(TAINT_DISRUPTING))
+}
+
+pub(crate) fn retiring(node: &Node) -> bool {
+    taints(node).iter().any(no_schedule_taint(TAINT_RETIRING))
 }
 
 pub(crate) fn unregistered(node: &Node) -> bool {
-    has_taint(node, |t| {
-        t.key == TAINT_UNREGISTERED && t.effect == NO_EXECUTE
-    })
+    taints(node)
+        .iter()
+        .any(|t| t.key == TAINT_UNREGISTERED && t.effect == NO_EXECUTE)
 }
 
 pub(crate) fn unschedulable(node: &Node) -> bool {

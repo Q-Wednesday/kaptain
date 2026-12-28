@@ -17,13 +17,15 @@
 use std::collections::HashSet;
 
 use k8s_openapi::api::core::v1::Node;
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::{Patch, PatchParams};
 use kube::{Api, ResourceExt};
 use serde_json::{Value, json};
 
+use super::node_pool::in_retiring_pool;
 use super::{conditions, disruption};
 use crate::model::node::{disrupting, disruption_taints, unschedulable};
+use crate::runtime::SharedStore;
 
 // Reject concurrent changes to metadata used to build the patch.
 pub(super) fn versioned_patch(
@@ -75,11 +77,15 @@ pub(super) enum ReplacementProgress {
 pub(super) async fn replacement_progress(
     instance_api: &Api<NodeInstance>,
     node_api: &Api<Node>,
+    pools: &SharedStore<NodePool>,
     activity: &disruption::Activity,
     names: &[impl AsRef<str>],
     failed_conditions: &[&str],
     destination_ok: impl Fn(&NodeInstance, &Node) -> bool,
 ) -> Result<ReplacementProgress, kube::Error> {
+    let Ok(pools) = pools.ready().await else {
+        return Ok(ReplacementProgress::Waiting);
+    };
     let mut progress = ReplacementProgress::Ready;
     let mut destinations = HashSet::new();
     for name in names {
@@ -103,7 +109,7 @@ pub(super) async fn replacement_progress(
         let Some(node) = node_api.get_opt(node_name).await? else {
             return Ok(ReplacementProgress::Failed);
         };
-        if !destination_ok(&ni, &node) {
+        if in_retiring_pool(pools, Some(&ni), Some(&node)) || !destination_ok(&ni, &node) {
             return Ok(ReplacementProgress::Failed);
         }
         destinations.insert(node_name.to_owned());

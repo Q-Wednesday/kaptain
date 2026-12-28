@@ -337,6 +337,7 @@ fn make_controller(
         scheduler: Mutex::new(scheduler),
         activity: Activity::default(),
         instances: synced(instances),
+        pools: synced([]),
         node_api: Api::all(client.clone()),
         instance_api: Api::all(client.clone()),
         pod_api: Api::all(client),

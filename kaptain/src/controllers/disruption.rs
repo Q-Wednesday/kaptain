@@ -22,7 +22,7 @@ mod planner;
 mod strategy;
 mod workload;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ use futures_util::{StreamExt, stream};
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::node_pool::DisruptionRecord;
+use kaptain_api::v1alpha1::node_pool::{DisruptionRecord, PoolLifecycle};
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::{Patch, PatchParams};
 use kube::{Api, Client, Resource, ResourceExt};
@@ -38,10 +38,11 @@ use serde_json::json;
 use tokio::time::sleep;
 
 pub(super) use self::activity::Activity;
-pub(super) use self::candidate::owned_by;
 use self::candidate::{Candidate, Snapshot, Waiting, active_pools};
 use self::planner::Planner;
+use super::ops::patch_node;
 use super::provisioning::{ReplacementWriter, Simulator};
+use crate::model::node::{retiring, retiring_taints};
 use crate::providers::drift::DriftProvider;
 use crate::runtime::{ErrorPolicy, Manager, SharedStore};
 
@@ -138,14 +139,20 @@ impl Controller {
         let active = active_pools(&pools);
         let nodes = self.nodes.ready().await.ok()?.state();
         self.activity.prune(&nodes, Timestamp::now());
+        let has_retiring = pools
+            .iter()
+            .any(|pool| pool.spec.lifecycle == PoolLifecycle::Retiring)
+            || nodes.iter().any(|node| retiring(node));
+        let has_marks = nodes
+            .iter()
+            .any(|node| node.annotations().contains_key(REASON));
         let pods = if active.is_empty() {
             *waiting = Waiting::default();
-            // Disabled pools may still have interrupted reservations to recover.
+            // Disabled pools may still have interrupted reservations or retiring taints to reconcile.
             if self.queue.is_empty()
+                && !has_retiring
                 && pools.iter().all(|pool| history(pool).is_empty())
-                && !nodes
-                    .iter()
-                    .any(|node| node.annotations().contains_key(REASON))
+                && !has_marks
             {
                 return Some(());
             }
@@ -155,13 +162,21 @@ impl Controller {
         };
         let instances = self.instances.ready().await.ok()?.state();
         let snapshot = Snapshot::new(&instances, &nodes, &pods);
-        self.clear_orphan_marks(&pools, &nodes, &snapshot).await;
+        if has_marks {
+            self.clear_orphan_marks(&pools, &snapshot).await;
+        }
+        let retiring_patched = if has_retiring {
+            self.sync_retiring_taints(&pools, &snapshot).await
+        } else {
+            HashSet::new()
+        };
         let mut selection = snapshot.select(&active, &self.activity, waiting, Timestamp::now());
         self.sync_activity(std::mem::take(&mut selection.updates))
             .await;
         let mut changed = self
             .process_queue(planner, &pools, &snapshot, &mut selection)
             .await;
+        changed.extend(retiring_patched);
         for reason in strategy::ORDER {
             let mut candidates = selection.take(reason);
             candidates.retain(|pool, _| !changed.contains(*pool));
@@ -199,6 +214,39 @@ impl Controller {
             }
         }
         Some(())
+    }
+
+    async fn sync_retiring_taints(
+        &self,
+        pools: &[Arc<NodePool>],
+        snapshot: &Snapshot<'_>,
+    ) -> HashSet<String> {
+        let mut changed = HashSet::new();
+        let updates: Vec<_> = snapshot
+            .managed_nodes(pools)
+            .filter_map(|(pool, _, node)| {
+                if pool.metadata.deletion_timestamp.is_some() {
+                    return None;
+                }
+                let taints = retiring_taints(node, pool.spec.lifecycle == PoolLifecycle::Retiring)?;
+                // Defer planning until the next snapshot, including failed patches.
+                changed.insert(pool.name_any());
+                Some((node, taints))
+            })
+            .collect();
+        stream::iter(updates)
+            .for_each_concurrent(MAX_STATUS_UPDATES, |(node, taints)| async move {
+                let patch = json!({"spec": {"taints": taints}});
+                if let Err(error) = patch_node(&self.node_api, node, patch).await {
+                    if error.is_conflict() {
+                        tracing::debug!(node = node.name_any(), "Node changed while updating retiring taint");
+                    } else {
+                        tracing::warn!(node = node.name_any(), %error, "Failed to update Node retiring taint");
+                    }
+                }
+            })
+            .await;
+        changed
     }
 
     async fn sync_activity(&self, updates: Vec<(&NodeInstance, Timestamp)>) {
