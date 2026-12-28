@@ -14,6 +14,7 @@
 
 //! Versioned Kubernetes APIs and CRD schemas for KAPTAIN, without cloud SDK dependencies.
 
+pub mod cloud;
 pub mod cpu;
 pub mod interruption;
 pub mod v1alpha1;

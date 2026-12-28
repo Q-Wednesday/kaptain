@@ -28,7 +28,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Controller, Error};
-use crate::controllers::{NODE_POOL_SNAPSHOT, patch_node, versioned_patch};
+use crate::controllers::NODE_POOL_SNAPSHOT;
+use crate::controllers::ops::{patch_node, versioned_patch};
 use crate::labels::is_custom_node_key;
 use crate::providers::instance::InstanceProvider;
 use crate::runtime::SharedStore;

@@ -21,6 +21,8 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
+pub use kaptain_api::cloud::CloudProvider;
+
 /// Deployment-wide settings loaded from the mounted ConfigMap.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -80,13 +82,6 @@ impl Default for LeaderElectionConfig {
             retry_period: Duration::from_secs(2).into(),
         }
     }
-}
-
-/// Cloud implementations supported by this binary.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum CloudProvider {
-    AWS,
 }
 
 #[derive(Debug, Error)]

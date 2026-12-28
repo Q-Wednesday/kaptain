@@ -38,7 +38,7 @@ use crate::controllers::conditions::{
 use crate::controllers::defaults::{
     DRIFT_REFRESH_INTERVAL, INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS,
 };
-use crate::controllers::patch_node;
+use crate::controllers::ops::patch_node;
 use crate::labels::{
     LABEL_CAPACITY_TYPE, LABEL_INITIALIZED, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_REGISTERED,
     LABEL_ZONE,

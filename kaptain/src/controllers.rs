@@ -24,20 +24,15 @@ mod node_instance;
 mod node_pool;
 mod node_template;
 mod nomination;
+mod ops;
 mod provisioning;
 
-use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::Node;
-use kaptain_api::v1alpha1::NodeInstance;
-use kube::api::{Patch, PatchParams};
-use kube::{Api, Client, ResourceExt};
-use serde_json::{Value, json};
+use kube::{Api, Client};
 
 use crate::config::InterruptionStrategy;
-use crate::model::node::{disrupting, disruption_taints, unschedulable};
 use crate::providers::NodeTemplate;
 use crate::providers::aws::AWSProvider;
 use crate::providers::catalog::InstanceCatalog;
@@ -140,88 +135,6 @@ fn register_with_templates<
         interruption_strategy,
     );
     node_pool::register(manager, kube_client, template_api);
-}
-
-// Reject concurrent changes to metadata used to build the patch.
-fn versioned_patch(resource: &impl ResourceExt, mut patch: Value) -> Result<Value, kube::Error> {
-    let version = resource.resource_version().ok_or_else(|| {
-        kube::Error::BuildRequest(kube::core::request::Error::Validation(
-            "missing resourceVersion".into(),
-        ))
-    })?;
-    patch["metadata"]["resourceVersion"] = version.into();
-    Ok(patch)
-}
-
-async fn patch_node(api: &Api<Node>, node: &Node, changes: Value) -> Result<(), kube::Error> {
-    let patch = Patch::Merge(versioned_patch(node, changes)?);
-    api.patch(&node.name_any(), &PatchParams::default(), &patch)
-        .await?;
-    Ok(())
-}
-
-/// Mark a Node unschedulable with the disruption taint. Returns `true` when patched.
-async fn cordon_node(api: &Api<Node>, node: &Node) -> Result<bool, kube::Error> {
-    if disrupting(node) && unschedulable(node) {
-        return Ok(false);
-    }
-    let taints = disruption_taints(node, true);
-    patch_node(
-        api,
-        node,
-        json!({"spec": {"unschedulable": true, "taints": taints}}),
-    )
-    .await?;
-    Ok(true)
-}
-
-enum ReplacementProgress {
-    Waiting,
-    Ready,
-    Failed,
-}
-
-/// Check replacement NodeInstances and nominate any Ready destinations.
-async fn replacement_progress(
-    instance_api: &Api<NodeInstance>,
-    node_api: &Api<Node>,
-    activity: &disruption::Activity,
-    names: &[impl AsRef<str>],
-    failed_conditions: &[&str],
-    destination_ok: impl Fn(&NodeInstance, &Node) -> bool,
-) -> Result<ReplacementProgress, kube::Error> {
-    let mut progress = ReplacementProgress::Ready;
-    let mut destinations = HashSet::new();
-    for name in names {
-        let Some(ni) = instance_api.get_opt(name.as_ref()).await? else {
-            return Ok(ReplacementProgress::Failed);
-        };
-        if ni.metadata.deletion_timestamp.is_some()
-            || failed_conditions
-                .iter()
-                .any(|kind| conditions::has_condition(&ni, kind))
-        {
-            return Ok(ReplacementProgress::Failed);
-        }
-        if !conditions::has_condition(&ni, conditions::READY) {
-            progress = ReplacementProgress::Waiting;
-            continue;
-        }
-        let Some(node_name) = ni.status.as_ref().and_then(|s| s.node_name.as_deref()) else {
-            return Ok(ReplacementProgress::Failed);
-        };
-        let Some(node) = node_api.get_opt(node_name).await? else {
-            return Ok(ReplacementProgress::Failed);
-        };
-        if !destination_ok(&ni, &node) {
-            return Ok(ReplacementProgress::Failed);
-        }
-        destinations.insert(node_name.to_owned());
-    }
-    if !destinations.is_empty() {
-        activity.nominate(destinations);
-    }
-    Ok(progress)
 }
 
 #[cfg(test)]

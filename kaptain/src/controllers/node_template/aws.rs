@@ -23,10 +23,10 @@ use std::time::Duration;
 use http::StatusCode;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
-use kube::api::{ListParams, PostParams};
+use kube::api::PostParams;
 use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
-use kube::{Api, Client, Resource, ResourceExt};
+use kube::{Api, Client, ResourceExt};
 use thiserror::Error;
 
 use self::status::{DEPENDENCIES, template_status};
@@ -38,7 +38,6 @@ use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, Manager, RETRY_INTERV
 
 const FINALIZER: &str = "kaptain.sh/awsnodetemplate";
 const PROFILE_GC_INTERVAL: Duration = Duration::from_secs(3 * 60);
-const INSTANCE_PAGE_SIZE: u32 = 500;
 
 struct Controller {
     template_api: Api<AWSNodeTemplate>,
@@ -250,21 +249,10 @@ async fn finalize(
 async fn ensure_unreferenced(api: &Api<NodeInstance>, name: &str) -> Result<(), ReconcileError> {
     // Check Kubernetes before touching IAM. A new or terminating NodeInstance
     // can still need the template even when no EC2 association is visible.
-    let kind = AWSNodeTemplate::kind(&());
-    let mut params = ListParams::default().limit(INSTANCE_PAGE_SIZE);
-    loop {
-        let page = api.list(&params).await?;
-        if page.items.iter().any(|instance| {
-            let reference = &instance.spec.template_ref;
-            reference.kind == kind && reference.name == name
-        }) {
-            return Err(ReconcileError::TemplateInUse);
-        }
-        params.continue_token = page.metadata.continue_.filter(|token| !token.is_empty());
-        if params.continue_token.is_none() {
-            return Ok(());
-        }
+    if super::is_referenced::<AWSNodeTemplate>(api, name).await? {
+        return Err(ReconcileError::TemplateInUse);
     }
+    Ok(())
 }
 
 #[cfg(test)]
