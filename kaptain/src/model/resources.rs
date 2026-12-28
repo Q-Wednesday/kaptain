@@ -20,6 +20,7 @@ use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
 use k8s_openapi::api::core::v1::{Container, PodSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_quantity::Quantity as Amount;
+use kaptain_api::cpu::CpuRatio;
 use thiserror::Error;
 
 use super::Eligibility;
@@ -37,22 +38,25 @@ pub(crate) type ResourceList = BTreeMap<String, Quantity>;
 pub(crate) type Allocatable = BTreeMap<String, i64>;
 
 /// Use the same decimal multiplier for the node agent and the planner.
-pub(crate) fn normalized_cpu(raw: i64, measured: f64, baseline: f64) -> Option<(i64, BigDecimal)> {
+pub(crate) fn normalized_cpu(raw: i64, measured: f64, baseline: f64) -> Option<(i64, CpuRatio)> {
     let decimal = |score: f64| score.to_string().parse::<BigDecimal>().ok();
-    if baseline <= 0.0 {
+    if measured <= 0.0 || baseline <= 0.0 {
         return None;
     }
     // Round repeating ratios up at the last decimal so 3000m * (1/3) stays 1000m.
     let ratio = (decimal(measured)? / decimal(baseline)?)
         .with_scale_round(30, RoundingMode::Up)
-        .normalized();
+        .normalized()
+        .to_plain_string()
+        .parse::<CpuRatio>()
+        .ok()?;
     let cpu = scale_cpu(raw, &ratio)?;
     (cpu > 0).then_some((cpu, ratio))
 }
 
 /// Both provisioning and Node admission round down to whole millicores.
-pub(crate) fn scale_cpu(raw: i64, ratio: &BigDecimal) -> Option<i64> {
-    (BigDecimal::from(raw) * ratio).to_i64()
+pub(crate) fn scale_cpu(raw: i64, ratio: &CpuRatio) -> Option<i64> {
+    (BigDecimal::from(raw) * ratio.as_decimal()).to_i64()
 }
 
 pub(crate) fn resource_list(values: Allocatable) -> ResourceList {

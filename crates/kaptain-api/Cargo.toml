@@ -9,6 +9,7 @@ description = "Kubernetes custom resources and CRD generation for KAPTAIN"
 publish = false
 
 [dependencies]
+bigdecimal = "0.4"
 k8s-openapi = { workspace = true, features = ["schemars"] }
 kube = { workspace = true, features = ["derive"] }
 schemars = "1.0"

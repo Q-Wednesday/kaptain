@@ -15,9 +15,9 @@
 //! Node identity and taints shared by scheduling, bootstrap and registration.
 
 use k8s_openapi::api::core::v1::{Node, Taint};
+pub(crate) use kaptain_api::cpu::CPU_NORMALIZATION_RATIO;
 pub(crate) use kaptain_api::v1alpha1::common::{NO_EXECUTE, NO_SCHEDULE};
 
-pub(crate) const CPU_NORMALIZATION_RATIO: &str = "kaptain.sh/cpu-normalization-ratio";
 pub(crate) const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 pub(crate) const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 pub(crate) const TAINT_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/uninitialized";

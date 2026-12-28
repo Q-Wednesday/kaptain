@@ -2059,6 +2059,7 @@ dependencies = [
 name = "kaptain-api"
 version = "0.1.0"
 dependencies = [
+ "bigdecimal",
  "jsonschema",
  "k8s-openapi",
  "kube",
@@ -2073,6 +2074,7 @@ name = "kaptain-node-agent"
 version = "0.1.0"
 dependencies = [
  "aws-config",
+ "bigdecimal",
  "clap",
  "http",
  "http-body-util",

@@ -20,8 +20,34 @@ fn normalized_cpu_rounds_down_after_scaling() {
     assert_eq!((cpu, ratio.to_plain_string()), (2002, "1.001".into()));
     assert_eq!(normalized_cpu(1000, 1.0, 1.5).unwrap().0, 666);
     assert_eq!(normalized_cpu(3000, 1.0, 3.0).unwrap().0, 1000);
+}
+
+#[test]
+fn allocatable_uses_the_ratio_published_for_the_node_agent() {
+    // Match the published decimals used in the node agent's quota tests.
+    for (measured, baseline, published, raw, expected) in [
+        (1.2, 1.0, "1.2", 1930, 2316),
+        (0.8, 1.0, "0.8", 1930, 1544),
+        (1.25, 1.0, "1.25", 1930, 2412),
+        (10.0, 1.0, "10", 1930, 19300),
+        (1.0, 1.0, "1", 1930, 1930),
+        (1.0, 3.0, "0.333333333333333333333333333334", 3000, 1000),
+        (1.0, 1.5, "0.666666666666666666666666666667", 1000, 666),
+    ] {
+        let (cpu, ratio) = normalized_cpu(raw, measured, baseline).unwrap();
+        assert_eq!(cpu, expected);
+        assert_eq!(ratio.to_plain_string(), published);
+        assert_eq!(scale_cpu(raw, &published.parse().unwrap()), Some(expected));
+    }
+}
+
+#[test]
+fn normalized_cpu_rejects_invalid_measurements_and_overflow() {
     assert_eq!(normalized_cpu(1000, f64::MAX, 1.0), None);
-    assert_eq!(normalized_cpu(1000, 1.0, 0.0), None);
+    for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(normalized_cpu(1000, invalid, 1.0), None);
+        assert_eq!(normalized_cpu(1000, 1.0, invalid), None);
+    }
 }
 
 #[test]

@@ -36,7 +36,7 @@ pub(crate) struct InstanceType {
 pub(crate) struct InstanceResources {
     pub capacity: Capacity,
     pub allocatable: Allocatable,
-    pub cpu_ratio: Option<bigdecimal::BigDecimal>,
+    pub cpu_ratio: Option<kaptain_api::cpu::CpuRatio>,
 }
 
 /// Keep whole-machine limits comparable without parsing Kubernetes quantities per pool.
