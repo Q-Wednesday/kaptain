@@ -70,6 +70,19 @@ impl InstanceCatalog for AWSProvider {
     ) -> Option<HourlyPrice> {
         snapshot.price(instance_type, zone, capacity_type)
     }
+
+    async fn record_interruption(
+        &self,
+        instance_type: &str,
+        zone: &str,
+        capacity_type: CapacityType,
+    ) {
+        self.record_shortages(
+            capacity_type,
+            vec![(instance_type.to_owned(), zone.to_owned())],
+        )
+        .await;
+    }
 }
 
 async fn run(

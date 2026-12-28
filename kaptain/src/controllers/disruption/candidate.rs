@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
+use kaptain_api::interruption::INTERRUPTION_ANNOTATION;
 use kaptain_api::v1alpha1::node_instance::PowerState;
 use kaptain_api::v1alpha1::node_pool::DisruptionReason;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
@@ -61,6 +62,7 @@ pub(super) fn eligible_since(ni: &NodeInstance, node: &Node) -> Option<Timestamp
         )
         && node.metadata.deletion_timestamp.is_none()
         && node.has_finalizer(FINALIZER)
+        && !node.annotations().contains_key(INTERRUPTION_ANNOTATION)
         && ready_status(node).is_some()
         && node
             .spec

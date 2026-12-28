@@ -96,7 +96,7 @@ impl Activity {
             .extend(nodes.into_iter().map(|name| (name, now)));
     }
 
-    pub(super) fn retire(&self, node: &str) {
+    pub(in crate::controllers) fn retire(&self, node: &str) {
         self.times().draining.insert(node.to_owned());
     }
 

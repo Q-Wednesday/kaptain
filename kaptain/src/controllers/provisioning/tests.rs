@@ -960,6 +960,8 @@ impl InstanceCatalog for PricedCatalog {
             .find(|&(&(m, z, c), _)| m == instance_type && z == zone && c == capacity_type)
             .map(|(_, &price)| price)
     }
+
+    async fn record_interruption(&self, _: &str, _: &str, _: CapacityType) {}
 }
 
 #[tokio::test]

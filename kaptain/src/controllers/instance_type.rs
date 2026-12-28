@@ -59,6 +59,14 @@ pub(super) trait InstanceCatalog: Send + Sync + 'static {
         zone: &str,
         capacity_type: CapacityType,
     ) -> Option<HourlyPrice>;
+
+    /// Temporarily mark an interrupted offering unavailable so replacements avoid it.
+    fn record_interruption(
+        &self,
+        instance_type: &str,
+        zone: &str,
+        capacity_type: CapacityType,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 /// Provisioning borrows the pool choices without depending on the provider's template cache.

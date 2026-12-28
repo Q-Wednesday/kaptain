@@ -83,6 +83,8 @@ impl InstanceCatalog for ExampleCatalog {
             _ => None,
         }
     }
+
+    async fn record_interruption(&self, _: &str, _: &str, _: CapacityType) {}
 }
 
 #[tokio::test(start_paused = true)]

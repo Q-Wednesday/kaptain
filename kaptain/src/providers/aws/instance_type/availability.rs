@@ -90,7 +90,7 @@ impl AWSProvider {
         Some(catalog.clone())
     }
 
-    pub(in crate::providers::aws) async fn record_shortages(
+    pub(crate) async fn record_shortages(
         &self,
         capacity: CapacityType,
         offerings: Vec<(String, String)>,
