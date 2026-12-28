@@ -11,6 +11,10 @@
 - Use `UpperCamelCase` for types, traits, and enum variants. Preserve cloud
   acronyms such as `AWS` in `AWSProvider`. Use `SCREAMING_SNAKE_CASE` for constants
   and statics.
+- Prefer named constants over inline string literals for fixed values that
+  carry domain meaning, define an external contract, or must stay consistent
+  across call sites. Define them in the owning module. Examples include
+  protocol methods, label and annotation keys, and configuration defaults.
 - Include units when the type leaves them unclear, as in `memory_mib` or `elapsed_ms`.
 - Prefer early returns or `let ... else` when they reduce nesting.
 
