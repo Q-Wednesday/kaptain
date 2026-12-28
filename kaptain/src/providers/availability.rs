@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Regional EC2 shortages. Only a change in membership invalidates scheduler candidates.
+//! Temporarily unavailable offerings shared across cloud providers.
+//!
+//! Only a change in membership invalidates cached scheduler candidates.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +22,6 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::{AWSProvider, InstanceTypeCatalog};
 use crate::model::instance_type::CapacityType;
 
 const SHORTAGE_TTL: Duration = Duration::from_hours(6);
@@ -28,18 +29,33 @@ const SHORTAGE_TTL: Duration = Duration::from_hours(6);
 type ZonalShortages = HashMap<(String, CapacityType), Instant>;
 
 #[derive(Clone, Default)]
-pub(super) struct UnavailableOfferings {
+pub(crate) struct UnavailableOfferings {
     by_type: Arc<HashMap<String, ZonalShortages>>,
     next_expiry: Option<Instant>,
-    pub(super) revision: u64,
+    revision: u64,
 }
 
 impl UnavailableOfferings {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn contains(&self, machine: &str, zone: &str, capacity: CapacityType) -> bool {
+        self.by_type
+            .get(machine)
+            .is_some_and(|zones| zones.contains_key(&(zone.into(), capacity)))
+    }
+
     fn due(&self, now: Instant) -> bool {
         self.next_expiry.is_some_and(|expiry| expiry <= now)
     }
 
-    fn expire(&mut self, now: Instant) {
+    pub(crate) fn is_due(&self) -> bool {
+        self.due(Instant::now())
+    }
+
+    pub(crate) fn expire(&mut self) {
+        let now = Instant::now();
         // Another reader may have expired the entries while we waited for the write lock.
         if !self.due(now) {
             return;
@@ -59,55 +75,27 @@ impl UnavailableOfferings {
             .min();
         self.revision += u64::from(changed);
     }
-}
 
-impl InstanceTypeCatalog {
-    pub(in crate::providers::aws) fn is_unavailable(
-        &self,
-        machine: &str,
-        zone: &str,
+    pub(crate) fn record(
+        &mut self,
         capacity: CapacityType,
-    ) -> bool {
-        self.unavailable
-            .by_type
-            .get(machine)
-            .is_some_and(|zones| zones.contains_key(&(zone.into(), capacity)))
-    }
-}
-
-impl AWSProvider {
-    pub(in crate::providers::aws) async fn instance_types(&self) -> Option<InstanceTypeCatalog> {
-        let catalog = self.instance_types.read().await;
-        if catalog.types.is_empty() {
-            return None;
-        }
-        if !catalog.unavailable.due(Instant::now()) {
-            return Some(catalog.clone());
-        }
-        drop(catalog);
-        let mut catalog = self.instance_types.write().await;
-        catalog.unavailable.expire(Instant::now());
-        Some(catalog.clone())
-    }
-
-    pub(in crate::providers::aws) async fn record_shortages(
-        &self,
-        capacity: CapacityType,
-        offerings: Vec<(String, String)>,
+        offerings: impl IntoIterator<Item = (String, String)>,
     ) {
-        if offerings.is_empty() {
+        let mut offerings = offerings.into_iter().peekable();
+        if offerings.peek().is_none() {
             return;
         }
-        let mut catalog = self.instance_types.write().await;
-        let cache = &mut catalog.unavailable;
         let expires_at = Instant::now() + SHORTAGE_TTL;
-        cache.next_expiry.get_or_insert(expires_at);
-        let types = Arc::make_mut(&mut cache.by_type);
+        self.next_expiry.get_or_insert(expires_at);
+        let types = Arc::make_mut(&mut self.by_type);
         for (machine, zone) in offerings {
             let zones = types.entry(machine).or_default();
             if zones.insert((zone, capacity), expires_at).is_none() {
-                cache.revision += 1;
+                self.revision += 1;
             }
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

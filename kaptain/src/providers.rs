@@ -14,6 +14,7 @@
 
 //! Cloud provider contracts and implementations.
 
+pub(crate) mod availability;
 pub(crate) mod aws;
 pub(crate) mod catalog;
 pub(crate) mod drift;
