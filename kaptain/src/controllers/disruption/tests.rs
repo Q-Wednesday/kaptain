@@ -463,3 +463,14 @@ fn a_rotation_requires_budget_for_every_source() {
     pool.spec.disruption_rules[0].node_budget = 2;
     assert_eq!(plan(&pool, Drifted).reservations.len(), 2);
 }
+
+#[test]
+fn interrupted_nodes_are_excluded_from_voluntary_disruption() {
+    let (ni, mut node) = worker();
+    assert!(candidate::eligible_since(&ni, &node).is_some());
+    node.annotations_mut().insert(
+        kaptain_api::interruption::INTERRUPTION_ANNOTATION.into(),
+        r#"{"kind":"terminate"}"#.into(),
+    );
+    assert!(candidate::eligible_since(&ni, &node).is_none());
+}

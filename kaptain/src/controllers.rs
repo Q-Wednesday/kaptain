@@ -19,6 +19,7 @@ mod conditions;
 mod defaults;
 mod disruption;
 mod instance_type;
+mod interruption;
 mod node_instance;
 mod node_pool;
 mod node_template;
@@ -113,10 +114,11 @@ fn register_with_templates<
         manager,
         kube_client.clone(),
         template_api.clone(),
-        catalog,
+        catalog.clone(),
         scheduler,
-        activity,
+        activity.clone(),
     );
+    interruption::register(manager, kube_client.clone(), catalog, activity);
     node_pool::register(manager, kube_client, template_api);
 }
 
