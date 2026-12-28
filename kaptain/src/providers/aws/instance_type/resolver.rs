@@ -122,7 +122,7 @@ impl InstanceTypeCatalog {
         // Weak references let an old regional snapshot be freed between batches.
         let specs = Arc::downgrade(&self.types);
         let prices = Arc::downgrade(&self.spot);
-        let shortage_revision = self.unavailable.revision;
+        let shortage_revision = self.unavailable.revision();
         if let Some(entry) = cached
             && version.is_some()
             && entry.version == *version

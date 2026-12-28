@@ -14,7 +14,6 @@
 
 //! Regional EC2 specifications and the zones and purchase options AWS advertises.
 
-mod availability;
 mod capacity;
 mod cpu_normalization;
 mod labels;
@@ -38,12 +37,12 @@ use thiserror::Error;
 pub(crate) use resolver::ResolvedTemplate;
 
 use self::DiscoveryError::InvalidResponse;
-use self::availability::UnavailableOfferings;
 use super::{AWSProvider, filter, sdk_error_message};
 use crate::config::default_vm_memory_overhead_bps;
 use crate::labels::{ARCH_AMD64, ARCH_ARM64};
 use crate::model::instance_type::{CapacityType, HourlyPrice, Offering};
 use crate::model::resources::{RESOURCE_AMD_GPU, RESOURCE_NVIDIA_GPU};
+use crate::providers::availability::UnavailableOfferings;
 
 const TYPES_PAGE_SIZE: i32 = 100;
 const OFFERINGS_PAGE_SIZE: i32 = 1000;
@@ -97,6 +96,35 @@ impl AWSProvider {
     pub(crate) fn with_vm_memory_overhead(mut self, overhead_bps: u16) -> Self {
         self.instance_types.get_mut().vm_memory_overhead_bps = overhead_bps;
         self
+    }
+
+    pub(in crate::providers::aws) async fn instance_types(&self) -> Option<InstanceTypeCatalog> {
+        let catalog = self.instance_types.read().await;
+        if catalog.types.is_empty() {
+            return None;
+        }
+        if !catalog.unavailable.is_due() {
+            return Some(catalog.clone());
+        }
+        drop(catalog);
+        let mut catalog = self.instance_types.write().await;
+        catalog.unavailable.expire();
+        Some(catalog.clone())
+    }
+
+    pub(in crate::providers::aws) async fn record_shortages(
+        &self,
+        capacity: CapacityType,
+        offerings: Vec<(String, String)>,
+    ) {
+        if offerings.is_empty() {
+            return;
+        }
+        self.instance_types
+            .write()
+            .await
+            .unavailable
+            .record(capacity, offerings);
     }
 
     pub(super) async fn refresh_instance_types(&self) -> Result<(), DiscoveryError> {
@@ -248,6 +276,15 @@ impl InstanceTypeCatalog {
             spot: Arc::default(),
             unavailable: UnavailableOfferings::default(),
         }
+    }
+
+    pub(in crate::providers::aws) fn is_unavailable(
+        &self,
+        machine: &str,
+        zone: &str,
+        capacity: CapacityType,
+    ) -> bool {
+        self.unavailable.contains(machine, zone, capacity)
     }
 
     /// Look up the cached hourly price for a running offering from this snapshot.
