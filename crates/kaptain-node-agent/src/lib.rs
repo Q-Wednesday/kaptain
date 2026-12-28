@@ -15,3 +15,5 @@
 //! Node-local resource adjustments.
 
 pub mod cpu;
+#[cfg(unix)]
+pub mod nri;
