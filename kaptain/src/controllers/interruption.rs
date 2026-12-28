@@ -14,49 +14,83 @@
 
 //! Handle cloud-initiated node interruptions independently of voluntary disruption rules.
 
+mod replacement;
+
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::core::v1::{Node, Pod};
+use k8s_openapi::jiff::Timestamp;
 use kaptain_api::interruption::{INTERRUPTION_ANNOTATION, InterruptionKind, InterruptionNotice};
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::api::{DeleteParams, Preconditions};
 use kube::runtime::controller::Action;
+use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client, ResourceExt};
+use tokio::sync::Mutex;
 
 use super::disruption::Activity;
 use super::instance_type::InstanceCatalog;
+use super::provisioning::{ReplacementWriter, Simulator};
+use crate::config::InterruptionStrategy;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
 use crate::model::instance_type::CapacityType;
-use crate::model::node::provider_id;
+use crate::model::node::{interrupted, provider_id};
 use crate::runtime::{CONFLICT_RETRY_INTERVAL, Manager, Reconciler, SharedStore};
 
-struct Controller<C> {
+struct Controller<C, S> {
+    strategy: InterruptionStrategy,
     catalog: Arc<C>,
+    scheduler: Mutex<S>,
     activity: Activity,
     instances: SharedStore<NodeInstance>,
     node_api: Api<Node>,
     instance_api: Api<NodeInstance>,
+    pod_api: Api<Pod>,
 }
 
-pub(super) fn register<C: InstanceCatalog>(
+pub(super) fn register<C, S>(
     manager: &mut Manager,
     client: Client,
     catalog: Arc<C>,
+    scheduler: S,
     activity: Activity,
-) {
+    strategy: InterruptionStrategy,
+) where
+    C: InstanceCatalog,
+    S: Simulator + ReplacementWriter,
+{
     let node_api = Api::all(client.clone());
-    let instance_api = Api::all(client);
+    let instance_api = Api::all(client.clone());
+    let pod_api = Api::all(client);
     let controller = Controller {
+        strategy,
         catalog,
+        scheduler: Mutex::new(scheduler),
         activity,
         instances: manager.store(&instance_api),
         node_api,
-        instance_api,
+        instance_api: instance_api.clone(),
+        pod_api,
     };
-    manager.controller(controller).register();
+    let mut builder = manager.controller(controller);
+    if strategy == InterruptionStrategy::ReplaceBeforeDrain {
+        builder = builder.watch(&instance_api, |nodes, _| {
+            nodes
+                .state()
+                .into_iter()
+                .filter(|node| interrupted(node))
+                .map(|node| ObjectRef::from_obj(node.as_ref()))
+                .collect()
+        });
+    }
+    builder.register();
 }
 
-impl<C: InstanceCatalog> Reconciler for Controller<C> {
+impl<C, S> Reconciler for Controller<C, S>
+where
+    C: InstanceCatalog,
+    S: Simulator + ReplacementWriter,
+{
     type Resource = Node;
     type Error = kube::Error;
 
@@ -65,10 +99,20 @@ impl<C: InstanceCatalog> Reconciler for Controller<C> {
     }
 
     fn should_enqueue(node: &Node) -> bool {
-        node.annotations().contains_key(INTERRUPTION_ANNOTATION)
+        interrupted(node)
     }
 
     async fn reconcile(&self, node: Arc<Node>) -> Result<Action, kube::Error> {
+        self.reconcile_at(&node, Timestamp::now()).await
+    }
+}
+
+impl<C, S> Controller<C, S>
+where
+    C: InstanceCatalog,
+    S: Simulator + ReplacementWriter,
+{
+    async fn reconcile_at(&self, node: &Node, now: Timestamp) -> Result<Action, kube::Error> {
         let Some(raw) = node.annotations().get(INTERRUPTION_ANNOTATION) else {
             return Ok(Action::await_change());
         };
@@ -89,9 +133,10 @@ impl<C: InstanceCatalog> Reconciler for Controller<C> {
             return Ok(Action::requeue(CONFLICT_RETRY_INTERVAL));
         };
         let instances = instances.state();
-        let Some(cached_ni) = find_instance(&instances, &node, &node_name) else {
+        let Some(cached_ni) = find_instance(&instances, node, &node_name) else {
             return Ok(Action::await_change());
         };
+        // Read the live NodeInstance to avoid racing our own replacement annotation or deletion.
         let Some(ni) = self.instance_api.get_opt(&cached_ni.name_any()).await? else {
             return Ok(Action::await_change());
         };
@@ -99,16 +144,19 @@ impl<C: InstanceCatalog> Reconciler for Controller<C> {
             return Ok(Action::await_change());
         }
 
-        self.record_shortage(&ni, &node).await;
+        self.record_shortage(&ni, node).await;
         if ni.metadata.deletion_timestamp.is_some() {
             return Ok(Action::await_change());
         }
-        // Converge on the NodeInstance finalizer, which cordons, drains, and releases the Node.
-        self.retire(&ni, &node_name).await
+        match self.strategy {
+            InterruptionStrategy::Drain => self.retire(&ni, &node_name, "drain-strategy").await,
+            InterruptionStrategy::ReplaceBeforeDrain => {
+                self.replace_before_drain(node, &ni, &node_name, &notice, now)
+                    .await
+            }
+        }
     }
-}
 
-impl<C: InstanceCatalog> Controller<C> {
     async fn record_shortage(&self, ni: &NodeInstance, node: &Node) {
         let label = |key: &str| ni.labels().get(key).or_else(|| node.labels().get(key));
         let (Some(machine), Some(zone), Some(capacity)) = (
@@ -125,7 +173,12 @@ impl<C: InstanceCatalog> Controller<C> {
         }
     }
 
-    async fn retire(&self, ni: &NodeInstance, node_name: &str) -> Result<Action, kube::Error> {
+    async fn retire(
+        &self,
+        ni: &NodeInstance,
+        node_name: &str,
+        reason: &'static str,
+    ) -> Result<Action, kube::Error> {
         let params = DeleteParams::default().preconditions(Preconditions {
             uid: ni.uid(),
             resource_version: None,
@@ -136,6 +189,7 @@ impl<C: InstanceCatalog> Controller<C> {
                 tracing::info!(
                     node = node_name,
                     instance = ni.name_any(),
+                    reason,
                     "Deleting interrupted NodeInstance"
                 );
                 Ok(Action::await_change())

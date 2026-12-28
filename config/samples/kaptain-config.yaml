@@ -17,3 +17,5 @@ leaderElection:
   retryPeriod: 2s
 # Uncomment to normalize CPU against a measured instance type.
 # cpuNormalizationBaseline: m5.large
+# Handling of cloud-initiated node interruptions (replaceBeforeDrain | drain).
+# interruptionStrategy: replaceBeforeDrain

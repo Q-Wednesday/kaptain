@@ -28,8 +28,7 @@ use serde_json::json;
 use tokio::time::timeout;
 
 use super::{Controller, Error, FINALIZER, LiveList};
-use crate::controllers::patch_node;
-use crate::model::node::{disrupting, disruption_taints};
+use crate::controllers::{cordon_node, patch_node};
 use crate::model::pod::{completed, node_local};
 use crate::providers::instance::InstanceProvider;
 
@@ -74,18 +73,14 @@ impl<P: InstanceProvider> Controller<P> {
     }
 
     async fn cordon(&self, node: &Node) -> Result<(), Error> {
-        let spec = node
-            .spec
-            .as_ref()
-            .ok_or(Error::Invalid("missing Node spec"))?;
-        if disrupting(node) && spec.unschedulable == Some(true) {
-            return Ok(());
+        if node.spec.is_none() {
+            return Err(Error::Invalid("missing Node spec"));
         }
-        let taints = disruption_taints(node, true);
-        let patch = json!({"spec": {"unschedulable": true, "taints": taints}});
-        patch_node(&self.node_api, node, patch).await?;
-        tracing::info!(node = %node.name_any(), "Cordoned node for termination");
-        Err(Error::Draining)
+        if cordon_node(&self.node_api, node).await? {
+            tracing::info!(node = %node.name_any(), "Cordoned node for termination");
+            return Err(Error::Draining);
+        }
+        Ok(())
     }
 
     pub(super) async fn release_node(&self, mut node: Node) -> Result<(), Error> {

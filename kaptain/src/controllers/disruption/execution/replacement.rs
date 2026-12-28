@@ -14,7 +14,6 @@
 
 //! Mark sources, wait for replacement capacity and validate placement again before deletion.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Node;
@@ -27,9 +26,10 @@ use super::super::candidate::{Snapshot, eligible_since, owned_by};
 use super::super::planner::Planner;
 use super::super::{Controller, VALIDATION_DELAY, elapsed, history, strategy};
 use super::{Command, CommandState, marked, still_valid};
-use crate::controllers::conditions::{FAILED, READY, RELEASED, has_condition};
+use crate::controllers::conditions::{FAILED, RELEASED};
 use crate::controllers::node_template::NodeTemplate;
 use crate::controllers::provisioning::{ReplacementWriter, Simulator};
+use crate::controllers::{ReplacementProgress, replacement_progress};
 use crate::model::node::disrupting;
 use crate::providers::drift::{DRIFTED, DriftProvider};
 
@@ -127,10 +127,21 @@ impl Controller {
         if !budget::available(pool, reason, snapshot, records) {
             return self.cancel_rotation(pool, snapshot, records).await;
         }
-        match replacements(self, &command.replacements).await? {
-            Progress::Waiting => return Ok(CommandState::Waiting),
-            Progress::Failed => return self.cancel_rotation(pool, snapshot, records).await,
-            Progress::Ready => {}
+        match replacement_progress(
+            &self.instance_api,
+            &self.node_api,
+            &self.activity,
+            &command.replacements,
+            &[FAILED, RELEASED, DRIFTED],
+            |ni, node| eligible_since(ni, node).is_some() && !disrupting(node),
+        )
+        .await?
+        {
+            ReplacementProgress::Waiting => return Ok(CommandState::Waiting),
+            ReplacementProgress::Failed => {
+                return self.cancel_rotation(pool, snapshot, records).await;
+            }
+            ReplacementProgress::Ready => {}
         }
         // Let a relist or recent Pod activity settle before the final simulation.
         if nodes.iter().any(|(_, node)| {
@@ -193,43 +204,4 @@ impl Controller {
         }
         Ok(true)
     }
-}
-
-enum Progress {
-    Waiting,
-    Ready,
-    Failed,
-}
-
-async fn replacements(controller: &Controller, names: &[String]) -> Result<Progress, kube::Error> {
-    let mut progress = Progress::Ready;
-    let mut destinations = HashSet::new();
-    for name in names {
-        let Some(ni) = controller.instance_api.get_opt(name).await? else {
-            return Ok(Progress::Failed);
-        };
-        if ni.metadata.deletion_timestamp.is_some()
-            || [FAILED, RELEASED, DRIFTED]
-                .into_iter()
-                .any(|kind| has_condition(&ni, kind))
-        {
-            return Ok(Progress::Failed);
-        }
-        if !has_condition(&ni, READY) {
-            progress = Progress::Waiting;
-            continue;
-        }
-        let Some(name) = ni.status.as_ref().and_then(|s| s.node_name.as_ref()) else {
-            return Ok(Progress::Failed);
-        };
-        let Some(node) = controller.node_api.get_opt(name).await? else {
-            return Ok(Progress::Failed);
-        };
-        if eligible_since(&ni, &node).is_none() || disrupting(&node) {
-            return Ok(Progress::Failed);
-        }
-        destinations.insert(name.clone());
-    }
-    controller.activity.nominate(destinations);
-    Ok(progress)
 }

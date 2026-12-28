@@ -64,7 +64,10 @@ pub(super) fn register<C: InstanceCatalog>(
     templates: SharedStore<C::Template>,
     activity: Activity,
     cpu_baseline: Option<String>,
-) -> impl Simulator + ReplacementWriter {
+) -> (
+    impl Simulator + ReplacementWriter,
+    impl Simulator + ReplacementWriter,
+) {
     let (tx, rx) = mpsc::channel(TRIGGER_BUFFER);
     let api = Api::all(kube_client.clone());
     let provisioner = Arc::new(Provisioner {
@@ -79,10 +82,11 @@ pub(super) fn register<C: InstanceCatalog>(
     });
     let candidates = CandidateResolver::new(catalog.clone(), templates.clone());
     manager.add(run(rx, provisioner.clone(), candidates));
-    Scheduler {
-        resolver: CandidateResolver::new(catalog, templates),
-        provisioner,
-    }
+    let scheduler = || Scheduler {
+        resolver: CandidateResolver::new(catalog.clone(), templates.clone()),
+        provisioner: provisioner.clone(),
+    };
+    (scheduler(), scheduler())
 }
 
 impl Provisioner {

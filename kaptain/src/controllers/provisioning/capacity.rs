@@ -33,7 +33,7 @@ use crate::controllers::conditions::{FAILED, READY, RELEASED, has_condition, rea
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::nomination::active_until;
 use crate::labels::LABEL_NODE_POOL;
-use crate::model::node::{disrupting, provider_id};
+use crate::model::node::{disrupting, provider_id, unschedulable};
 use crate::model::pod::completed;
 use crate::model::resources::{
     Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, Requests, ResourceError, ResourceList,
@@ -245,13 +245,7 @@ impl Capacity {
         let Some(status) = ready_status(node) else {
             return;
         };
-        if node.metadata.deletion_timestamp.is_some()
-            || disrupting(node)
-            || node
-                .spec
-                .as_ref()
-                .is_some_and(|s| s.unschedulable == Some(true))
-        {
+        if node.metadata.deletion_timestamp.is_some() || disrupting(node) || unschedulable(node) {
             return;
         }
         let Some(allocatable) = &status.allocatable else {

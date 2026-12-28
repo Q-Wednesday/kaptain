@@ -42,3 +42,17 @@ pub(crate) fn completed(pod: &Pod) -> bool {
         Some(POD_SUCCEEDED | POD_FAILED)
     )
 }
+
+pub(crate) fn movable(pod: &Pod) -> bool {
+    pod.metadata.deletion_timestamp.is_none()
+        && pod
+            .owner_references()
+            .iter()
+            .any(|owner| owner.controller == Some(true))
+        && pod.spec.as_ref().is_some_and(|s| {
+            matches!(
+                s.scheduler_name.as_deref(),
+                None | Some("default-scheduler")
+            )
+        })
+}

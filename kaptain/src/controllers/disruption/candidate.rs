@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::interruption::INTERRUPTION_ANNOTATION;
 use kaptain_api::v1alpha1::node_instance::PowerState;
 use kaptain_api::v1alpha1::node_pool::DisruptionReason;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
@@ -31,7 +30,7 @@ use super::{Activity, REASON, VALIDATION_DELAY, activity, elapsed};
 use crate::controllers::conditions::{INITIALIZED, READY, has_condition, ready_status, true_since};
 use crate::controllers::nomination::FINALIZER;
 use crate::labels::LABEL_NODE_POOL;
-use crate::model::node::{disrupting, provider_id};
+use crate::model::node::{disrupting, interrupted, provider_id, unschedulable};
 
 pub(super) fn id(ni: &NodeInstance) -> Option<&str> {
     ni.status
@@ -62,12 +61,9 @@ pub(super) fn eligible_since(ni: &NodeInstance, node: &Node) -> Option<Timestamp
         )
         && node.metadata.deletion_timestamp.is_none()
         && node.has_finalizer(FINALIZER)
-        && !node.annotations().contains_key(INTERRUPTION_ANNOTATION)
+        && !interrupted(node)
         && ready_status(node).is_some()
-        && node
-            .spec
-            .as_ref()
-            .is_some_and(|s| s.unschedulable != Some(true))
+        && !unschedulable(node)
         && status.node_name == node.metadata.name
         && id(ni).is_some_and(|id| Some(id) == provider_id(node))
         && node.labels().get(LABEL_NODE_POOL) == ni.labels().get(LABEL_NODE_POOL))

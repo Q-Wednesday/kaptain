@@ -79,6 +79,29 @@ fn cloud_provider_is_required_and_unsupported_clouds_are_rejected() {
 }
 
 #[test]
+fn interruption_strategy_defaults_to_replace_before_drain_and_rejects_unknown_values() {
+    let default: Config = serde_saphyr::from_str("cloudProvider: aws").unwrap();
+    assert_eq!(
+        default.interruption_strategy,
+        InterruptionStrategy::ReplaceBeforeDrain
+    );
+    let drain: Config =
+        serde_saphyr::from_str("cloudProvider: aws\ninterruptionStrategy: drain").unwrap();
+    assert_eq!(drain.interruption_strategy, InterruptionStrategy::Drain);
+    let replace: Config =
+        serde_saphyr::from_str("cloudProvider: aws\ninterruptionStrategy: replaceBeforeDrain")
+            .unwrap();
+    assert_eq!(
+        replace.interruption_strategy,
+        InterruptionStrategy::ReplaceBeforeDrain
+    );
+    assert!(
+        serde_saphyr::from_str::<Config>("cloudProvider: aws\ninterruptionStrategy: immediate")
+            .is_err()
+    );
+}
+
+#[test]
 fn invalid_config_preserves_the_parse_error_source() {
     let error = Config::load(concat!(
         env!("CARGO_MANIFEST_DIR"),
