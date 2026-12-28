@@ -38,6 +38,7 @@ use thiserror::Error;
 pub(super) use self::drift::still_drifted;
 use self::launch::Launch;
 use self::nodes::{LiveList, Registrations};
+pub(super) use self::registration::initialization_blocker;
 use super::conditions::{RELEASED, has_condition};
 use super::node_template::NodeTemplate;
 use super::nomination::{ATTEMPT, FINALIZER};

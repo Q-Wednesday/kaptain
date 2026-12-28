@@ -284,7 +284,10 @@ pub(super) fn registration_patch(
     (!patch.is_null()).then_some(patch)
 }
 
-fn initialization_blocker(ni: &NodeInstance, node: &Node) -> Option<(&'static str, String)> {
+pub(in crate::controllers) fn initialization_blocker(
+    ni: &NodeInstance,
+    node: &Node,
+) -> Option<(&'static str, String)> {
     let Some(status) = ready_status(node) else {
         return Some((NODE_NOT_READY, "Node is not ready".into()));
     };

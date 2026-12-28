@@ -31,9 +31,10 @@ use super::selection::{PlacementMode, Selection};
 use super::{MATCH_CACHE_BYTES, pod};
 use crate::controllers::conditions::{FAILED, READY, RELEASED, has_condition, ready_status};
 use crate::controllers::instance_type::PoolResources;
+use crate::controllers::node_instance::initialization_blocker;
 use crate::controllers::nomination::active_until;
 use crate::labels::LABEL_NODE_POOL;
-use crate::model::node::{disrupting, provider_id, unschedulable};
+use crate::model::node::{disrupting, provider_id, unregistered, unschedulable};
 use crate::model::pod::completed;
 use crate::model::resources::{
     Allocatable, RESOURCE_CPU, RESOURCE_MEMORY, Requests, ResourceError, ResourceList,
@@ -105,10 +106,18 @@ impl Capacity {
                 {
                     return;
                 }
-                if node.is_none()
-                    || (instance.spec.cpu_normalization_baseline.is_some()
-                        && !has_condition(instance, READY))
-                {
+                if node.is_some_and(|n| {
+                    n.metadata.deletion_timestamp.is_some() || disrupting(n) || unschedulable(n)
+                }) {
+                    return;
+                }
+                let initializing = !has_condition(instance, READY)
+                    && node.is_none_or(|n| {
+                        unregistered(n)
+                            || instance.spec.cpu_normalization_baseline.is_some()
+                            || initialization_blocker(instance, n).is_some()
+                    });
+                if initializing {
                     if !relocating && active_until(instance, now).is_some() {
                         result.launching(instance);
                     }

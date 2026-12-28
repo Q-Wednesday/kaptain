@@ -50,11 +50,21 @@ pub(crate) fn disruption_taints(node: &Node, enable: bool) -> Vec<Taint> {
     taints
 }
 
-pub(crate) fn disrupting(node: &Node) -> bool {
+fn has_taint(node: &Node, predicate: impl Fn(&Taint) -> bool) -> bool {
     node.spec
         .as_ref()
         .and_then(|s| s.taints.as_ref())
-        .is_some_and(|taints| taints.iter().any(disruption_taint))
+        .is_some_and(|taints| taints.iter().any(predicate))
+}
+
+pub(crate) fn disrupting(node: &Node) -> bool {
+    has_taint(node, disruption_taint)
+}
+
+pub(crate) fn unregistered(node: &Node) -> bool {
+    has_taint(node, |t| {
+        t.key == TAINT_UNREGISTERED && t.effect == NO_EXECUTE
+    })
 }
 
 pub(crate) fn unschedulable(node: &Node) -> bool {
