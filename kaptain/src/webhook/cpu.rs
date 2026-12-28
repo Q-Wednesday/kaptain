@@ -14,17 +14,14 @@
 
 //! Normalize kubelet CPU reports without making a second API request.
 
-use bigdecimal::BigDecimal;
 use json_patch::{AddOperation, Patch, PatchOperation, jsonptr::PointerBuf};
 use k8s_openapi::api::core::v1::Node;
+use kaptain_api::cpu::{CPU_NORMALIZATION_RATIO, CpuRatio, ORIGINAL_CPU};
 use kube::ResourceExt;
 use kube::core::admission::{AdmissionRequest, AdmissionResponse, AdmissionReview, Operation};
 
 use crate::labels::LABEL_REGISTERED;
-use crate::model::node::CPU_NORMALIZATION_RATIO;
 use crate::model::resources::{RESOURCE_CPU, scale_cpu, units};
-
-const ORIGINAL_CPU: &str = "kaptain.sh/original-allocatable-cpu";
 
 pub(super) fn admit(review: AdmissionReview<Node>) -> AdmissionResponse {
     let Ok(req): Result<AdmissionRequest<Node>, _> = review.try_into() else {
@@ -69,15 +66,7 @@ fn patch(req: &AdmissionRequest<Node>) -> Result<Option<Patch>, &'static str> {
         return Ok(None);
     };
     let incoming = units(RESOURCE_CPU, cpu).map_err(|_| "invalid allocatable CPU")?;
-    // The controller publishes a positive plain decimal, never an exponent.
-    if value.len() > 64 || !value.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return Err("invalid CPU normalization ratio");
-    }
-    let ratio = value
-        .parse::<BigDecimal>()
-        .ok()
-        .filter(|r| r > &BigDecimal::default())
-        .ok_or("invalid CPU normalization ratio")?;
+    let ratio = value.parse::<CpuRatio>()?;
     let saved = node.annotations().get(ORIGINAL_CPU);
     let previous = saved.or_else(|| old.annotations().get(ORIGINAL_CPU));
     // A heartbeat or reinvocation may carry the already scaled value. The first

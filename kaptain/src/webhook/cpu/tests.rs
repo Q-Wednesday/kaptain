@@ -60,6 +60,8 @@ fn first_report_records_raw_cpu_and_only_scales_allocatable() {
         ("0.85", "1930m", "1640m"),
         ("1", "1930m", "1930m"),
         ("1.001", "2", "2002m"),
+        ("0.333333333333333333333333333334", "3000m", "1000m"),
+        ("0.666666666666666666666666666667", "1000m", "666m"),
     ] {
         let mut body = review(ratio, raw);
         let mut want = body["request"]["object"].clone();
