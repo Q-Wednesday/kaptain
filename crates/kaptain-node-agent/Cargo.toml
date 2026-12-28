@@ -1,0 +1,34 @@
+[package]
+name = "kaptain-node-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Node-local cloud metadata watcher for KAPTAIN interruption handling"
+publish = false
+
+[dependencies]
+aws-config.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+http = "1"
+k8s-openapi.workspace = true
+kaptain-api.workspace = true
+kube = { workspace = true, features = ["client", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+thiserror = "2.0"
+tokio = { workspace = true, features = ["signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { workspace = true, features = ["net", "test-util"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

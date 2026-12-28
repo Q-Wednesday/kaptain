@@ -6,3 +6,9 @@ builds:
     env:
       - CARGO_PROFILE_DEV_DEBUG=0
       - CARGO_INCREMENTAL=0
+  - main: crates/kaptain-node-agent
+    bin: kaptain-node-agent
+    profile: dev
+    env:
+      - CARGO_PROFILE_DEV_DEBUG=0
+      - CARGO_INCREMENTAL=0

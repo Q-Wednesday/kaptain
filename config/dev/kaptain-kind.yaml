@@ -139,3 +139,87 @@ spec:
         - name: aws-profile
           configMap:
             name: kaptain-dev-aws-profile
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kaptain-node-agent
+  namespace: kaptain-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kaptain-node-agent
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kaptain-node-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kaptain-node-agent
+subjects:
+  - kind: ServiceAccount
+    name: kaptain-node-agent
+    namespace: kaptain-system
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kaptain-node-agent
+  namespace: kaptain-system
+spec:
+  selector:
+    matchLabels:
+      kaptain.sh/app: kaptain-node-agent
+  template:
+    metadata:
+      labels:
+        kaptain.sh/app: kaptain-node-agent
+    spec:
+      serviceAccountName: kaptain-node-agent
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kaptain.sh/nodepool
+                    operator: Exists
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: kaptain-node-agent
+          image: rko://crates/kaptain-node-agent
+          imagePullPolicy: Never
+          args:
+            - --config=/etc/kaptain/config.yaml
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: AWS_EC2_METADATA_SERVICE_ENDPOINT
+              value: http://kaptain-dev-imds.kaptain-system.svc:1338
+            - name: RUST_LOG
+              value: kaptain_node_agent=debug
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kaptain
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: kaptain-config

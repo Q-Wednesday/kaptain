@@ -2069,6 +2069,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaptain-node-agent"
+version = "0.1.0"
+dependencies = [
+ "aws-config",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "k8s-openapi",
+ "kaptain-api",
+ "kube",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "kaptain-packing"
 version = "0.1.0"
 
