@@ -30,7 +30,7 @@ use super::conditions::{
     set_ready,
 };
 use super::defaults::REFRESH_INTERVAL;
-use super::node_template::NodeTemplate;
+use crate::providers::NodeTemplate;
 use crate::runtime::{Manager, RETRY_INTERVAL, Reconciler, SharedStore};
 
 struct Controller<T: NodeTemplate> {

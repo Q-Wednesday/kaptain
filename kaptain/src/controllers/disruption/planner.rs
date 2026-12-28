@@ -25,7 +25,6 @@ use kube::{Api, Client};
 
 use super::workload::{self, EvictionLimits};
 use super::{Candidate, Controller, Snapshot, activity, strategy};
-use crate::controllers::node_template::NodeTemplate;
 use crate::controllers::provisioning::Simulator;
 use crate::providers::drift::DriftProvider;
 
@@ -46,7 +45,7 @@ pub(super) struct Planner<P: DriftProvider, S> {
     pub(super) scheduler: S,
 }
 
-impl<P: DriftProvider<Template: NodeTemplate>, S: Simulator> Planner<P, S> {
+impl<P: DriftProvider, S: Simulator> Planner<P, S> {
     pub(super) fn new(
         client: Client,
         templates: Api<P::Template>,

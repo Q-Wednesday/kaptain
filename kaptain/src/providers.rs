@@ -12,8 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cloud provider implementations.
+//! Cloud provider contracts and implementations.
 
 pub(crate) mod aws;
+pub(crate) mod catalog;
 pub(crate) mod drift;
 pub(crate) mod instance;
+
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use kube::core::ClusterResourceScope;
+
+use crate::runtime::WatchedResource;
+
+pub(crate) trait NodeTemplate: WatchedResource<Scope = ClusterResourceScope> {
+    fn conditions(&self) -> &[Condition];
+}

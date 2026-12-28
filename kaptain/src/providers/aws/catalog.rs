@@ -17,20 +17,32 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kube::ResourceExt;
 use tokio::time::sleep;
 
-use super::InstanceCatalog;
+use super::{AWSProvider, DiscoveryError, InstanceTypeCatalog, ResolvedTemplate};
 use crate::model::instance_type::{CapacityType, HourlyPrice, InstanceType};
-use crate::providers::aws::{AWSProvider, DiscoveryError, InstanceTypeCatalog, ResolvedTemplate};
+use crate::providers::NodeTemplate;
+use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::{Manager, RETRY_INTERVAL};
 
 const INSTANCE_TYPE_INTERVAL: Duration = Duration::from_hours(12);
 
-pub(in crate::controllers) fn register(manager: &mut Manager, provider: Arc<AWSProvider>) {
-    manager.add(run(provider.clone(), AWSProvider::refresh_instance_types));
-    manager.add(run(provider, AWSProvider::refresh_spot_prices));
+impl AWSProvider {
+    pub(crate) fn register_catalog(self: Arc<Self>, manager: &mut Manager) {
+        manager.add(run(self.clone(), Self::refresh_instance_types));
+        manager.add(run(self, Self::refresh_spot_prices));
+    }
+}
+
+impl NodeTemplate for AWSNodeTemplate {
+    fn conditions(&self) -> &[Condition] {
+        self.status
+            .as_ref()
+            .map_or(&[], |status| &status.conditions)
+    }
 }
 
 impl InstanceCatalog for AWSProvider {

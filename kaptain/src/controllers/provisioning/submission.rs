@@ -33,10 +33,10 @@ use super::{Provisioner, capacity, pod};
 use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::disruption::owned_by;
 use crate::controllers::instance_type::{PoolResources, active_pool};
-use crate::controllers::node_template::NodeTemplate;
 use crate::controllers::nomination::{self, NOMINATED_PODS};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::model::pod::bound;
+use crate::providers::NodeTemplate;
 use crate::runtime::{Changes, SharedStore};
 use crate::scheduling::{PlannedNode, PoolView};
 

@@ -39,7 +39,6 @@ pub(super) use self::drift::still_drifted;
 use self::launch::Launch;
 use self::nodes::{LiveList, Registrations};
 use super::conditions::{RELEASED, has_condition};
-use super::node_template::NodeTemplate;
 use super::nomination::{ATTEMPT, FINALIZER};
 use crate::providers::drift::DriftProvider;
 use crate::providers::instance::{InstanceProvider, Termination};
@@ -80,7 +79,7 @@ impl Error {
     }
 }
 
-pub(super) fn register<P: DriftProvider<Template: NodeTemplate>>(
+pub(super) fn register<P: DriftProvider>(
     manager: &mut Manager,
     client: Client,
     template_api: &Api<P::Template>,

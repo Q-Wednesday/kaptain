@@ -76,7 +76,7 @@ impl InstanceTypeCatalog {
 }
 
 impl AWSProvider {
-    pub(crate) async fn instance_types(&self) -> Option<InstanceTypeCatalog> {
+    pub(in crate::providers::aws) async fn instance_types(&self) -> Option<InstanceTypeCatalog> {
         let catalog = self.instance_types.read().await;
         if catalog.types.is_empty() {
             return None;
@@ -90,7 +90,7 @@ impl AWSProvider {
         Some(catalog.clone())
     }
 
-    pub(crate) async fn record_shortages(
+    pub(in crate::providers::aws) async fn record_shortages(
         &self,
         capacity: CapacityType,
         offerings: Vec<(String, String)>,

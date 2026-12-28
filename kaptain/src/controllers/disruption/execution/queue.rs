@@ -24,14 +24,13 @@ use super::super::candidate::Selection;
 use super::super::planner::Planner;
 use super::super::{Controller, Snapshot, history, strategy};
 use super::CommandState;
-use crate::controllers::node_template::NodeTemplate;
 use crate::controllers::provisioning::Simulator;
 use crate::providers::drift::DriftProvider;
 
 impl Controller {
     pub(in crate::controllers::disruption) async fn process_queue(
         &mut self,
-        planner: &mut Planner<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+        planner: &mut Planner<impl DriftProvider, impl Simulator>,
         pools: &[Arc<NodePool>],
         snapshot: &Snapshot<'_>,
         selection: &mut Selection<'_>,

@@ -27,7 +27,6 @@ use super::super::planner::Planner;
 use super::super::{Controller, VALIDATION_DELAY, elapsed, history, strategy};
 use super::{Command, CommandState, marked, still_valid};
 use crate::controllers::conditions::{FAILED, RELEASED};
-use crate::controllers::node_template::NodeTemplate;
 use crate::controllers::provisioning::{ReplacementWriter, Simulator};
 use crate::controllers::{ReplacementProgress, replacement_progress};
 use crate::model::node::disrupting;
@@ -38,10 +37,7 @@ const REPLACEMENT_TIMEOUT: Duration = Duration::from_mins(45);
 impl Controller {
     pub(super) async fn start_replacement(
         &mut self,
-        planner: &mut Planner<
-            impl DriftProvider<Template: NodeTemplate>,
-            impl Simulator + ReplacementWriter,
-        >,
+        planner: &mut Planner<impl DriftProvider, impl Simulator + ReplacementWriter>,
         pool: &NodePool,
         snapshot: &Snapshot<'_>,
         batch: Batch<'_>,
@@ -82,7 +78,7 @@ impl Controller {
 
     pub(super) async fn advance(
         &self,
-        planner: &mut Planner<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+        planner: &mut Planner<impl DriftProvider, impl Simulator>,
         pool: &NodePool,
         snapshot: &Snapshot<'_>,
         command: &Command,

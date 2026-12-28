@@ -14,7 +14,6 @@
 
 //! Resolve eligible pools against one provider catalog snapshot per batch.
 
-pub(super) mod aws;
 mod pool;
 
 use std::collections::{BTreeMap, HashMap};
@@ -29,45 +28,11 @@ use kube::{Resource, ResourceExt};
 pub(super) use self::pool::PoolResources;
 use self::pool::{DaemonSets, PoolCandidates};
 use super::conditions::{READY, STATUS_TRUE, condition_status};
-use super::node_template::NodeTemplate;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
-use crate::model::instance_type::{CapacityType, HourlyPrice, InstanceType};
+use crate::model::instance_type::{CapacityType, HourlyPrice};
+use crate::providers::NodeTemplate;
+use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::SharedStore;
-
-pub(super) trait InstanceCatalog: Send + Sync + 'static {
-    type Template: NodeTemplate;
-    type Snapshot: Send;
-    type Cached: Send;
-
-    /// A missing catalog defers the batch.
-    fn snapshot(
-        &self,
-        cpu_baseline: Option<&str>,
-    ) -> impl Future<Output = Option<Self::Snapshot>> + Send;
-
-    /// Validate any cached result against the snapshot. Failure skips only this template.
-    fn resolve(
-        snapshot: &Self::Snapshot,
-        template: &Self::Template,
-        cached: Option<Self::Cached>,
-    ) -> Option<(Self::Cached, Arc<[InstanceType]>)>;
-
-    /// Look up the cached hourly price for a running offering from the same snapshot.
-    fn price(
-        snapshot: &Self::Snapshot,
-        instance_type: &str,
-        zone: &str,
-        capacity_type: CapacityType,
-    ) -> Option<HourlyPrice>;
-
-    /// Temporarily mark an interrupted offering unavailable so replacements avoid it.
-    fn record_interruption(
-        &self,
-        instance_type: &str,
-        zone: &str,
-        capacity_type: CapacityType,
-    ) -> impl Future<Output = ()> + Send;
-}
 
 /// Provisioning borrows the pool choices without depending on the provider's template cache.
 pub(super) struct ResolvedCandidates<'a, C: InstanceCatalog> {

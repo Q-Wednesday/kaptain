@@ -49,7 +49,7 @@ const TYPES_PAGE_SIZE: i32 = 100;
 const OFFERINGS_PAGE_SIZE: i32 = 1000;
 
 #[derive(Debug, Error)]
-pub(crate) enum DiscoveryError {
+pub(super) enum DiscoveryError {
     #[error("failed to describe EC2 instance types: {}", sdk_error_message(.0.as_ref()))]
     Types(#[source] Box<SdkError<DescribeInstanceTypesError>>),
     #[error("failed to describe EC2 instance type offerings: {}", sdk_error_message(.0.as_ref()))]
@@ -99,7 +99,7 @@ impl AWSProvider {
         self
     }
 
-    pub(crate) async fn refresh_instance_types(&self) -> Result<(), DiscoveryError> {
+    pub(super) async fn refresh_instance_types(&self) -> Result<(), DiscoveryError> {
         let started = Instant::now();
         let (types, zones) = tokio::try_join!(
             self.describe_instance_types(),

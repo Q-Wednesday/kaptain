@@ -35,7 +35,6 @@ use super::planner::{Plan, Planner, Plans};
 use super::workload::EvictionLimits;
 use super::{Candidate, Controller, Snapshot, duration, elapsed};
 use crate::controllers::conditions::{READY, STATUS_TRUE, condition_status};
-use crate::controllers::node_template::NodeTemplate;
 use crate::controllers::provisioning::Simulator;
 use crate::providers::drift::{DRIFTED, DriftProvider};
 
@@ -120,7 +119,7 @@ impl Strategy {
 
 pub(super) async fn plan<'a>(
     reason: DisruptionReason,
-    planner: &mut Planner<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+    planner: &mut Planner<impl DriftProvider, impl Simulator>,
     controller: &Controller,
     pools: &'a [Arc<NodePool>],
     snapshot: &Snapshot<'_>,
@@ -135,7 +134,7 @@ pub(super) async fn plan<'a>(
 }
 
 async fn plan_replacements<'a>(
-    planner: &mut Planner<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+    planner: &mut Planner<impl DriftProvider, impl Simulator>,
     controller: &Controller,
     pools: &'a [Arc<NodePool>],
     snapshot: &Snapshot<'_>,
@@ -214,7 +213,7 @@ async fn plan_replacements<'a>(
     Ok(Vec::new())
 }
 
-pub(super) async fn recheck<P: DriftProvider<Template: NodeTemplate>>(
+pub(super) async fn recheck<P: DriftProvider>(
     reason: DisruptionReason,
     provider: &P,
     templates: &Api<P::Template>,

@@ -24,7 +24,6 @@ use kaptain_api::v1alpha1::node_pool::DisruptionReason;
 use super::super::planner::{Plan, Planner, Plans};
 use super::super::workload::EvictionLimits;
 use super::{Candidate, Controller, Snapshot};
-use crate::controllers::node_template::NodeTemplate;
 use crate::controllers::provisioning::Simulator;
 use crate::model::pod::bound;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, Requests, units};
@@ -42,7 +41,7 @@ pub(in crate::controllers::disruption) struct MultiCursors {
 }
 
 pub(super) async fn plan_multi<'a>(
-    planner: &mut Planner<impl DriftProvider<Template: NodeTemplate>, impl Simulator>,
+    planner: &mut Planner<impl DriftProvider, impl Simulator>,
     controller: &Controller,
     pools: &'a [Arc<NodePool>],
     snapshot: &Snapshot<'_>,
