@@ -28,6 +28,7 @@ use thiserror::Error;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Config {
     pub(crate) cloud_provider: CloudProvider,
+    pub(crate) cpu_normalization_baseline: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -43,6 +44,12 @@ pub(crate) enum ConfigError {
 }
 
 impl Config {
+    pub(crate) fn normalize_cpu(&self) -> bool {
+        self.cpu_normalization_baseline
+            .as_ref()
+            .is_some_and(|value| !value.is_empty())
+    }
+
     pub(crate) fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {

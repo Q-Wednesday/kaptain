@@ -19,17 +19,19 @@ mod tests;
 
 use std::error::Error;
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Node;
 use kaptain_api::interruption::INTERRUPTION_ANNOTATION;
+#[cfg(unix)]
+use kaptain_node_agent::cpu_normalization;
 use kube::api::PostParams;
 use kube::{Api, ResourceExt};
 use tokio::time::sleep;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 
+use crate::Args;
 use crate::config::{CloudProvider, Config};
 use crate::providers::InterruptionProvider;
 use crate::providers::aws::AWSProvider;
@@ -38,9 +40,9 @@ const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;
 const NODE_NAME_ENV: &str = "NODE_NAME";
 const UPDATE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-pub(crate) async fn run(config_path: PathBuf) -> Result<(), Box<dyn Error>> {
+pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     init_logging();
-    let config = Config::load(config_path)?;
+    let config = Config::load(args.config)?;
     let node_name = std::env::var(NODE_NAME_ENV)
         .ok()
         .filter(|value| !value.is_empty())
@@ -54,10 +56,15 @@ pub(crate) async fn run(config_path: PathBuf) -> Result<(), Box<dyn Error>> {
     );
 
     let nodes: Api<Node> = Api::all(kube::Client::try_default().await?);
+    #[cfg(unix)]
+    let cpu = cpu_normalization::run(&nodes, &node_name, &args.nri_socket);
+    #[cfg(not(unix))]
+    let cpu = std::future::pending::<()>();
     tokio::select! {
         biased;
         () = shutdown_signal() => {}
         () = run_provider(&nodes, &node_name, config.cloud_provider) => {}
+        () = cpu, if config.normalize_cpu() => {}
     }
 
     tracing::info!("Shutting down kaptain-node-agent");

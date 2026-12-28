@@ -14,6 +14,11 @@
 
 //! Node-local resource adjustments.
 
-pub mod cpu;
+pub mod cpu_normalization;
 #[cfg(unix)]
 pub mod nri;
+
+/// Compatibility path for callers of the original CPU quota helper.
+pub mod cpu {
+    pub use crate::cpu_normalization::quota_update_us;
+}

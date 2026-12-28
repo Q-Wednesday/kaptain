@@ -14,6 +14,8 @@
 
 //! Kubernetes node labels and values shared by controllers and providers.
 
+pub(crate) use kaptain_api::v1alpha1::common::LABEL_REGISTERED;
+
 pub(crate) const LABEL_ARCH: &str = "kubernetes.io/arch";
 pub(crate) const ARCH_AMD64: &str = "amd64";
 pub(crate) const ARCH_ARM64: &str = "arm64";
@@ -23,7 +25,6 @@ pub(crate) const LABEL_REGION: &str = "topology.kubernetes.io/region";
 pub(crate) const LABEL_ZONE: &str = "topology.kubernetes.io/zone";
 pub(crate) const LABEL_CAPACITY_TYPE: &str = "kaptain.sh/capacity-type";
 pub(crate) const LABEL_NODE_POOL: &str = "kaptain.sh/nodepool";
-pub(crate) const LABEL_REGISTERED: &str = "kaptain.sh/registered";
 pub(crate) const LABEL_INITIALIZED: &str = "kaptain.sh/initialized";
 pub(crate) const LABEL_INSTANCE_TYPE: &str = "node.kubernetes.io/instance-type";
 pub(crate) const KAPTAIN_LABEL_PREFIX: &str = "kaptain.sh/";

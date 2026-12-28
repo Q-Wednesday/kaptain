@@ -219,7 +219,14 @@ spec:
             - name: config
               mountPath: /etc/kaptain
               readOnly: true
+            - name: nri
+              mountPath: /var/run/nri
+              readOnly: true
       volumes:
         - name: config
           configMap:
             name: kaptain-config
+        - name: nri
+          hostPath:
+            path: /var/run/nri
+            type: Directory
