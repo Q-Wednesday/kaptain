@@ -45,7 +45,7 @@ use crate::labels::{
 };
 use crate::model::node::{
     CPU_NORMALIZATION_RATIO, NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNINITIALIZED,
-    TAINT_UNREACHABLE, TAINT_UNREGISTERED, TAINT_UNSCHEDULABLE,
+    TAINT_UNREACHABLE, TAINT_UNREGISTERED, TAINT_UNSCHEDULABLE, unschedulable,
 };
 use crate::model::resources::units;
 use crate::providers::drift::DriftProvider;
@@ -289,11 +289,7 @@ fn initialization_blocker(ni: &NodeInstance, node: &Node) -> Option<(&'static st
         return Some((NODE_NOT_READY, "Node is not ready".into()));
     };
     // Keep nominations until both the cordon and its asynchronous taint have cleared.
-    if node
-        .spec
-        .as_ref()
-        .is_some_and(|s| s.unschedulable == Some(true))
-    {
+    if unschedulable(node) {
         return Some((NODE_NOT_READY, "Node is cordoned".into()));
     }
     for t in node

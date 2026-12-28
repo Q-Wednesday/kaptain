@@ -16,7 +16,9 @@
 
 use k8s_openapi::api::core::v1::{Node, Taint};
 pub(crate) use kaptain_api::cpu::CPU_NORMALIZATION_RATIO;
+use kaptain_api::interruption::INTERRUPTION_ANNOTATION;
 pub(crate) use kaptain_api::v1alpha1::common::{NO_EXECUTE, NO_SCHEDULE};
+use kube::ResourceExt;
 
 pub(crate) const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 pub(crate) const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
@@ -53,6 +55,16 @@ pub(crate) fn disrupting(node: &Node) -> bool {
         .as_ref()
         .and_then(|s| s.taints.as_ref())
         .is_some_and(|taints| taints.iter().any(disruption_taint))
+}
+
+pub(crate) fn unschedulable(node: &Node) -> bool {
+    node.spec
+        .as_ref()
+        .is_some_and(|spec| spec.unschedulable == Some(true))
+}
+
+pub(crate) fn interrupted(node: &Node) -> bool {
+    node.annotations().contains_key(INTERRUPTION_ANNOTATION)
 }
 
 pub(crate) fn provider_id(node: &Node) -> Option<&str> {

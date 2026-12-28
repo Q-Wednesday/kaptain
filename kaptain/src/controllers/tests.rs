@@ -105,6 +105,7 @@ async fn shared_controllers_watch_the_selected_template_kind() {
         templates,
         Arc::new(crate::providers::aws::test_provider()),
         None,
+        crate::InterruptionStrategy::default(),
     );
 
     // Hold each initial list open so a duplicate watch produces a duplicate request.

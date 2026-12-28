@@ -26,7 +26,7 @@ use kube::{Api, ResourceExt};
 
 use super::Candidate;
 use crate::controllers::conditions::{READY, STATUS_FALSE};
-use crate::model::pod::bound;
+use crate::model::pod::{bound, movable};
 
 const ALWAYS_ALLOW: &str = "AlwaysAllow";
 
@@ -55,20 +55,6 @@ pub(super) async fn load_movable(
         }
     };
     Ok(pods.iter().all(|pod| limits.allows(pod)).then_some(pods))
-}
-
-fn movable(pod: &Pod) -> bool {
-    pod.metadata.deletion_timestamp.is_none()
-        && pod
-            .owner_references()
-            .iter()
-            .any(|owner| owner.controller == Some(true))
-        && pod.spec.as_ref().is_some_and(|s| {
-            matches!(
-                s.scheduler_name.as_deref(),
-                None | Some("default-scheduler")
-            )
-        })
 }
 
 struct Rule {

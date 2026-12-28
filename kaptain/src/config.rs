@@ -39,6 +39,20 @@ pub struct Config {
     pub vm_memory_overhead_bps: u16,
     #[serde(default, deserialize_with = "parse_leader_election")]
     pub leader_election: LeaderElectionConfig,
+    /// Strategy for cloud-initiated node interruptions such as Spot termination notices.
+    #[serde(default)]
+    pub interruption_strategy: InterruptionStrategy,
+}
+
+/// Strategy used when a managed node receives an interruption notice.
+#[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum InterruptionStrategy {
+    /// Launch replacement capacity before draining, falling back to drain before termination.
+    #[default]
+    ReplaceBeforeDrain,
+    /// Cordon and drain immediately, letting normal provisioning replace evicted Pods.
+    Drain,
 }
 
 /// Lease that elects the process allowed to run controllers.
