@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
-use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
 use kube::ResourceExt;
 use tokio::time::sleep;
 

@@ -16,9 +16,10 @@
 
 use std::collections::BTreeMap;
 
-use kaptain_api::v1alpha1::aws_node_template::{AWSNodeTemplateStatus, Subnet};
-use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
-use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::node_template::{AWSNodeTemplateStatus, Subnet};
+use kaptain_api::core::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::node_pool::{Requirement, RequirementOperator};
 use kube::ResourceExt;
 
 use super::LaunchTemplateError::{self, Invalid};

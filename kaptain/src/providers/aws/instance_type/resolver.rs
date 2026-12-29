@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
-use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
 
 use super::{InstanceSpec, InstanceTypeCatalog, InstanceTypes, cpu_normalization, pricing};
 use crate::model::instance_type::{InstanceResources, InstanceType};

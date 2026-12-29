@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use http::Method;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
-use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Cheaper, Drifted, Empty};
+use kaptain_api::core::v1alpha1::node_pool::DisruptionReason::{Cheaper, Drifted, Empty};
 use kube::ResourceExt;
 use serde_json::json;
 

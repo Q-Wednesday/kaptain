@@ -16,7 +16,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 use serde::Serialize;
 use serde_json::json;

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::api::ListParams;
 use kube::core::{Selector, SelectorExt};
 use kube::{Api, ResourceExt};

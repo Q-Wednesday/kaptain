@@ -23,8 +23,8 @@ use k8s_openapi::api::core::v1::NodeSelectorRequirement;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::aws_node_template::{AMI, AMIFamily, Subnet, VolumeType};
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::node_template::{AMI, AMIFamily, Subnet, VolumeType};
 
 use super::*;
 use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_ARCH, LABEL_INSTANCE_FAMILY, LABEL_REGION};

@@ -16,8 +16,8 @@
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodeInstance;
-use kaptain_api::v1alpha1::node_instance::{NodeInstanceStatus, PowerState};
+use kaptain_api::core::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::node_instance::{NodeInstanceStatus, PowerState};
 use kube::api::{DeleteParams, PostParams, Preconditions};
 use kube::runtime::controller::Action;
 use kube::runtime::events::{Event, EventType, Recorder};

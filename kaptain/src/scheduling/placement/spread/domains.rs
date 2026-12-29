@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use bit_set::BitSet;
 use k8s_openapi::api::core::v1::{Node, Pod, PodSpec, TopologySpreadConstraint};
-use kaptain_api::v1alpha1::NodeInstance;
-use kaptain_api::v1alpha1::node_pool::RequirementOperator;
+use kaptain_api::core::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::node_pool::RequirementOperator;
 use kaptain_topology::{
     Constraint, DomainId, DomainMask, Matches, Simulation, SnapshotMismatch, Topology,
 };

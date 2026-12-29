@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 use kube::runtime::controller::Action;
 use serde::de::DeserializeOwned;

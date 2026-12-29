@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kaptain_api::v1alpha1::NodeInstance;
-use kaptain_api::v1alpha1::node_instance::PowerState;
+use kaptain_api::core::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::node_instance::PowerState;
 use kube::ResourceExt;
 
 use crate::controllers::conditions::{RELEASED, has_condition};

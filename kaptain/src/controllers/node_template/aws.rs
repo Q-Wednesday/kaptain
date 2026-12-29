@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use http::StatusCode;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
-use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::api::PostParams;
 use kube::runtime::controller::Action;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};

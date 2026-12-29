@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodePool;
-use kaptain_api::v1alpha1::node_pool::DisruptionRecord;
+use kaptain_api::core::v1alpha1::NodePool;
+use kaptain_api::core::v1alpha1::node_pool::DisruptionRecord;
 use kube::ResourceExt;
 use kube::api::PostParams;
 

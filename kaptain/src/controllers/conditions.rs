@@ -16,7 +16,7 @@
 
 use k8s_openapi::api::core::v1::{Node, NodeStatus};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::NodeInstance;
 
 pub(crate) use crate::runtime::conditions::{
     READY, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, condition_status, current_condition,

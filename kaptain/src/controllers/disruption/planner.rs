@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
-use kaptain_api::v1alpha1::node_pool::DisruptionReason;
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::core::v1alpha1::node_pool::DisruptionReason;
+use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::{Api, Client};
 
 use super::workload::{self, EvictionLimits};

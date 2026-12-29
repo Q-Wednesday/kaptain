@@ -19,7 +19,7 @@ use aws_sdk_eks::types::{Certificate, Cluster as EKSCluster, KubernetesNetworkCo
 use base64::engine::general_purpose::STANDARD;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
+use kaptain_api::core::v1alpha1::node_pool::{Requirement, RequirementOperator};
 use serde_json::json;
 
 use super::super::disk::AL2023_KUBELET_DEVICE;

@@ -15,8 +15,8 @@
 //! Predict kubelet capacity before DaemonSet and workload requests.
 
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kaptain_api::v1alpha1::AWSNodeTemplateSpec;
-use kaptain_api::v1alpha1::aws_node_template::AMIFamily;
+use kaptain_api::aws::v1alpha1::AWSNodeTemplateSpec;
+use kaptain_api::aws::v1alpha1::node_template::AMIFamily;
 
 use super::{InstanceSpec, InstanceTypeCatalog};
 use crate::labels::ARCH_ARM64;

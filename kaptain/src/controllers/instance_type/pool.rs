@@ -19,8 +19,8 @@ mod limits;
 use std::sync::Arc;
 
 use k8s_openapi::api::apps::v1::DaemonSet;
-use kaptain_api::v1alpha1::NodePool;
-use kaptain_api::v1alpha1::node_pool::Requirement;
+use kaptain_api::core::v1alpha1::NodePool;
+use kaptain_api::core::v1alpha1::node_pool::Requirement;
 use thiserror::Error;
 use tokio::sync::OnceCell;
 

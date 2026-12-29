@@ -22,8 +22,8 @@ use std::sync::{Arc, Weak};
 use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Node, Pod, PodSpec};
-use kaptain_api::v1alpha1::NodeInstance;
-use kaptain_api::v1alpha1::node_instance::PowerState;
+use kaptain_api::core::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::node_instance::PowerState;
 use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 

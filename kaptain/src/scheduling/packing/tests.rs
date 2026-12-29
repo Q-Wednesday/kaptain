@@ -14,7 +14,7 @@
 
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::Node;
-use kaptain_api::v1alpha1::{NodeInstanceSpec, NodePool};
+use kaptain_api::core::v1alpha1::{NodeInstanceSpec, NodePool};
 use tokio::sync::OnceCell;
 
 use super::*;

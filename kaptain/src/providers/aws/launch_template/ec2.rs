@@ -24,7 +24,7 @@ use aws_sdk_ec2::types::{
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kaptain_api::v1alpha1::aws_node_template::{BlockDeviceMapping, VolumeType as EBSVolumeType};
+use kaptain_api::aws::v1alpha1::node_template::{BlockDeviceMapping, VolumeType as EBSVolumeType};
 
 use super::super::disk::AL2023_KUBELET_DEVICE;
 use super::super::error_code::TEMPLATE_NAME_NOT_FOUND;

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, TopologySpreadConstraint};
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
 use tokio::sync::OnceCell;
 

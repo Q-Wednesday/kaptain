@@ -17,8 +17,8 @@
 use std::fmt::Display;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
-use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::aws_node_template::{
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::node_template::{
     AMI, AMIFamily, AWSNodeTemplateStatus, SecurityGroup, Subnet,
 };
 

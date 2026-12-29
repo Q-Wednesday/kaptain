@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use kaptain_api::v1alpha1::aws_node_template::AMI;
+use kaptain_api::aws::v1alpha1::node_template::AMI;
 
 use super::{InstanceSpec, InstanceTypeCatalog};
 use crate::labels::{

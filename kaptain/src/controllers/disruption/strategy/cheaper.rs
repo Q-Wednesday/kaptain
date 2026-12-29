@@ -18,8 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Pod;
-use kaptain_api::v1alpha1::NodePool;
-use kaptain_api::v1alpha1::node_pool::DisruptionReason;
+use kaptain_api::core::v1alpha1::NodePool;
+use kaptain_api::core::v1alpha1::node_pool::DisruptionReason;
 
 use super::super::planner::{Plan, Planner, Plans};
 use super::super::workload::EvictionLimits;

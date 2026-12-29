@@ -17,7 +17,7 @@
 use std::cmp::Ordering;
 
 use k8s_openapi::api::core::v1::NodeSelectorRequirement;
-use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
+use kaptain_api::core::v1alpha1::node_pool::{Requirement, RequirementOperator};
 
 // Kubernetes node selector operators. Gte and Lte are specific to NodePool requirements.
 pub(crate) const IN: &str = "In";

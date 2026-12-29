@@ -20,7 +20,7 @@ use futures_util::{TryStreamExt, stream};
 use http::StatusCode;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::api::{DeleteParams, EvictParams, ListParams, Preconditions};
 use kube::core::FinalizerExt;
 use kube::{Api, ResourceExt};

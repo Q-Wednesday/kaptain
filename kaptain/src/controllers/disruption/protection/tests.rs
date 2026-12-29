@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use http::{Method, StatusCode};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
-use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty};
+use kaptain_api::core::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty};
 use kube::client::Body;
 use kube::{Api, Client};
 use tokio::time::Instant;

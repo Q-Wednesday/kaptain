@@ -14,7 +14,7 @@
 
 //! Kubernetes node labels and values shared by controllers and providers.
 
-pub(crate) use kaptain_api::v1alpha1::common::LABEL_REGISTERED;
+pub(crate) use kaptain_api::core::v1alpha1::common::LABEL_REGISTERED;
 
 pub(crate) const LABEL_ARCH: &str = "kubernetes.io/arch";
 pub(crate) const ARCH_AMD64: &str = "amd64";

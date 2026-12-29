@@ -20,8 +20,8 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kaptain_api::v1alpha1::AWSNodeTemplateSpec;
-use kaptain_api::v1alpha1::aws_node_template::{
+use kaptain_api::aws::v1alpha1::AWSNodeTemplateSpec;
+use kaptain_api::aws::v1alpha1::node_template::{
     AMIFamily, BlockDeviceMapping, EBSVolume, VolumeType,
 };
 use thiserror::Error;

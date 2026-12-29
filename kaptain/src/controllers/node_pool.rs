@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
-use kaptain_api::v1alpha1::node_pool::{NodePoolStatus, PoolLifecycle};
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::core::v1alpha1::node_pool::{NodePoolStatus, PoolLifecycle};
+use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::api::PostParams;
 use kube::runtime::controller::Action;
 use kube::runtime::reflector::{ObjectRef, Store};

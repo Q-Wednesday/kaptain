@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use kaptain_api::v1alpha1::node_pool::RequirementOperator::{
+use kaptain_api::core::v1alpha1::node_pool::RequirementOperator::{
     self, DoesNotExist, Exists, Gt, Gte, In, NotIn,
 };
 use kube::Resource;
