@@ -178,7 +178,7 @@ metadata:
   name: worker
   generation: 1
 spec:
-  templateRef: {kind: AWSNodeTemplate, name: default}
+  templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}
   requirements: []
 "#,
     )
@@ -438,7 +438,7 @@ async fn recheck_rejects_changed_requests_binding_and_new_nominations() {
 #[tokio::test]
 async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows() {
     let pool: NodePool = serde_saphyr::from_str(
-        "metadata: {name: workers}\nspec:\n  templateRef: {kind: AWSNodeTemplate, name: default}\n  limits: {cpu: '18'}",
+        "metadata: {name: workers}\nspec:\n  templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}\n  limits: {cpu: '18'}",
     ).unwrap();
     let pools = [PoolView {
         pool: &pool,
@@ -511,7 +511,7 @@ async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows
 
 fn ready_pool() -> NodePool {
     let mut pool: NodePool = serde_saphyr::from_str(
-        "metadata: {name: workers, uid: pool, generation: 1}\nspec:\n  templateRef: {kind: AWSNodeTemplate, name: default}",
+        "metadata: {name: workers, uid: pool, generation: 1}\nspec:\n  templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}",
     ).unwrap();
     set_ready(
         &mut pool.status.get_or_insert_default().conditions,
@@ -707,7 +707,7 @@ fn priced_scheduler(pods: Vec<Pod>, source: &NodeInstance) -> Scheduler<PricedCa
     template.status.get_or_insert_default().conditions = ready.clone();
 
     let mut pool: NodePool = serde_saphyr::from_str(
-        "metadata: {name: workers, generation: 1}\nspec:\n  templateRef: {kind: AWSNodeTemplate, name: default}\n  requirements: [{key: kaptain.sh/capacity-type, operator: In, values: [spot]}]",
+        "metadata: {name: workers, generation: 1}\nspec:\n  templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}\n  requirements: [{key: kaptain.sh/capacity-type, operator: In, values: [spot]}]",
     )
     .unwrap();
     pool.status.get_or_insert_default().conditions = ready;

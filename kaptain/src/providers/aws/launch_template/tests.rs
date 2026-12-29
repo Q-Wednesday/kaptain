@@ -57,7 +57,7 @@ fn instance_for(types: &[&str], zones: &[&str], capacity: CapacityType) -> NodeI
             "kubernetes.io/arch": "amd64"
         }},
         "spec": {
-            "templateRef": {"kind":"AWSNodeTemplate","name":"aws-default"},
+            "templateRef": {"group":"aws.kaptain.sh","kind":"AWSNodeTemplate","name":"aws-default"},
             "requirements": [
                 {"key":LABEL_INSTANCE_TYPE,"operator":"In","values":types},
                 {"key":LABEL_ZONE,"operator":"In","values":zones},

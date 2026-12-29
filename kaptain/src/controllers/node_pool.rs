@@ -25,11 +25,11 @@ use kube::runtime::controller::Action;
 use kube::runtime::reflector::{ObjectRef, Store};
 use kube::{Api, Client, Resource, ResourceExt};
 
-use self::TemplateResolution::{Deleting, Failed, NotFound, Resolved, UnsupportedKind};
+use self::TemplateResolution::{Deleting, Failed, NotFound, Resolved, UnsupportedGroupKind};
 use super::conditions::{
     READY, RESOLUTION_FAILED, STATUS_FALSE, STATUS_TRUE, STATUS_UNKNOWN, TEMPLATE_DELETING,
-    TEMPLATE_NOT_FOUND, TEMPLATE_REF_RESOLVED, UNSUPPORTED_KIND, condition_status, set_condition,
-    set_ready,
+    TEMPLATE_NOT_FOUND, TEMPLATE_REF_RESOLVED, UNSUPPORTED_GROUP_KIND, condition_status,
+    set_condition, set_ready,
 };
 use super::defaults::REFRESH_INTERVAL;
 use crate::labels::LABEL_NODE_POOL;
@@ -44,7 +44,7 @@ pub(super) fn controller_owner(ni: &NodeInstance) -> Option<&OwnerReference> {
 
 // Recovery must still recognize the owner if the mutable pool label changed.
 pub(super) fn owned_by(pool: &NodePool, ni: &NodeInstance) -> bool {
-    ni.spec.template_ref.kind == pool.spec.template_ref.kind
+    ni.spec.template_ref.same_type_as(&pool.spec.template_ref)
         && controller_owner(ni).is_some_and(|owner| pool.metadata.uid.as_ref() == Some(&owner.uid))
 }
 
@@ -90,13 +90,9 @@ fn referencing_pools<T: Resource<DynamicType = ()>>(
     node_pool_store: &Store<NodePool>,
     template: &T,
 ) -> Vec<ObjectRef<NodePool>> {
-    let kind = T::kind(&());
     let name = template.name_any();
     node_pool_store
-        .state_filter(|pool| {
-            let reference = &pool.spec.template_ref;
-            reference.kind == kind && reference.name == name
-        })
+        .state_filter(|pool| pool.spec.template_ref.refers_to::<T>(&name))
         .into_iter()
         .map(|pool| ObjectRef::from_obj(pool.as_ref()))
         .collect()
@@ -128,7 +124,7 @@ impl<T: NodeTemplate> Reconciler for Controller<T> {
 
 enum TemplateResolution<T> {
     Resolved(Arc<T>),
-    UnsupportedKind,
+    UnsupportedGroupKind,
     NotFound,
     Deleting,
     Failed,
@@ -141,10 +137,15 @@ async fn resolve_template<T: NodeTemplate>(
     let template_kind = T::kind(&());
     let reference = &pool.spec.template_ref;
     let name = &reference.name;
-    let (resolution, message) = if reference.kind != template_kind {
+    let (resolution, message) = if !reference.is_type::<T>() {
         (
-            UnsupportedKind,
-            format!("Expected {template_kind}, got {}", reference.kind),
+            UnsupportedGroupKind,
+            format!(
+                "Expected {}/{template_kind}, got {}/{}",
+                T::group(&()),
+                reference.group,
+                reference.kind
+            ),
         )
     } else {
         match template_store.get(&ObjectRef::new(name)).await {
@@ -163,7 +164,7 @@ async fn resolve_template<T: NodeTemplate>(
             TEMPLATE_REF_RESOLVED,
             Action::requeue(REFRESH_INTERVAL),
         ),
-        UnsupportedKind => (STATUS_FALSE, UNSUPPORTED_KIND, Action::await_change()),
+        UnsupportedGroupKind => (STATUS_FALSE, UNSUPPORTED_GROUP_KIND, Action::await_change()),
         NotFound => (STATUS_FALSE, TEMPLATE_NOT_FOUND, retry),
         Deleting => (STATUS_FALSE, TEMPLATE_DELETING, retry),
         Failed => (STATUS_UNKNOWN, RESOLUTION_FAILED, retry),

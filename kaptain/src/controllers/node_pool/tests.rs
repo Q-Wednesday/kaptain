@@ -71,9 +71,12 @@ fn referencing_pool(name: &str, kind: &str, template: &str) -> NodePool {
 }
 
 #[test]
-fn template_events_target_only_pools_referencing_the_same_kind_and_name() {
+fn template_events_target_only_pools_referencing_the_same_group_kind_and_name() {
     let (store, mut writer) = reflector::store();
+    let mut other_group = referencing_pool("pool-e", KIND, "shared");
+    other_group.spec.template_ref.group = "other.example.com".into();
     for pool in [
+        other_group,
         referencing_pool("pool-a", KIND, "shared"),
         referencing_pool("pool-b", KIND, "shared"),
         referencing_pool("pool-c", KIND, "other"),
@@ -179,17 +182,24 @@ async fn readiness_follows_the_current_template_generation() {
 }
 
 #[tokio::test]
-async fn unsupported_kind_ignores_a_cached_template_with_the_same_name() {
+async fn unsupported_group_or_kind_ignores_a_cached_template_with_the_same_name() {
     let (templates, mut writer) = template_store();
     writer.apply_watcher_event(&Event::Apply(template()));
-    let mut pool = pool();
-    pool.spec.template_ref.kind = "OtherTemplate".into();
-    let (status, action) = resolve_template(&pool, &templates).await;
-    assert_eq!(action, Action::await_change());
-    let resolved = condition(&status, TEMPLATE_REF_RESOLVED);
-    assert_eq!(resolved.status, "False");
-    assert_eq!(resolved.reason, "UnsupportedKind");
-    assert_eq!(condition(&status, READY).status, "False");
+    for (group, kind) in [
+        ("other.example.com", KIND),
+        ("aws.kaptain.sh", "OtherTemplate"),
+    ] {
+        let mut pool = pool();
+        pool.spec.template_ref.group = group.into();
+        pool.spec.template_ref.kind = kind.into();
+        let (status, action) = resolve_template(&pool, &templates).await;
+        assert_eq!(action, Action::await_change());
+        let resolved = condition(&status, TEMPLATE_REF_RESOLVED);
+        assert_eq!(resolved.status, "False");
+        assert_eq!(resolved.reason, "UnsupportedGroupKind");
+        assert!(resolved.message.contains(&format!("{group}/{kind}")));
+        assert_eq!(condition(&status, READY).status, "False");
+    }
 }
 
 #[tokio::test]

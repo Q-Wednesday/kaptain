@@ -24,7 +24,7 @@ use crate::providers::instance::InstanceProvider;
 pub(super) fn instance() -> NodeInstance {
     serde_json::from_value(json!({
         "metadata": {"generation": 1, "labels": {LABEL_INSTANCE_TYPE: "m5.large"}},
-        "spec": {"templateRef": {"kind": "AWSNodeTemplate", "name": "default"}, "requirements": []},
+        "spec": {"templateRef": {"group": "aws.kaptain.sh", "kind": "AWSNodeTemplate", "name": "default"}, "requirements": []},
         "status": {"imageID": "ami-test"}
     }))
     .unwrap()

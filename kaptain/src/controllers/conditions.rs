@@ -49,7 +49,7 @@ const UNHEALTHY_DEPENDENTS: &str = "UnhealthyDependents";
 const RECONCILING_DEPENDENTS: &str = "ReconcilingDependents";
 
 pub(crate) const TEMPLATE_REF_RESOLVED: &str = "TemplateRefResolved";
-pub(crate) const UNSUPPORTED_KIND: &str = "UnsupportedKind";
+pub(crate) const UNSUPPORTED_GROUP_KIND: &str = "UnsupportedGroupKind";
 pub(crate) const TEMPLATE_NOT_FOUND: &str = "TemplateNotFound";
 pub(crate) const TEMPLATE_DELETING: &str = "TemplateDeleting";
 

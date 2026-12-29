@@ -38,7 +38,7 @@ use crate::providers::drift::DRIFTED;
 pub(super) fn pool() -> NodePool {
     serde_json::from_value(json!({
         "metadata": {"name": "workers", "uid": "pool", "resourceVersion": "9"},
-        "spec": {"templateRef": {"kind": "AWSNodeTemplate", "name": "default"}}
+        "spec": {"templateRef": {"group": "aws.kaptain.sh", "kind": "AWSNodeTemplate", "name": "default"}}
     }))
     .unwrap()
 }
@@ -49,7 +49,7 @@ pub(super) fn worker() -> (NodeInstance, Node) {
             "ownerReferences":[{"apiVersion":"kaptain.sh/v1alpha1","kind":"NodePool",
                 "controller":true,"name":"workers","uid":"pool"}],
             "labels":{LABEL_NODE_POOL:"workers"}},
-        "spec":{"templateRef":{"kind":"AWSNodeTemplate","name":"default"},"requirements":[]},
+        "spec":{"templateRef":{"group":"aws.kaptain.sh","kind":"AWSNodeTemplate","name":"default"},"requirements":[]},
         "status":{"nodeName":"node","providerID":"example:///one","powerState":"Running",
             "conditions": (["Initialized","Ready"].map(|kind| json!({
                 "type":kind,"status":"True","reason":kind,"observedGeneration":1,
@@ -202,7 +202,6 @@ pub(super) fn controller_with_uri(
         activity: Activity::default(),
         recent_notices: HashMap::new(),
         queue: HashMap::new(),
-        kind: "AWSNodeTemplate".into(),
     }
 }
 

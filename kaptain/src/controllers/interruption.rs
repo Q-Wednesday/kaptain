@@ -143,7 +143,7 @@ where
         let Some(ni) = self.instance_api.get_opt(&cached_ni.name_any()).await? else {
             return Ok(Action::await_change());
         };
-        if ni.uid() != cached_ni.uid() {
+        if ni.uid() != cached_ni.uid() || !ni.spec.template_ref.is_type::<C::Template>() {
             return Ok(Action::await_change());
         }
 

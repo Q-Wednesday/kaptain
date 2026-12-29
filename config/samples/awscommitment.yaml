@@ -1,5 +1,5 @@
 # Names, amounts, and counts are illustrative.
-apiVersion: kaptain.sh/v1alpha1
+apiVersion: aws.kaptain.sh/v1alpha1
 kind: AWSCommitment
 metadata:
   name: aws-compute-baseline
@@ -10,7 +10,7 @@ spec:
     term: 1y
     paymentOption: NoUpfront
 ---
-apiVersion: kaptain.sh/v1alpha1
+apiVersion: aws.kaptain.sh/v1alpha1
 kind: AWSCommitment
 metadata:
   name: aws-instance-baseline
@@ -23,7 +23,7 @@ spec:
     term: 1y
     paymentOption: NoUpfront
 ---
-apiVersion: kaptain.sh/v1alpha1
+apiVersion: aws.kaptain.sh/v1alpha1
 kind: AWSCommitment
 metadata:
   name: aws-reserved-baseline

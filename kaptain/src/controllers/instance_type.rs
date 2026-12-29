@@ -142,7 +142,7 @@ impl<C: InstanceCatalog> CandidateResolver<C> {
 pub(super) fn active_pool<T: NodeTemplate>(pool: &NodePool) -> bool {
     pool.metadata.deletion_timestamp.is_none()
         && matches!(pool.spec.lifecycle, PoolLifecycle::Active)
-        && pool.spec.template_ref.kind == T::kind(&())
+        && pool.spec.template_ref.is_type::<T>()
         && pool.status.as_ref().is_some_and(|status| {
             condition_status(&status.conditions, READY, pool.metadata.generation) == STATUS_TRUE
         })

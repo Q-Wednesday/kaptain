@@ -5,10 +5,12 @@ metadata:
   name: general-on-demand
 spec:
   templateRef:
+    group: aws.kaptain.sh
     kind: AWSNodeTemplate
     name: aws-default
   commitmentRefs:
-    - kind: AWSCommitment
+    - group: aws.kaptain.sh
+      kind: AWSCommitment
       name: aws-compute-baseline
   priority: 50
   requirements:

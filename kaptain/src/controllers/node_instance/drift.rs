@@ -106,8 +106,13 @@ impl DriftCheck<'_> {
             return DriftStatus::Changed(
                 TEMPLATE_REF_CHANGED,
                 format!(
-                    "NodePool templateRef changed from {}/{} to {}/{}",
-                    original.kind, original.name, current.kind, current.name
+                    "NodePool templateRef changed from {}/{}/{} to {}/{}/{}",
+                    original.group,
+                    original.kind,
+                    original.name,
+                    current.group,
+                    current.kind,
+                    current.name
                 ),
             );
         }
