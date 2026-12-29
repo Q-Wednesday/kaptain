@@ -67,10 +67,11 @@ pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
         id: &str,
     ) -> impl Future<Output = Result<Termination, Self::Error>> + Send;
 
-    fn launched_resources(
+    /// Validate the observed launch and resolve its capacity and allocatable resources.
+    fn resolve_launch(
         &self,
         template: &Self::Template,
-        machine: &str,
+        instance: &CloudInstance,
         cpu_baseline: Option<&str>,
     ) -> impl Future<Output = Result<InstanceResources, Self::Error>> + Send;
 
@@ -106,8 +107,8 @@ pub(crate) struct CloudInstance {
     pub(crate) instance_type: Option<String>,
     pub(crate) zone: Option<String>,
     pub(crate) image_id: Option<String>,
-    pub(crate) subnet_id: Option<String>,
-    pub(crate) security_group_ids: Vec<String>,
+    /// Confirmed provider observations. Omitted keys retain their previous values.
+    pub(crate) annotations: BTreeMap<String, String>,
     pub(crate) capacity_type: CapacityType,
     pub(crate) power_state: PowerState,
 }

@@ -31,6 +31,7 @@ use crate::controllers::conditions::{
     STATUS_TRUE, STATUS_UNKNOWN, current_condition, set_condition, set_ready,
 };
 use crate::controllers::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS};
+use crate::controllers::ops::replace_versioned;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};
 use crate::model::resources::resource_list;
 use crate::providers::instance::{CloudInstance, InstanceProvider};
@@ -171,14 +172,17 @@ pub(super) async fn delete_failed(
     Ok(Action::await_change())
 }
 
-fn instance_labels(instance: &CloudInstance) -> impl Iterator<Item = (&'static str, &str)> {
-    [
+pub(super) fn apply_instance_metadata(ni: &mut NodeInstance, instance: &mut CloudInstance) {
+    for (key, value) in [
         (LABEL_INSTANCE_TYPE, instance.instance_type.as_deref()),
         (LABEL_ZONE, instance.zone.as_deref()),
         (LABEL_CAPACITY_TYPE, Some(instance.capacity_type.as_str())),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| Some((key, value?)))
+    ] {
+        if let Some(value) = value {
+            ni.labels_mut().insert(key.into(), value.into());
+        }
+    }
+    ni.annotations_mut().append(&mut instance.annotations);
 }
 
 impl<P: InstanceProvider> Controller<P> {
@@ -186,11 +190,9 @@ impl<P: InstanceProvider> Controller<P> {
     pub(super) async fn created(
         &self,
         mut ni: NodeInstance,
-        instance: CloudInstance,
+        mut instance: CloudInstance,
     ) -> Result<Action, Error> {
-        for (key, value) in instance_labels(&instance) {
-            ni.labels_mut().insert(key.into(), value.into());
-        }
+        apply_instance_metadata(&mut ni, &mut instance);
         self.record(ni, &Launch::Created { id: instance.id })
             .await?;
         Ok(Action::await_change())
@@ -230,7 +232,7 @@ impl<P: InstanceProvider> Controller<P> {
     }
 
     pub(super) async fn publish(&self, ni: &NodeInstance, id: &str) -> Result<Action, Error> {
-        let instance = self
+        let mut instance = self
             .provider
             .get_instance(uid(ni)?, Some(id))
             .await
@@ -241,35 +243,32 @@ impl<P: InstanceProvider> Controller<P> {
                 .rejected(ni, "Instance terminated before launch completed".into())
                 .await;
         }
-        // Launch responses can omit labels. Persist the confirmed values before publishing status.
-        if instance_labels(&instance)
-            .any(|(key, value)| ni.labels().get(key).map(String::as_str) != Some(value))
-        {
-            return self.created(ni.clone(), instance).await;
-        }
-        let (Some(machine), Some(zone), Some(image)) =
-            (instance.instance_type, instance.zone, instance.image_id)
-        else {
-            return Err(Error::Invalid("instance details are incomplete"));
-        };
         let template = self.template(ni).await?;
         let baseline = ni.spec.cpu_normalization_baseline.as_deref();
         let resources = self
             .provider
-            .launched_resources(&template, &machine, baseline)
+            .resolve_launch(&template, &instance, baseline)
             .await
             .map_err(Error::instance)?;
-        let mut status = launch_status(ni, STATUS_TRUE, String::new());
-        status.provider_id = Some(self.provider.provider_id(&zone, id));
-        status.image_id = Some(image);
-        status.subnet_id = instance.subnet_id.clone();
-        status.security_group_ids = instance.security_group_ids;
+        // Publish status against the resource version that carries the confirmed metadata.
+        let mut updated = ni.clone();
+        apply_instance_metadata(&mut updated, &mut instance);
+        let zone = instance
+            .zone
+            .as_deref()
+            .ok_or(Error::Invalid("missing instance zone"))?;
+        if updated.metadata != ni.metadata {
+            updated = replace_versioned(&self.api, &updated).await?;
+        }
+        let mut status = launch_status(&updated, STATUS_TRUE, String::new());
+        status.provider_id = Some(self.provider.provider_id(zone, id));
+        status.image_id = instance.image_id;
         status.power_state = Some(instance.power_state);
         status.capacity = resources.capacity.resources;
         status.allocatable = resource_list(resources.allocatable);
         status.cpu_normalization_ratio = resources.cpu_ratio.map(|r| r.to_plain_string());
-        self.save_status(ni, status).await?;
-        tracing::info!(node_instance = %ni.name_any(), id, machine, zone, subnet = instance.subnet_id, "Launched instance");
+        self.save_status(&updated, status).await?;
+        tracing::info!(node_instance = %ni.name_any(), id, machine = instance.instance_type, zone, "Launched instance");
         Ok(Action::await_change())
     }
 }

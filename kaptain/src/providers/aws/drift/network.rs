@@ -18,7 +18,9 @@ use std::collections::BTreeSet;
 
 use kaptain_api::v1alpha1::aws_node_template::{SecurityGroup, Subnet};
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kube::ResourceExt;
 
+use crate::providers::aws::instance::{SECURITY_GROUP_IDS, SUBNET_ID};
 use crate::providers::aws::{SECURITY_GROUPS_READY, SUBNETS_READY};
 use crate::providers::drift::{DRIFTED, DriftStatus};
 use crate::runtime::conditions::{STATUS_FALSE, STATUS_TRUE, condition_status, current_condition};
@@ -42,7 +44,7 @@ pub(super) fn check(ni: &NodeInstance, template: &AWSNodeTemplate) -> DriftStatu
 }
 
 fn subnet_drift(ni: &NodeInstance, subnets: &[Subnet]) -> DriftStatus {
-    let id = ni.status.as_ref().and_then(|s| s.subnet_id.as_deref());
+    let id = ni.annotations().get(SUBNET_ID).map(String::as_str);
     let matches = match id {
         None | Some("") => None,
         Some(_) if subnets.is_empty() => previous_match(ni, SUBNET_CHANGED),
@@ -63,17 +65,17 @@ fn subnet_drift(ni: &NodeInstance, subnets: &[Subnet]) -> DriftStatus {
 
 fn security_group_drift(ni: &NodeInstance, groups: &[SecurityGroup]) -> DriftStatus {
     let ids = ni
-        .status
-        .as_ref()
-        .map(|s| s.security_group_ids.as_slice())
+        .annotations()
+        .get(SECURITY_GROUP_IDS)
+        .map(String::as_str)
         .unwrap_or_default();
-    let matches = if ids.is_empty() || ids.iter().any(String::is_empty) {
+    let ids: BTreeSet<_> = ids.split(',').map(str::trim).collect();
+    let matches = if ids.contains("") {
         None
     } else if groups.is_empty() {
         previous_match(ni, SECURITY_GROUPS_CHANGED)
     } else {
-        let expected: BTreeSet<_> = groups.iter().map(|g| &g.id).collect();
-        Some(expected == ids.iter().collect())
+        Some(ids == groups.iter().map(|g| g.id.as_str()).collect())
     };
     match matches {
         Some(true) => DriftStatus::Current,
