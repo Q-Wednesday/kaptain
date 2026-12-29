@@ -24,13 +24,13 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::NodeInstanceStatus;
 use kube::ResourceExt;
-use kube::core::{FinalizerExt, PartialObjectMeta};
+use kube::core::FinalizerExt;
 use kube::runtime::controller::Action;
-use serde_json::{Value, json};
 
 use self::Registration::{InitializationTimedOut, Matched, Multiple, TimedOut, Waiting};
 use super::drift::DriftCheck;
 use super::{Controller, Error, FINALIZER, metadata, status};
+use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::conditions::{
     EPHEMERAL_TAINTS_EXIST, LAUNCHED, NODE_NOT_READY, READY, REGISTERED, RESOURCE_NOT_REGISTERED,
     STARTUP_TAINTS_EXIST, has_condition, ready_status, true_since,
@@ -38,7 +38,7 @@ use crate::controllers::conditions::{
 use crate::controllers::defaults::{
     DRIFT_REFRESH_INTERVAL, INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECONDS,
 };
-use crate::controllers::ops::patch_node;
+use crate::controllers::ops::replace_versioned;
 use crate::labels::{
     LABEL_CAPACITY_TYPE, LABEL_INITIALIZED, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_REGISTERED,
     LABEL_ZONE,
@@ -128,14 +128,12 @@ impl<P: DriftProvider> Controller<P> {
                 return Ok(Action::await_change());
             }
             // Backfill protection for Nodes registered before the finalizer was introduced.
-            if has_condition(ni, REGISTERED)
-                && let Some(patch) = finalizer_patch(node)
-            {
-                patch_node(&self.node_api, node, patch).await?;
+            if has_condition(ni, REGISTERED) && !node.has_finalizer(FINALIZER) {
+                let mut updated = node.as_ref().clone();
+                updated.add_finalizer(FINALIZER);
+                replace_versioned(&self.node_api, &updated).await?;
                 // The Node watch skips finalizer updates for ready instances.
-                if !ready {
-                    return Ok(Action::await_change());
-                }
+                return Ok(Action::requeue(CONFLICT_RETRY_INTERVAL));
             }
         }
         if ready {
@@ -195,13 +193,19 @@ impl<P: DriftProvider> Controller<P> {
         self.update_drift(check, &mut status.conditions).await;
         // A status write changes resourceVersion. Sync the snapshot on its watch event.
         if !self.save_status(ni, status).await?
-            && let (Some(node), Some(update)) = (node, pending)
+            && let Some(update) = pending
         {
+            if let Some(updated) = update.node {
+                replace_versioned(&self.node_api, &updated).await?;
+            }
             if !update.pending_labels.is_empty() {
-                patch_node(&self.node_api, node, update.patch).await?;
                 return Ok(Action::requeue(CONFLICT_RETRY_INTERVAL));
             }
-            self.sync_pool_changes(ni, node, update).await?;
+            let mut updated = ni.clone();
+            updated
+                .annotations_mut()
+                .insert(NODE_POOL_SNAPSHOT.into(), update.snapshot);
+            replace_versioned(&self.api, &updated).await?;
         }
         Ok(Action::requeue(DRIFT_REFRESH_INTERVAL))
     }
@@ -221,29 +225,19 @@ impl<P: DriftProvider> Controller<P> {
             .registration_labels(machine)
             .await
             .ok_or(Error::Invalid("launched instance type is unavailable"))?;
-        if let Some(patch) = registration_patch(ni, node, labels, initialized) {
-            patch_node(&self.node_api, node, patch).await?;
+        if let Some(updated) = registration_update(ni, node, labels, initialized) {
+            replace_versioned(&self.node_api, &updated).await?;
         }
         Ok(())
     }
 }
 
-fn finalizer_patch(node: &Node) -> Option<Value> {
-    if node.has_finalizer(FINALIZER) {
-        return None;
-    }
-    let mut patch = PartialObjectMeta::<Node>::default();
-    patch.finalizers_mut().extend_from_slice(node.finalizers());
-    patch.add_finalizer(FINALIZER);
-    Some(json!(patch))
-}
-
-pub(super) fn registration_patch(
+pub(super) fn registration_update(
     ni: &NodeInstance,
     node: &Node,
     mut labels: BTreeMap<String, String>,
     initialized: bool,
-) -> Option<Value> {
+) -> Option<Node> {
     for key in [
         LABEL_NODE_POOL,
         LABEL_INSTANCE_TYPE,
@@ -258,30 +252,24 @@ pub(super) fn registration_patch(
     if initialized {
         labels.insert(LABEL_INITIALIZED.into(), "true".into());
     }
-    labels.retain(|key, value| node.labels().get(key) != Some(value));
-    let taints = node.spec.as_ref()?.taints.as_deref().unwrap_or_default();
-    let keep: Vec<_> = taints
-        .iter()
-        .filter(|t| t.key != TAINT_UNREGISTERED || t.effect != NO_EXECUTE)
-        .collect();
-    let mut patch = finalizer_patch(node).unwrap_or_default();
+    let mut updated = node.clone();
+    updated.add_finalizer(FINALIZER);
+    updated.labels_mut().extend(labels);
     // Normalized nodes keep the bootstrap taint until node-side setup releases it.
-    if ni.spec.cpu_normalization_baseline.is_some()
-        && let Some(ratio) = ni
+    if ni.spec.cpu_normalization_baseline.is_some() {
+        if let Some(ratio) = ni
             .status
             .as_ref()
             .and_then(|s| s.cpu_normalization_ratio.as_ref())
-        && node.annotations().get(CPU_NORMALIZATION_RATIO) != Some(ratio)
-    {
-        patch["metadata"]["annotations"][CPU_NORMALIZATION_RATIO] = json!(ratio);
+        {
+            updated
+                .annotations_mut()
+                .insert(CPU_NORMALIZATION_RATIO.into(), ratio.clone());
+        }
+    } else if let Some(taints) = &mut updated.spec.as_mut()?.taints {
+        taints.retain(|t| t.key != TAINT_UNREGISTERED || t.effect != NO_EXECUTE);
     }
-    if !labels.is_empty() {
-        patch["metadata"]["labels"] = json!(labels);
-    }
-    if keep.len() != taints.len() && ni.spec.cpu_normalization_baseline.is_none() {
-        patch["spec"] = json!({"taints": keep});
-    }
-    (!patch.is_null()).then_some(patch)
+    (updated != *node).then_some(updated)
 }
 
 pub(in crate::controllers) fn initialization_blocker(

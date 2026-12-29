@@ -32,15 +32,14 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::node_pool::{DisruptionRecord, PoolLifecycle};
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
-use kube::api::{Patch, PatchParams};
+use kube::api::PostParams;
 use kube::{Api, Client, Resource, ResourceExt};
-use serde_json::json;
 use tokio::time::sleep;
 
 pub(super) use self::activity::Activity;
 use self::candidate::{Candidate, Snapshot, Waiting, active_pools};
 use self::planner::Planner;
-use super::ops::patch_node;
+use super::ops::replace_versioned;
 use super::provisioning::{ReplacementWriter, Simulator};
 use crate::model::node::{retiring, retiring_taints};
 use crate::providers::drift::DriftProvider;
@@ -165,7 +164,7 @@ impl Controller {
         if has_marks {
             self.clear_orphan_marks(&pools, &snapshot).await;
         }
-        let retiring_patched = if has_retiring {
+        let retiring_updates = if has_retiring {
             self.sync_retiring_taints(&pools, &snapshot).await
         } else {
             HashSet::new()
@@ -176,7 +175,7 @@ impl Controller {
         let mut changed = self
             .process_queue(planner, &pools, &snapshot, &mut selection)
             .await;
-        changed.extend(retiring_patched);
+        changed.extend(retiring_updates);
         for reason in strategy::ORDER {
             let mut candidates = selection.take(reason);
             candidates.retain(|pool, _| !changed.contains(*pool));
@@ -229,15 +228,16 @@ impl Controller {
                     return None;
                 }
                 let taints = retiring_taints(node, pool.spec.lifecycle == PoolLifecycle::Retiring)?;
-                // Defer planning until the next snapshot, including failed patches.
+                // Defer planning until the next snapshot, including failed updates.
                 changed.insert(pool.name_any());
                 Some((node, taints))
             })
             .collect();
         stream::iter(updates)
             .for_each_concurrent(MAX_STATUS_UPDATES, |(node, taints)| async move {
-                let patch = json!({"spec": {"taints": taints}});
-                if let Err(error) = patch_node(&self.node_api, node, patch).await {
+                let mut updated = node.clone();
+                updated.spec.get_or_insert_default().taints = Some(taints);
+                if let Err(error) = replace_versioned(&self.node_api, &updated).await {
                     if error.is_conflict() {
                         tracing::debug!(node = node.name_any(), "Node changed while updating retiring taint");
                     } else {
@@ -258,17 +258,11 @@ impl Controller {
     }
 
     async fn record_activity(&self, ni: &NodeInstance, last: Timestamp) {
-        let patch = json!({
-            "metadata": {"resourceVersion": ni.resource_version()},
-            "status": {"lastPodEventTime": Time(last)}
-        });
+        let mut updated = ni.clone();
+        updated.status.get_or_insert_default().last_pod_event_time = Some(Time(last));
         if let Err(error) = self
             .instance_api
-            .patch_status(
-                &ni.name_any(),
-                &PatchParams::default(),
-                &Patch::Merge(patch),
-            )
+            .replace_status(&ni.name_any(), &PostParams::default(), &updated)
             .await
         {
             if error.is_conflict() {

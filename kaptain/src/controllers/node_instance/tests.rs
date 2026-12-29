@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use super::launch::{can_replay, retry_choice};
 use super::metadata::node_update;
-use super::registration::{Registration, registration, registration_patch};
+use super::registration::{Registration, registration, registration_update};
 use super::termination::{evict_pods, wait_for_volumes};
 use super::{ATTEMPT, Cleanup, Error, FINALIZER, LiveList, Registrations, cleanup_target, status};
 use crate::controllers::NODE_POOL_SNAPSHOT;
@@ -44,7 +44,6 @@ use crate::controllers::conditions::{
     REGISTRATION_TIMEOUT, RESOURCE_NOT_REGISTERED, STARTUP_TAINTS_EXIST, STATUS_FALSE, STATUS_TRUE,
     current_condition, has_condition,
 };
-use crate::controllers::ops::versioned_patch;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_REGISTERED, LABEL_ZONE};
 use crate::model::instance_type::CapacityType::{OnDemand, Spot};
 use crate::providers::aws::AWSProvider;
@@ -129,7 +128,7 @@ status:
 }
 
 #[test]
-fn pool_labels_patch_only_changes_since_the_snapshot() {
+fn pool_labels_apply_only_changes_since_the_snapshot() {
     let mut ni = worker();
     let mut snapshot = json!({
         "templateRef": {"kind": "AWSNodeTemplate", "name": "original"},
@@ -150,11 +149,15 @@ fn pool_labels_patch_only_changes_since_the_snapshot() {
     );
     let mut node = Node::default();
     node.labels_mut().insert("retire".into(), "yes".into());
+    node.labels_mut().insert("external".into(), "keep".into());
     let update = node_update(&ni, &pool, &node).unwrap();
+    let updated = update.node.unwrap();
     assert_eq!(
-        update.patch,
-        json!({"metadata": {"labels": {"team": "new", "retire": null, "example.com/app": "api"}}})
+        json!(updated.labels()),
+        json!({"team": "new", "example.com/app": "api", "external": "keep"})
     );
+    // A retry after the Node write only needs to save the snapshot.
+    assert!(node_update(&ni, &pool, &updated).unwrap().node.is_none());
     snapshot["node"]["labels"] = json!({
         "team": "new", "example.com/app": "api", "stable": "v1", LABEL_ZONE: "az1"
     });
@@ -170,7 +173,7 @@ fn pool_labels_patch_only_changes_since_the_snapshot() {
 #[test]
 fn pool_labels_added_after_launch_can_be_removed_again() {
     let mut ni = worker();
-    let mut node = Node::default();
+    let node = Node::default();
     let spec = json!({"templateRef": ni.spec.template_ref});
     let mut pool = NodePool::new("workers", serde_json::from_value(spec.clone()).unwrap());
     pool.spec
@@ -182,16 +185,13 @@ fn pool_labels_added_after_launch_can_be_removed_again() {
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), spec.to_string());
     let added = node_update(&ni, &pool, &node).unwrap();
-    assert_eq!(
-        added.patch["metadata"]["labels"],
-        json!({"team": "backend"})
-    );
+    let node = added.node.unwrap();
+    assert_eq!(node.labels()["team"], "backend");
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), added.snapshot);
     pool.spec.node = None;
-    node.labels_mut().insert("team".into(), "backend".into());
     let removed = node_update(&ni, &pool, &node).unwrap();
-    assert_eq!(removed.patch["metadata"]["labels"], json!({"team": null}));
+    assert!(!removed.node.unwrap().labels().contains_key("team"));
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), removed.snapshot);
     assert!(node_update(&ni, &pool, &node).is_none());
@@ -217,7 +217,7 @@ fn assert_taints(actual: &Value, expected: &[&Value]) {
 }
 
 #[test]
-fn pool_taints_merge_with_live_taints_and_labels_in_one_patch() {
+fn pool_taints_merge_with_live_taints_and_labels_in_one_update() {
     let old = json!({"key": "team", "value": "old", "effect": "NoSchedule"});
     let retired = json!({"key": "retired", "effect": "PreferNoSchedule"});
     let extra = json!({"key": "team", "value": "external", "effect": "PreferNoSchedule"});
@@ -236,9 +236,10 @@ fn pool_taints_merge_with_live_taints_and_labels_in_one_patch() {
         .unwrap()
         .push(serde_json::from_value(extra.clone()).unwrap());
     let update = node_update(&ni, &pool, &live).unwrap();
-    assert_eq!(update.patch["metadata"]["labels"], json!({"team": "new"}));
+    let updated_node = update.node.unwrap();
+    assert_eq!(updated_node.labels()["team"], "new");
     assert_taints(
-        &update.patch["spec"]["taints"],
+        &json!(updated_node.spec.unwrap().taints),
         &[&extra, &updated, &added, &evict],
     );
     let saved: Value = serde_json::from_str(&update.snapshot).unwrap();
@@ -269,7 +270,7 @@ fn pool_taints_switch_between_no_schedule_and_no_execute() {
     );
     let update = node_update(&ni, &pool, &live).unwrap();
     let expected = [&dedicated, &reserved, &evict];
-    assert_taints(&update.patch["spec"]["taints"], &expected);
+    assert_taints(&json!(update.node.unwrap().spec.unwrap().taints), &expected);
     let saved: Value = serde_json::from_str(&update.snapshot).unwrap();
     assert_taints(&saved["node"]["taints"], &expected);
     assert_eq!(saved["node"]["startupTaints"], startup);
@@ -285,17 +286,17 @@ fn pool_taints_update_and_remove_no_execute() {
     let (mut ni, mut pool, live) =
         taint_change(json!({"taints": [old]}), json!({"taints": [updated]}));
     let update = node_update(&ni, &pool, &live).unwrap();
-    assert_eq!(update.patch["spec"]["taints"], json!([updated]));
+    let live = update.node.unwrap();
+    assert_eq!(json!(live.spec.as_ref().unwrap().taints), json!([updated]));
     let saved: Value = serde_json::from_str(&update.snapshot).unwrap();
     assert_eq!(saved["node"]["taints"], json!([updated]));
 
-    let live: Node = serde_json::from_value(update.patch.clone()).unwrap();
     ni.annotations_mut()
         .insert(NODE_POOL_SNAPSHOT.into(), update.snapshot);
     assert!(node_update(&ni, &pool, &live).is_none());
     pool.spec.node = None;
     let removed = node_update(&ni, &pool, &live).unwrap();
-    assert_eq!(removed.patch["spec"]["taints"], json!([]));
+    assert_eq!(removed.node.unwrap().spec.unwrap().taints, Some(vec![]));
 }
 
 #[test]
@@ -378,17 +379,16 @@ fn registration_requires_one_node_and_removes_only_the_bootstrap_taint() {
     let mut node = worker_node();
     node.finalizers_mut().push("other".into());
     let labels = [(LABEL_INSTANCE_FAMILY.into(), "g5".into())].into();
-    let changes = registration_patch(&ni, &node, labels, false).unwrap();
-    let patch = versioned_patch(&node, changes).unwrap();
-    assert_eq!(patch["metadata"]["resourceVersion"], "42");
-    assert_eq!(patch["metadata"]["finalizers"], json!(["other", FINALIZER]));
-    assert_eq!(patch["metadata"]["labels"][LABEL_REGISTERED], "true");
-    assert_eq!(patch["metadata"]["labels"][LABEL_INSTANCE_FAMILY], "g5");
-    assert_eq!(
-        patch["spec"]["taints"],
-        json!([{"key":"dedicated", "effect":"NoSchedule"}])
-    );
-    assert!(patch["metadata"].get("annotations").is_none());
+    let updated = registration_update(&ni, &node, labels, false).unwrap();
+    assert_eq!(updated.resource_version(), node.resource_version());
+    assert_eq!(updated.finalizers(), ["other", FINALIZER]);
+    assert_eq!(updated.labels()[LABEL_REGISTERED], "true");
+    assert_eq!(updated.labels()[LABEL_INSTANCE_FAMILY], "g5");
+    let taints = updated.spec.as_ref().unwrap().taints.as_ref().unwrap();
+    assert_eq!(taints.len(), 1);
+    assert_eq!(taints[0].key, "dedicated");
+    assert!(updated.annotations().is_empty());
+    assert!(registration_update(&ni, &updated, Default::default(), false).is_none());
     let mut other = node.clone();
     other.metadata.name = Some("other".into());
     let duplicates = [Arc::new(node), Arc::new(other)];
@@ -407,16 +407,10 @@ fn publishing_the_cpu_ratio_keeps_the_bootstrap_taint() {
     ni.status.as_mut().unwrap().cpu_normalization_ratio = Some("1.2".into());
     let mut node = worker_node();
     node.status.as_mut().unwrap().conditions.as_mut().unwrap()[0].status = STATUS_TRUE.into();
-    let patch = registration_patch(&ni, &node, Default::default(), false).unwrap();
-    assert_eq!(
-        patch["metadata"]["annotations"],
-        json!({CPU_NORMALIZATION_RATIO: "1.2"})
-    );
-    assert!(patch.get("spec").is_none());
-
-    node.annotations_mut()
-        .insert(CPU_NORMALIZATION_RATIO.into(), "1.2".into());
-    let nodes = [Arc::new(node)];
+    let updated = registration_update(&ni, &node, Default::default(), false).unwrap();
+    assert_eq!(updated.annotations()[CPU_NORMALIZATION_RATIO], "1.2");
+    assert_eq!(updated.spec, node.spec);
+    let nodes = [Arc::new(updated)];
     let step = registration(&ni, &nodes, &Time(Timestamp::UNIX_EPOCH)).unwrap();
     assert!(matches!(
         step,

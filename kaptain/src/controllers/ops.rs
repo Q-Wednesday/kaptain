@@ -12,58 +12,45 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared Kubernetes patch, cordon, and replacement tracking helpers for controllers.
+//! Shared Kubernetes update, cordon, and replacement tracking helpers for controllers.
 
 use std::collections::HashSet;
 
 use k8s_openapi::api::core::v1::Node;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
-use kube::api::{Patch, PatchParams};
+use kube::api::PostParams;
 use kube::{Api, ResourceExt};
-use serde_json::{Value, json};
+use serde::Serialize;
 
 use super::node_pool::in_retiring_pool;
 use super::{conditions, disruption};
 use crate::model::node::{disrupting, disruption_taints, unschedulable};
-use crate::runtime::SharedStore;
+use crate::runtime::{SharedStore, WatchedResource};
 
-// Reject concurrent changes to metadata used to build the patch.
-pub(super) fn versioned_patch(
-    resource: &impl ResourceExt,
-    mut patch: Value,
-) -> Result<Value, kube::Error> {
-    let version = resource.resource_version().ok_or_else(|| {
-        kube::Error::BuildRequest(kube::core::request::Error::Validation(
-            "missing resourceVersion".into(),
-        ))
-    })?;
-    patch["metadata"]["resourceVersion"] = version.into();
-    Ok(patch)
+// Never turn an update based on a watch snapshot into an unconditional write.
+pub(super) async fn replace_versioned<K: WatchedResource + Serialize>(
+    api: &Api<K>,
+    resource: &K,
+) -> Result<K, kube::Error> {
+    if resource.meta().resource_version.is_none() {
+        return Err(kube::Error::BuildRequest(
+            kube::core::request::Error::Validation("missing resourceVersion".into()),
+        ));
+    }
+    api.replace(&resource.name_any(), &PostParams::default(), resource)
+        .await
 }
 
-pub(super) async fn patch_node(
-    api: &Api<Node>,
-    node: &Node,
-    changes: Value,
-) -> Result<(), kube::Error> {
-    let patch = Patch::Merge(versioned_patch(node, changes)?);
-    api.patch(&node.name_any(), &PatchParams::default(), &patch)
-        .await?;
-    Ok(())
-}
-
-/// Mark a Node unschedulable with the disruption taint. Returns `true` when patched.
+/// Mark a Node unschedulable with the disruption taint. Returns `true` when updated.
 pub(super) async fn cordon_node(api: &Api<Node>, node: &Node) -> Result<bool, kube::Error> {
     if disrupting(node) && unschedulable(node) {
         return Ok(false);
     }
-    let taints = disruption_taints(node, true);
-    patch_node(
-        api,
-        node,
-        json!({"spec": {"unschedulable": true, "taints": taints}}),
-    )
-    .await?;
+    let mut updated = node.clone();
+    let spec = updated.spec.get_or_insert_default();
+    spec.unschedulable = Some(true);
+    spec.taints = Some(disruption_taints(node, true));
+    replace_versioned(api, &updated).await?;
     Ok(true)
 }
 

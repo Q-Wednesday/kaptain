@@ -24,9 +24,8 @@ use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Node;
 use kaptain_api::interruption::INTERRUPTION_ANNOTATION;
-use kube::Api;
-use kube::api::{Patch, PatchParams};
-use serde_json::json;
+use kube::api::PostParams;
+use kube::{Api, ResourceExt};
 use tokio::time::sleep;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -37,7 +36,7 @@ use crate::providers::aws::AWSProvider;
 
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;
 const NODE_NAME_ENV: &str = "NODE_NAME";
-const PATCH_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const UPDATE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) async fn run(config_path: PathBuf) -> Result<(), Box<dyn Error>> {
     init_logging();
@@ -69,7 +68,7 @@ async fn run_provider(nodes: &Api<Node>, node_name: &str, cloud_provider: CloudP
     match cloud_provider {
         CloudProvider::AWS => {
             let mut provider = AWSProvider::load();
-            watch_and_annotate(nodes, node_name, &mut provider, PATCH_RETRY_INTERVAL).await;
+            watch_and_annotate(nodes, node_name, &mut provider, UPDATE_RETRY_INTERVAL).await;
         }
     }
     // Stay idle until the node or pod terminates to avoid unnecessary restarts.
@@ -90,19 +89,9 @@ async fn watch_and_annotate(
         "Observed cloud interruption notice"
     );
     let payload = serde_json::to_string(&notice).expect("serializable interruption notice");
-    let patch = Patch::Merge(json!({
-        "metadata": {
-            "annotations": {
-                INTERRUPTION_ANNOTATION: payload,
-            }
-        }
-    }));
     loop {
-        match nodes
-            .patch(node_name, &PatchParams::default(), &patch)
-            .await
-        {
-            Ok(_) => {
+        match annotate(nodes, node_name, &payload).await {
+            Ok(()) => {
                 tracing::info!(
                     node = node_name,
                     annotation = INTERRUPTION_ANNOTATION,
@@ -123,6 +112,24 @@ async fn watch_and_annotate(
             }
         }
     }
+}
+
+async fn annotate(nodes: &Api<Node>, node_name: &str, payload: &str) -> Result<(), kube::Error> {
+    // Re-read on every retry so concurrent Node updates survive a conflict.
+    let mut node = nodes.get(node_name).await?;
+    if node
+        .annotations()
+        .get(INTERRUPTION_ANNOTATION)
+        .is_some_and(|value| value == payload)
+    {
+        return Ok(());
+    }
+    node.annotations_mut()
+        .insert(INTERRUPTION_ANNOTATION.into(), payload.into());
+    nodes
+        .replace(node_name, &PostParams::default(), &node)
+        .await?;
+    Ok(())
 }
 
 fn init_logging() {

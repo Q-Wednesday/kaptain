@@ -94,7 +94,7 @@ impl Controller {
         if elapsed(first.started_at.0, now, REPLACEMENT_TIMEOUT) {
             return self.cancel_rotation(pool, snapshot, records).await;
         }
-        // The informer can lag behind the successful status patch.
+        // The informer can lag behind the successful status update.
         if !records.iter().all(|record| history(pool).contains(record)) {
             return Ok(CommandState::Waiting);
         }

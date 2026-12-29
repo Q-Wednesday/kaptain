@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::{Method, Request, Response, StatusCode};
@@ -23,7 +22,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::interruption::{INTERRUPTION_ANNOTATION, InterruptionKind, InterruptionNotice};
 use kube::client::Body;
-use kube::{Api, Client};
+use kube::{Api, Client, ResourceExt};
 use serde_json::{Value, json};
 
 use super::*;
@@ -53,53 +52,51 @@ fn json_response(status: StatusCode, body: Value) -> Response<Body> {
 }
 
 #[tokio::test]
-async fn patches_target_node_and_retries_transient_failure() {
-    let calls = Arc::new(Mutex::new(Vec::<(Method, String, Value)>::new()));
-    let calls_ref = calls.clone();
-
+async fn retries_with_the_latest_node_after_an_update_conflict() {
+    let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
+    let mut version = 0;
     let service = tower::service_fn(move |req: Request<Body>| {
-        let calls = calls_ref.clone();
+        assert_eq!(req.uri().path(), "/api/v1/nodes/spot-node-1");
+        if req.method() == Method::GET {
+            version += 1;
+        }
+        let current = version.to_string();
+        let tx = tx.clone();
         async move {
-            let method = req.method().clone();
-            let path = req.uri().path().to_owned();
-            let bytes = req.into_body().collect().await.unwrap().to_bytes();
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
-            let attempt = {
-                let mut calls = calls.lock().unwrap();
-                calls.push((method, path, body));
-                calls.len()
-            };
-            let response = if attempt == 1 {
-                json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({
-                        "kind": "Status",
-                        "apiVersion": "v1",
-                        "status": "Failure",
-                        "message": "apiserver unavailable",
-                        "reason": "InternalError",
-                        "code": 500
-                    }),
-                )
-            } else {
-                json_response(
+            let response = match req.method().clone() {
+                Method::GET => json_response(
                     StatusCode::OK,
                     json!({
-                        "apiVersion": "v1",
-                        "kind": "Node",
-                        "metadata": { "name": "spot-node-1" }
+                        "metadata": {"name": "spot-node-1", "resourceVersion": current,
+                                     "annotations": {"other": current}}
                     }),
-                )
+                ),
+                Method::PUT => {
+                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                    let node: Node = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(node.resource_version().as_ref(), Some(&current));
+                    assert_eq!(node.annotations()["other"], current);
+                    tx.send(node.annotations()[INTERRUPTION_ANNOTATION].clone())
+                        .unwrap();
+                    if current == "1" {
+                        json_response(
+                            StatusCode::CONFLICT,
+                            json!({"status":"Failure","reason":"Conflict","code":409}),
+                        )
+                    } else {
+                        json_response(StatusCode::OK, json!(node))
+                    }
+                }
+                other => panic!("unexpected request {other:?}"),
             };
             Ok::<_, Infallible>(response)
         }
     });
 
-    let nodes: Api<Node> = Api::all(Client::new(service, "default"));
+    let nodes = Api::all(Client::new(service, "default"));
     let notice = sample_notice();
     let expected = serde_json::to_string(&notice).unwrap();
     let mut provider = StaticProvider(Some(notice));
-
     watch_and_annotate(
         &nodes,
         "spot-node-1",
@@ -107,22 +104,14 @@ async fn patches_target_node_and_retries_transient_failure() {
         Duration::from_millis(1),
     )
     .await;
-
-    let recorded = calls.lock().unwrap();
-    assert_eq!(recorded.len(), 2);
-    assert_eq!(recorded[0].0, Method::PATCH);
-    assert_eq!(recorded[0].1, "/api/v1/nodes/spot-node-1");
-    assert_eq!(recorded[1].0, Method::PATCH);
-    assert_eq!(
-        recorded[1].2["metadata"]["annotations"][INTERRUPTION_ANNOTATION],
-        json!(expected)
-    );
+    assert_eq!(writes.try_recv().unwrap(), expected);
+    assert_eq!(writes.try_recv().unwrap(), expected);
 }
 
 #[tokio::test]
 async fn stops_cleanly_when_node_is_missing() {
     let service = tower::service_fn(|req: Request<Body>| async move {
-        assert_eq!(req.method(), Method::PATCH);
+        assert_eq!(req.method(), Method::GET);
         Ok::<_, Infallible>(json_response(
             StatusCode::NOT_FOUND,
             json!({

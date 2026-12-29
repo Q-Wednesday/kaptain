@@ -25,13 +25,12 @@ use k8s_openapi::api::core::v1::Node;
 use kaptain_api::v1alpha1::node_pool::DisruptionRecord;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
-use kube::api::{DeleteParams, Patch, PatchParams, Preconditions};
-use serde_json::json;
+use kube::api::{DeleteParams, PostParams, Preconditions};
 
 use super::candidate::{Snapshot, eligible_since, id};
 use super::planner::{Plan, Planner};
 use super::{Controller, REASON, Waiting, budget, history, strategy};
-use crate::controllers::ops::patch_node;
+use crate::controllers::ops::replace_versioned;
 use crate::controllers::provisioning::{ReplacementWriter, Simulator};
 use crate::model::node::{disrupting, disruption_taints};
 use crate::providers::drift::DriftProvider;
@@ -146,16 +145,10 @@ impl Controller {
         pool: &NodePool,
         records: &[DisruptionRecord],
     ) -> Result<NodePool, kube::Error> {
-        let patch = json!({
-            "metadata": {"resourceVersion": pool.resource_version()},
-            "status": {"disruptions": records}
-        });
+        let mut updated = pool.clone();
+        updated.status.get_or_insert_default().disruptions = records.to_vec();
         self.pool_api
-            .patch_status(
-                &pool.name_any(),
-                &PatchParams::default(),
-                &Patch::Merge(patch),
-            )
+            .replace_status(&pool.name_any(), &PostParams::default(), &updated)
             .await
     }
 
@@ -167,11 +160,18 @@ impl Controller {
     }
 
     async fn mark(&self, node: &Node, reason: Option<&str>) -> Result<(), kube::Error> {
-        let changes = json!({
-            "metadata": {"annotations": {REASON: reason}},
-            "spec": {"taints": disruption_taints(node, reason.is_some())}
-        });
-        patch_node(&self.node_api, node, changes).await
+        let mut updated = node.clone();
+        if let Some(reason) = reason {
+            updated
+                .annotations_mut()
+                .insert(REASON.into(), reason.into());
+        } else {
+            updated.annotations_mut().remove(REASON);
+        }
+        updated.spec.get_or_insert_default().taints =
+            Some(disruption_taints(node, reason.is_some()));
+        replace_versioned(&self.node_api, &updated).await?;
+        Ok(())
     }
 
     async fn delete(&self, ni: &NodeInstance) -> Result<(), kube::Error> {

@@ -250,8 +250,7 @@ struct MockCluster {
     ni: NodeInstance,
     replacement: Option<NodeInstance>,
     pods: Vec<Pod>,
-    node_reply: Node,
-    node_patch: Option<Value>,
+    updated_node: Option<Node>,
     deleted: bool,
 }
 
@@ -270,19 +269,13 @@ impl MockCluster {
             (Method::GET, "/api/v1/pods") => {
                 Ok(json!({"apiVersion": "v1", "kind": "PodList", "items": self.pods}))
             }
-            (Method::PATCH, "/api/v1/nodes/node-spot") => {
-                self.node_patch = Some(body);
-                Ok(json!(self.node_reply))
+            (Method::PUT, "/api/v1/nodes/node-spot") => {
+                self.updated_node = Some(serde_json::from_value(body.clone()).unwrap());
+                Ok(body)
             }
-            (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker-spot") => {
-                if let Some(value) =
-                    body["metadata"]["annotations"][REPLACEMENTS_ANNOTATION].as_str()
-                {
-                    self.ni
-                        .annotations_mut()
-                        .insert(REPLACEMENTS_ANNOTATION.into(), value.to_owned());
-                }
-                Ok(json!(self.ni))
+            (Method::PUT, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker-spot") => {
+                self.ni = serde_json::from_value(body.clone()).unwrap();
+                Ok(body)
             }
             (Method::DELETE, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker-spot") => {
                 self.deleted = true;
@@ -354,8 +347,7 @@ async fn ignores_unannotated_invalid_unmanaged_and_deleting_nodes() {
         ni: deleting_ni,
         replacement: None,
         pods: Vec::new(),
-        node_reply: node.clone(),
-        node_patch: None,
+        updated_node: None,
         deleted: false,
     }));
 
@@ -400,8 +392,7 @@ async fn drain_strategy_records_shortage_and_deletes_without_simulating() {
         ni,
         replacement: None,
         pods: Vec::new(),
-        node_reply: node.clone(),
-        node_patch: None,
+        updated_node: None,
         deleted: false,
     }));
     let scheduler = StubScheduler::new(Some(vec![replacement_instance("rep-1", None, None)]), true);
@@ -418,7 +409,7 @@ async fn drain_strategy_records_shortage_and_deletes_without_simulating() {
         vec![("m5.large".into(), "us-east-1a".into(), CapacityType::Spot)]
     );
     assert!(state.lock().unwrap().deleted);
-    assert!(state.lock().unwrap().node_patch.is_none());
+    assert!(state.lock().unwrap().updated_node.is_none());
     assert!(c.activity.draining().contains("node-spot"));
 }
 
@@ -435,8 +426,7 @@ async fn replace_before_drain_cordons_launches_waits_for_ready_and_survives_rest
             pod("done-1", Some("Job"), "Succeeded"),
             pod("standalone-1", None, "Running"),
         ],
-        node_reply: node.clone(),
-        node_patch: None,
+        updated_node: None,
         deleted: false,
     }));
     let scheduler = StubScheduler::new(
@@ -457,11 +447,7 @@ async fn replace_before_drain_cordons_launches_waits_for_ready_and_survives_rest
     );
     {
         let s = state.lock().unwrap();
-        let patch = s.node_patch.as_ref().unwrap();
-        assert_eq!(patch["spec"]["unschedulable"], json!(true));
-        let taints = patch["spec"]["taints"].as_array().unwrap();
-        assert!(taints.iter().any(|t| t["key"] == "dedicated"));
-        assert!(taints.iter().any(|t| t["key"] == "kaptain.sh/disrupting"));
+        assert_eq!(s.updated_node.as_ref(), Some(&cordoned(node.clone())));
         assert_eq!(
             s.ni.annotations()
                 .get(REPLACEMENTS_ANNOTATION)
@@ -562,8 +548,7 @@ async fn replace_before_drain_falls_back_to_drain_on_deadline_or_unusable_replac
             ni,
             replacement: tracked_rep,
             pods: vec![pod("app-1", Some("ReplicaSet"), "Running")],
-            node_reply: node.clone(),
-            node_patch: None,
+            updated_node: None,
             deleted: false,
         }));
         let (c, _) = make_controller(
