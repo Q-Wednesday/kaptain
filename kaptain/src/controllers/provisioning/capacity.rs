@@ -31,20 +31,22 @@ use self::quota::account_machines;
 pub(super) use self::quota::{
     PLANNED_CAPACITY, ReservationCache, charge, pool_usage, same_node_usage,
 };
+use super::MATCH_CACHE_BYTES;
 use super::selection::{PlacementMode, Selection};
 use super::volume::Workload;
-use super::{MATCH_CACHE_BYTES, pod};
 use crate::controllers::conditions::{FAILED, READY, has_condition, ready_status};
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::node_instance::initialization_blocker;
 use crate::controllers::node_pool::in_retiring_pool;
 use crate::controllers::nomination::active_until;
 use crate::model::node::{disrupting, unregistered, unschedulable};
-use crate::model::pod::completed;
+use crate::model::pod::{self, completed};
 use crate::model::resources::{
     Allocatable, Requests, ResourceError, ResourceList, ResourceRequests, units,
 };
-use crate::scheduling::{AntiAffinity, DaemonPod, Placement, place, required_anti_affinity};
+use crate::scheduling::{
+    AntiAffinity, DaemonPod, Placement, PlacementBatch, required_anti_affinity,
+};
 
 #[derive(Default)]
 pub(super) struct PodRequests(HashMap<ObjectRef<Pod>, (Weak<Pod>, ResourceRequests<String>)>);
@@ -149,22 +151,32 @@ impl Capacity {
         result
     }
 
+    pub(super) fn batch<'a>(
+        &'a mut self,
+        nodes: &'a [Arc<Node>],
+        instances: &'a [Arc<NodeInstance>],
+    ) -> PlacementBatch<'a> {
+        PlacementBatch {
+            nodes,
+            instances,
+            ready: &mut self.nodes,
+            in_flight: &mut self.in_flight,
+            anti_affinity: &self.anti_affinity,
+        }
+    }
+
     pub(super) async fn place<'a>(
         &mut self,
         workloads: &'a [Workload<'a>],
         nodes: &[Arc<Node>],
         instances: &[Arc<NodeInstance>],
     ) -> Placement<'a> {
-        place(
-            workloads.iter().map(|w| (w.pod, w.selectors.as_deref())),
-            nodes,
-            instances,
-            &mut self.nodes,
-            &mut self.in_flight,
-            &self.anti_affinity,
-            MATCH_CACHE_BYTES,
-        )
-        .await
+        self.batch(nodes, instances)
+            .place(
+                workloads.iter().map(|w| (w.pod, w.selectors.as_deref())),
+                MATCH_CACHE_BYTES,
+            )
+            .await
     }
 
     async fn reserve_pods(

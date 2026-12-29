@@ -24,7 +24,7 @@ use kube::{Api, Client};
 use tokio::sync::mpsc::Sender;
 
 use crate::controllers::conditions::STATUS_FALSE;
-use crate::model::pod::node_local;
+use crate::model::pod::{node_local, node_name};
 use crate::runtime::{Manager, Reconciler, SharedStore};
 
 const RECHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -74,14 +74,6 @@ impl Reconciler for Controller {
         }
         Ok(Action::requeue(RECHECK_INTERVAL))
     }
-}
-
-pub(super) fn node_name(pod: &Pod) -> Option<&str> {
-    pod.spec
-        .as_ref()?
-        .node_name
-        .as_deref()
-        .filter(|n| !n.is_empty())
 }
 
 pub(super) fn provisionable(pod: &Pod) -> bool {
