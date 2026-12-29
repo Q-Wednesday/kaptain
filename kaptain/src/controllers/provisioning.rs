@@ -186,6 +186,7 @@ impl Provisioner {
                     &result.pools,
                     MATCH_CACHE_BYTES,
                     cheaper_than,
+                    selection.sources(),
                 )
                 .await
                 .inspect_err(

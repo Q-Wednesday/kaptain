@@ -33,10 +33,11 @@ impl PlacementBatch<'_> {
     pub(crate) async fn place_with_spread<'a, 'p>(
         self,
         pods: impl Iterator<Item = (&'a Pod, Option<&'a VolumeTopology>)>,
-        residents: impl Iterator<Item = (&'p Pod, Option<&'p str>)>,
+        residents: impl Iterator<Item = (&'p Pod, Option<&'p str>)> + Clone,
         pools: &[PoolView<'_>],
         budget: usize,
         cheaper_than: Option<HourlyPrice>,
+        sources: &[&str],
     ) -> Result<Option<(Placement<'a>, Plan<'a>)>, SnapshotMismatch> {
         let mut domains = Domains::default();
         let mut result = Placement::default();
@@ -62,7 +63,10 @@ impl PlacementBatch<'_> {
             };
             let mut rules = Vec::new();
             for rule in hard_spread(item.spec) {
-                let Some(rule) = domains.rule(pod, item.spec, rule, hosts.clone()).await? else {
+                let Some(rule) = domains
+                    .rule(pod, item.spec, rule, hosts.clone(), sources)
+                    .await?
+                else {
                     result.deferred += 1;
                     continue 'pods;
                 };
@@ -70,7 +74,7 @@ impl PlacementBatch<'_> {
             }
             items.push((item, rules));
         }
-        domains.count(residents, &snapshot, self.instances).await?;
+        let instances = self.instances;
         let targets = Targets::new(self, budget);
         domains
             .index_hosts(&snapshot, &targets.ordered, pools)
@@ -83,7 +87,7 @@ impl PlacementBatch<'_> {
             result,
             cheaper_than,
         }
-        .assign(items, &domains)
+        .assign(items, &mut domains, residents, instances)
         .await
     }
 }

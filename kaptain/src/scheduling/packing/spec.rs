@@ -83,7 +83,7 @@ impl SpecOptions {
         }
     }
 
-    fn cheapest_offering(pool: PoolView<'_>, ids: &BitSet) -> usize {
+    pub(super) fn cheapest_offering(pool: PoolView<'_>, ids: &BitSet) -> usize {
         ids.iter()
             .min_by_key(|&id| {
                 let (machine, offer) = pool.offering(id);

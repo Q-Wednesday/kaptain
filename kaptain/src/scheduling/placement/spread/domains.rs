@@ -14,6 +14,7 @@
 
 //! A domain can be eligible for counting even when a particular pod cannot fit there.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -23,18 +24,19 @@ use k8s_openapi::api::core::v1::{Pod, PodSpec, TopologySpreadConstraint};
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_api::core::v1alpha1::node_pool::RequirementOperator;
 use kaptain_topology::{
-    Constraint, DomainId, DomainMask, Matches, Simulation, SnapshotMismatch, Topology,
+    Constraint, DomainId, DomainMask, GroupId, Matches, SnapshotMismatch, Topology,
 };
 use kube::ResourceExt;
 use kube::core::{Expression, ParseExpressionError, Selector, SelectorExt};
 
 use super::Target;
+use crate::labels::LABEL_HOSTNAME;
 use crate::model::Eligibility;
 use crate::model::node::NodeIndex;
 use crate::model::pod::{completed, node_name};
 use crate::model::requirements::{DOES_NOT_EXIST, IN};
 use crate::scheduling::constraints::PodConstraints;
-use crate::scheduling::{CHECKS_PER_YIELD, OfferingIndex, PoolView};
+use crate::scheduling::{CHECKS_PER_YIELD, Demand, OfferingIndex, Plan, PoolView};
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Predicate<'a> {
@@ -110,8 +112,10 @@ impl<'a> Host<'a> {
 
 /// Packing may change the machine or pool after domain assignment. Preserve
 /// membership in every overlapping spread group that counted this placement.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 pub(in crate::scheduling) struct Launch<'a> {
+    // Cheaper must not group pods with different spread rules as interchangeable.
+    dynamic: Vec<(usize, Option<Constraint>, Matches)>,
     labels: Vec<(&'a str, Option<String>)>,
     scopes: Vec<(Arc<PodConstraints<'a>>, bool)>,
 }
@@ -156,6 +160,7 @@ impl Launch<'_> {
 
     pub(in crate::scheduling) fn heap_bytes(&self) -> usize {
         size_of::<Self>()
+            + size_of_val(self.dynamic.as_slice())
             + size_of_val(self.labels.as_slice())
             + size_of_val(self.scopes.as_slice())
             + self
@@ -172,6 +177,10 @@ impl Launch<'_> {
 pub(super) struct Domains<'a> {
     indices: HashMap<&'a str, usize>,
     pub(super) keys: Vec<Dimension<'a>>,
+    // Each profile groups offerings that contribute the same empty domains.
+    scopes: HashMap<Arc<PodConstraints<'a>>, usize>,
+    profiles: Vec<Vec<BitSet>>,
+    unrestricted: BitSet,
 }
 
 #[derive(Default)]
@@ -181,6 +190,39 @@ pub(super) struct Dimension<'a> {
     by_scope: HashMap<Arc<PodConstraints<'a>>, DomainMask>,
     pub(super) targets: Vec<Option<DomainId>>,
     pub(super) offerings: Vec<Vec<Option<DomainId>>>,
+    source: DomainSource,
+}
+
+#[derive(Default)]
+enum DomainSource {
+    #[default]
+    Static,
+    Dynamic(DynamicDomains),
+}
+
+#[derive(Default)]
+struct DynamicDomains {
+    groups: HashMap<GroupId, usize>,
+    plans: Vec<DomainId>,
+    checks: HashMap<Constraint, Vec<DomainId>>,
+}
+
+impl DynamicDomains {
+    fn register(
+        &mut self,
+        topology: &mut Topology<Predicate<'_>>,
+        index: usize,
+        profile: Option<&BitSet>,
+    ) -> Result<(), SnapshotMismatch> {
+        if index == self.plans.len() {
+            self.plans.push(topology.domain(&format!("plan/{index}")));
+        }
+        for (&group, &scope) in &self.groups {
+            let eligible = profile.is_some_and(|p| p.contains(scope));
+            topology.set_eligible(group, self.plans[index], eligible)?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Selection<'a> {
@@ -207,24 +249,58 @@ fn selector(
 }
 
 impl<'a> Dimension<'a> {
+    pub(super) fn fixed(&self) -> bool {
+        matches!(self.source, DomainSource::Static)
+    }
+
+    pub(super) fn permits(&self, mask: &DomainMask, i: usize) -> bool {
+        match &self.source {
+            DomainSource::Static => true,
+            DomainSource::Dynamic(state) => mask.contains(state.plans[i]),
+        }
+    }
+
+    fn label<'h>(&self, host: Host<'h>) -> Option<Cow<'h, str>> {
+        match (&self.source, host) {
+            // '/' cannot occur in a real Kubernetes label value.
+            (DomainSource::Dynamic(_), Host::Existing(Target::InFlight(instance))) => {
+                Some(format!("instance/{}", instance.metadata.name.as_deref()?).into())
+            }
+            (DomainSource::Dynamic(_), Host::Offering(..)) => None,
+            _ => host.label(self.name).map(Cow::Borrowed),
+        }
+    }
+
     fn domain(&self, host: Host<'_>) -> Option<DomainId> {
-        self.topology.lookup(host.label(self.name)?)
+        self.topology.lookup(&self.label(host)?)
     }
 
     async fn eligible<'h>(
         &mut self,
         scope: &PodConstraints<'_>,
         hosts: impl Iterator<Item = Host<'h>>,
+        sources: &[&str],
     ) -> Result<DomainMask, SnapshotMismatch> {
         let mut eligible = HashSet::new();
         for (i, host) in hosts.enumerate() {
             if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
-            let Some(value) = host.label(self.name) else {
+            if !self.fixed() {
+                if let Host::Offering(..) = host {
+                    break;
+                }
+                if let Host::Existing(Target::Ready(node)) = host
+                    && let Some(name) = node.metadata.name.as_deref()
+                    && sources.contains(&name)
+                {
+                    continue;
+                }
+            }
+            let Some(value) = self.label(host) else {
                 continue;
             };
-            let domain = self.topology.domain(value);
+            let domain = self.topology.domain(&value);
             if !eligible.contains(&domain) && host.included(scope) {
                 eligible.insert(domain);
             }
@@ -257,6 +333,7 @@ impl<'a> Domains<'a> {
         spec: &'a PodSpec,
         rule: &'a TopologySpreadConstraint,
         hosts: impl Iterator<Item = Host<'h>>,
+        sources: &[&str],
     ) -> Result<Option<(usize, Constraint)>, SnapshotMismatch> {
         let (Some(namespace), Some(scope), Ok(selector)) = (
             pod.metadata.namespace.as_deref(),
@@ -271,17 +348,22 @@ impl<'a> Domains<'a> {
         }
         let index = *self.indices.entry(&rule.topology_key).or_insert_with(|| {
             let index = self.keys.len();
+            let source = match rule.topology_key.as_str() {
+                LABEL_HOSTNAME => DomainSource::Dynamic(DynamicDomains::default()),
+                _ => DomainSource::Static,
+            };
             self.keys.push(Dimension {
                 name: &rule.topology_key,
+                source,
                 ..Default::default()
             });
             index
         });
         let key = &mut self.keys[index];
-        let (scope, domains) = if let Some((scope, mask)) = key.by_scope.get_key_value(&scope) {
+        let (scope, mask) = if let Some((scope, mask)) = key.by_scope.get_key_value(&scope) {
             (Arc::clone(scope), mask)
         } else {
-            let mask = key.eligible(&scope, hosts).await?;
+            let mask = key.eligible(&scope, hosts, sources).await?;
             let scope = Arc::new(scope);
             let mask: &DomainMask = key.by_scope.entry(Arc::clone(&scope)).or_insert(mask);
             (scope, mask)
@@ -302,9 +384,16 @@ impl<'a> Domains<'a> {
                     })
             })
             .map(|(k, v)| (k.as_str(), v.as_str()));
-        let group = key
-            .topology
-            .group(namespace, Predicate { selector, scope }, hint, domains)?;
+        let predicate = Predicate {
+            selector,
+            scope: Arc::clone(&scope),
+        };
+        let group = key.topology.group(namespace, predicate, hint, mask)?;
+        if let DomainSource::Dynamic(state) = &mut key.source {
+            let next = self.scopes.len();
+            let id = *self.scopes.entry(scope).or_insert(next);
+            state.groups.insert(group, id);
+        }
         Ok(Some((
             index,
             Constraint {
@@ -327,6 +416,9 @@ impl<'a> Domains<'a> {
                 tokio::task::consume_budget().await;
                 key.targets.push(key.domain(Host::existing(target, nodes)));
             }
+            if !key.fixed() {
+                continue;
+            }
             for &pool in pools {
                 let mut values = Vec::with_capacity(pool.indices.len());
                 for id in 0..pool.indices.len() {
@@ -338,6 +430,31 @@ impl<'a> Domains<'a> {
                 key.offerings.push(values);
             }
         }
+
+        if self.scopes.keys().all(|s| s.includes_all()) {
+            self.unrestricted.extend(0..self.scopes.len());
+            return;
+        }
+        for &pool in pools {
+            let mut profiles = Vec::with_capacity(pool.indices.len());
+            for id in 0..pool.indices.len() {
+                if id > 0 && id.is_multiple_of(CHECKS_PER_YIELD) {
+                    tokio::task::yield_now().await;
+                }
+                let host = Host::Offering(pool, id);
+                profiles.push(
+                    self.scopes
+                        .iter()
+                        .filter_map(|(s, &i)| host.included(s).then_some(i))
+                        .collect(),
+                );
+            }
+            self.profiles.push(profiles);
+        }
+    }
+
+    pub(super) fn profile(&self, pool: usize, id: usize) -> Option<&BitSet> {
+        self.profiles.get(pool).map(|ids| &ids[id])
     }
 
     pub(super) fn selections(
@@ -353,7 +470,7 @@ impl<'a> Domains<'a> {
                 let rule = rules.iter().find(|(i, _)| *i == key).map(|&(_, rule)| rule);
                 let mut scopes = Vec::new();
                 let matches = dimension.select(pod, |scope| {
-                    if !scope.includes_all() {
+                    if dimension.fixed() && !scope.includes_all() {
                         scopes.push(Arc::clone(scope));
                     }
                     true
@@ -368,11 +485,24 @@ impl<'a> Domains<'a> {
             .collect()
     }
 
-    pub(super) fn launch(&self, host: Host<'_>, selections: &[Selection<'a>]) -> Launch<'a> {
+    pub(super) fn launch(
+        &self,
+        host: Host<'_>,
+        selections: &[Selection<'a>],
+        replacement: bool,
+        profile: Option<&BitSet>,
+    ) -> Launch<'a> {
+        let mut dynamic = Vec::new();
         let mut scopes = Vec::new();
         let mut labels = Vec::with_capacity(selections.len());
         for selection in selections {
             let key = &self.keys[selection.key];
+            if !key.fixed() {
+                if replacement {
+                    dynamic.push((selection.key, selection.rule, selection.matches.clone()));
+                }
+                continue;
+            }
             labels.push((key.name, host.label(key.name).map(str::to_owned)));
             scopes.extend(
                 selection
@@ -381,20 +511,125 @@ impl<'a> Domains<'a> {
                     .map(|s| (Arc::clone(s), host.included(s))),
             );
         }
-        Launch { labels, scopes }
+        if !replacement && let Some(profile) = profile {
+            // Reuse the existing fallback check for all relevant inclusion policies.
+            scopes.extend(
+                self.scopes
+                    .iter()
+                    .filter(|(s, _)| !s.includes_all())
+                    .map(|(scope, &id)| (Arc::clone(scope), profile.contains(id))),
+            );
+        }
+        Launch {
+            dynamic,
+            labels,
+            scopes,
+        }
+    }
+
+    /// Reuse the same final skew check for provisioning and every Cheaper quote.
+    pub(super) fn validate(
+        &mut self,
+        pools: &[PoolView<'_>],
+        plan: &mut Plan<'_>,
+        placements: Option<&mut dyn Iterator<Item = (&Demand<'_>, usize)>>,
+    ) -> Result<HashMap<GroupId, usize>, SnapshotMismatch> {
+        let mut conflicts = HashMap::new();
+        if self.scopes.is_empty() || plan.nodes.is_empty() {
+            return Ok(conflicts);
+        }
+        let replacement = placements.is_some();
+        let moves: Vec<_> = placements
+            .into_iter()
+            .flatten()
+            .filter_map(|(demand, i)| Some((&demand.launch.as_ref()?.dynamic, i)))
+            .collect();
+        for (index, key) in self.keys.iter_mut().enumerate() {
+            let DomainSource::Dynamic(state) = &mut key.source else {
+                continue;
+            };
+            // Only Cheaper can replace existing plans or shrink a previous quote.
+            let start = if replacement { 0 } else { state.plans.len() };
+            for i in start..state.plans.len().max(plan.nodes.len()) {
+                let profile =
+                    plan.nodes
+                        .get_mut(i)
+                        .map(|node| match self.profiles.get(node.pool) {
+                            Some(ids) => node.pin_profile(pools[node.pool], ids),
+                            None => &self.unrestricted,
+                        });
+                state.register(&mut key.topology, i, profile)?;
+            }
+            let mut simulation = key.topology.simulate();
+            let mut checks = Cow::Borrowed(&state.checks);
+            for &(rules, i) in &moves {
+                if let Some((_, rule, matches)) = rules.iter().find(|(k, ..)| *k == index) {
+                    let domain = state.plans[i];
+                    simulation.record(domain, matches)?;
+                    if let Some(rule) = rule {
+                        checks.to_mut().entry(*rule).or_default().push(domain);
+                    }
+                }
+            }
+            for (rule, domains) in checks.iter() {
+                let allowed = simulation.current_domains(rule)?;
+                if domains.iter().any(|&id| !allowed.contains(id)) {
+                    conflicts.insert(rule.group, key.topology.eligible_count(rule.group)?);
+                }
+            }
+        }
+        Ok(conflicts)
+    }
+
+    pub(super) fn reset(&mut self) -> Result<(), SnapshotMismatch> {
+        for key in &mut self.keys {
+            key.topology.clear_counts();
+            if let DomainSource::Dynamic(state) = &mut key.source {
+                for i in 0..state.plans.len() {
+                    state.register(&mut key.topology, i, None)?;
+                }
+                state.plans.clear();
+                state.checks.clear();
+            }
+        }
+        Ok(())
+    }
+
+    // An unrelated selector can still introduce an empty eligible domain.
+    pub(super) fn reserve(
+        &mut self,
+        index: usize,
+        pool: usize,
+        id: usize,
+    ) -> Result<(), SnapshotMismatch> {
+        let profile = self
+            .profiles
+            .get(pool)
+            .map_or(&self.unrestricted, |ids| &ids[id]);
+        for key in &mut self.keys {
+            if let DomainSource::Dynamic(state) = &mut key.source
+                && state.plans.len() == index
+            {
+                state.register(&mut key.topology, index, Some(profile))?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn record(
-        &self,
+        &mut self,
         pod: &Pod,
         host: Host<'_>,
+        plan: Option<usize>,
         selections: &[Selection<'_>],
-        simulations: &mut [Simulation<'_>],
     ) -> Result<(), SnapshotMismatch> {
         for selection in selections {
-            let key = &self.keys[selection.key];
-            if let Some(domain) = key.domain(host) {
-                // Most placements can reuse the indexed match, including on retries.
+            let key = &mut self.keys[selection.key];
+            let domain = match (&key.source, plan) {
+                (DomainSource::Dynamic(state), Some(i)) => Some(state.plans[i]),
+                _ => key.domain(host),
+            };
+            if let Some(domain) = domain {
                 let filtered;
                 let matches = if selection.scopes.iter().all(|scope| host.included(scope)) {
                     &selection.matches
@@ -402,7 +637,12 @@ impl<'a> Domains<'a> {
                     filtered = key.select(pod, |scope| host.included(scope));
                     &filtered
                 };
-                simulations[selection.key].record(domain, matches)?;
+                key.topology.record(domain, matches)?;
+                if let DomainSource::Dynamic(state) = &mut key.source
+                    && let Some(rule) = selection.rule
+                {
+                    state.checks.entry(rule).or_default().push(domain);
+                }
             }
         }
         Ok(())

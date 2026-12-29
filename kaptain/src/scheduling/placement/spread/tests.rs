@@ -131,6 +131,7 @@ async fn zone_spread_pins_new_nodes_and_retries_a_pv_after_an_empty_zone_opens()
             &pools,
             usize::MAX,
             limit,
+            &[],
         )
         .await
         .unwrap()
@@ -178,8 +179,8 @@ async fn zone_spread_counts_nominations_and_ignores_other_revisions_and_namespac
     ni.status.get_or_insert_default().provider_id = Some("test://worker".into());
     let mut job = replica("job");
     rule(&mut job).min_domains = Some(3);
-    let mut hostname = replica("host");
-    rule(&mut hostname).topology_key = LABEL_HOSTNAME.into();
+    let mut missing = replica("missing");
+    rule(&mut missing).topology_key = "example.com/rack".into();
     let batch = PlacementBatch {
         nodes: &[east, worker("west")],
         instances: &[pending],
@@ -189,11 +190,12 @@ async fn zone_spread_counts_nominations_and_ignores_other_revisions_and_namespac
     };
     let (placement, _) = batch
         .place_with_spread(
-            [&job, &hostname].into_iter().map(|p| (p, None)),
+            [&job, &missing].into_iter().map(|p| (p, None)),
             [(&reserved, Some("pending")), (&old, None), (&foreign, None)].into_iter(),
             &[],
             usize::MAX,
             None,
+            &[],
         )
         .await
         .unwrap()
@@ -236,6 +238,7 @@ async fn zone_spread_inclusion_policies_change_counts_without_relaxing_placement
                 &[],
                 0,
                 None,
+                &[],
             )
             .await
             .unwrap()
@@ -265,6 +268,7 @@ async fn zone_spread_preserves_the_only_ready_slot_for_a_pinned_pod() {
         &[],
         usize::MAX,
         None,
+        &[],
     )
     .await
     .unwrap()
@@ -314,6 +318,16 @@ impl ZonePool {
 async fn launch<'a>(pods: &[&'a Pod], limit: Option<HourlyPrice>) -> (Placement<'a>, Plan<'a>) {
     let east = ZonePool::new("east", 100, 12);
     let west = ZonePool::new("west", 50, 6);
+    plan_replicas(pods, &[east.view(), west.view()], limit)
+        .await
+        .unwrap()
+}
+
+async fn plan_replicas<'a>(
+    pods: &[&'a Pod],
+    pools: &[PoolView<'_>],
+    limit: Option<HourlyPrice>,
+) -> Option<(Placement<'a>, Plan<'a>)> {
     PlacementBatch {
         nodes: &[],
         instances: &[],
@@ -324,12 +338,12 @@ async fn launch<'a>(pods: &[&'a Pod], limit: Option<HourlyPrice>) -> (Placement<
     .place_with_spread(
         pods.iter().map(|&p| (p, None)),
         std::iter::empty(),
-        &[east.view(), west.view()],
+        pools,
         usize::MAX,
         limit,
+        &[],
     )
     .await
-    .unwrap()
     .unwrap()
 }
 
@@ -412,6 +426,7 @@ async fn zone_and_rack_must_match_the_same_offering_through_packing() {
             &pools[..count],
             usize::MAX,
             limit,
+            &[],
         )
         .await
         .unwrap()
@@ -435,8 +450,7 @@ async fn hostname_spread_counts_selected_pods_without_their_own_rule() {
     });
     let mut selected = replica("selected");
     selected.spec.as_mut().unwrap().topology_spread_constraints = None;
-    let mut pod = replica("pending");
-    rule(&mut pod).topology_key = LABEL_HOSTNAME.into();
+    let pod = spread_replica("pending", None);
     let (result, _) = PlacementBatch {
         nodes: &nodes,
         instances: &[],
@@ -450,10 +464,217 @@ async fn hostname_spread_counts_selected_pods_without_their_own_rule() {
         &[],
         usize::MAX,
         None,
+        &[],
     )
     .await
     .unwrap()
     .unwrap();
     assert_eq!(result.ready, 2);
     assert_eq!(result.ready_nodes.len(), 2);
+}
+
+fn spread_replica(name: &str, minimum: Option<i32>) -> Pod {
+    let mut pod = replica(name);
+    let constraint = rule(&mut pod);
+    constraint.topology_key = LABEL_HOSTNAME.into();
+    constraint.min_domains = minimum;
+    pod
+}
+
+fn with_zone(name: &str, minimum: Option<i32>) -> Pod {
+    let mut pod = replica(name);
+    let spec = pod.spec.as_mut().unwrap();
+    let rules = spec.topology_spread_constraints.as_mut().unwrap();
+    let mut hostname = rules[0].clone();
+    hostname.topology_key = LABEL_HOSTNAME.into();
+    hostname.min_domains = minimum;
+    rules.push(hostname);
+    pod
+}
+
+#[tokio::test]
+async fn hostname_spread_opens_only_needed_nodes_and_keeps_cheaper_placements_separate() {
+    let mut pool = ZonePool::new("east", 10, 1);
+    for (slots, minimum, quota, limit, expected, deferred) in [
+        (8, None, 4, None, &[4][..], 0),
+        (3, None, 2, None, &[2, 2], 0),
+        (3, None, 2, Some(HourlyPrice(3)), &[2, 2], 0),
+        (8, Some(3), 4, None, &[2, 1, 1], 0),
+        (8, Some(3), 2, None, &[1, 1], 2),
+        (8, Some(2), 4, Some(HourlyPrice(3)), &[2, 2], 0),
+        (8, Some(2), 4, Some(HourlyPrice(2)), &[], 0),
+    ] {
+        pool.machine.allocatable.insert(RESOURCE_PODS.into(), slots);
+        let pods = ["a", "b", "c", "d"].map(|name| with_zone(name, minimum));
+        let pools = [PoolView {
+            budget: PoolBudget {
+                nodes: quota,
+                cores: 4,
+                memory_mib: 4096,
+            },
+            ..pool.view()
+        }];
+        let result = plan_replicas(&pods.each_ref(), &pools, limit).await;
+        if expected.is_empty() {
+            assert!(result.is_none(), "replacement price must be strictly lower");
+            continue;
+        }
+        let (placement, plan) = result.unwrap();
+        assert_eq!(placement.deferred, deferred);
+        assert_eq!(
+            plan.nodes.iter().map(|n| n.pods.len()).collect::<Vec<_>>(),
+            expected
+        );
+        for node in plan.nodes {
+            let (spec, _) = node.to_spec(&pools);
+            assert!(spec.requirements.iter().all(|r| r.key != LABEL_HOSTNAME));
+        }
+    }
+}
+
+#[tokio::test]
+async fn hostname_spread_distinguishes_in_flight_instances_and_counts_nominations() {
+    let instances = ["first", "second"].map(launching);
+    let mut free = ["first", "second"]
+        .map(|name| (name.to_owned(), [(RESOURCE_PODS.into(), 4)].into()))
+        .into();
+    let mut node = worker("east");
+    Arc::make_mut(&mut node)
+        .labels_mut()
+        .insert(LABEL_HOSTNAME.into(), "second".into());
+    let mut resident = replica("resident");
+    resident.spec.as_mut().unwrap().node_name = Some("east".into());
+    let reserved = replica("reserved");
+    let pods = ["a", "b"].map(|name| with_zone(name, Some(4)));
+    // An instance name is never a real hostname selector value.
+    let mut fixed = spread_replica("fixed", None);
+    rule(&mut fixed).node_affinity_policy = Some("Ignore".into());
+    fixed.spec.as_mut().unwrap().node_selector =
+        Some([(LABEL_HOSTNAME.into(), "first".into())].into());
+    let pool = ZonePool::new("east", 10, 1);
+    let (placement, plan) = PlacementBatch {
+        nodes: &[node],
+        instances: &instances,
+        ready: &mut slots(4),
+        in_flight: &mut free,
+        anti_affinity: &AntiAffinity::default(),
+    }
+    .place_with_spread(
+        pods.iter().chain([&fixed]).map(|p| (p, None)),
+        [(&resident, None), (&reserved, Some("first"))].into_iter(),
+        &[pool.view()],
+        usize::MAX,
+        None,
+        &[],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (placement.ready, placement.in_flight, placement.deferred),
+        (0, 1, 1)
+    );
+    assert_eq!(free["second"][RESOURCE_PODS], 3);
+    assert_eq!(plan.nodes.len(), 1);
+}
+
+#[tokio::test]
+async fn hostname_spread_reuses_a_lower_priority_plan_when_skew_allows() {
+    let east = ZonePool::new("east", 100, 12);
+    let mut west = ZonePool::new("west", 50, 6);
+    west.machine.allocatable.insert(RESOURCE_PODS.into(), 2);
+    let pools = [east.view(), west.view()];
+    for (minimum, limit, nodes) in [
+        (None, None, 1),
+        (Some(2), None, 2),
+        (Some(2), Some(HourlyPrice(20)), 2),
+    ] {
+        let [mut pinned, flexible] =
+            ["pinned", "flexible"].map(|name| spread_replica(name, minimum));
+        pinned.spec.as_mut().unwrap().node_selector =
+            Some([(LABEL_ZONE.into(), "west".into())].into());
+        let (placement, plan) = plan_replicas(&[&flexible, &pinned], &pools, limit)
+            .await
+            .unwrap();
+        assert_eq!(placement.deferred, 0);
+        assert_eq!(plan.nodes.len(), nodes);
+        let west = plan.nodes.iter().find(|node| node.pool == 1).unwrap();
+        assert!(west.pods.contains(&&pinned));
+    }
+}
+
+#[tokio::test]
+async fn cheaper_rechecks_hostname_spread_for_each_candidate() {
+    let pool = ZonePool::new("east", 10, 1);
+    let types = [(1, 1), (3, 4), (4, 6)].map(|(slots, price)| {
+        let mut machine = pool.machine.clone();
+        machine.name = format!("size-{slots}");
+        machine.allocatable.insert(RESOURCE_PODS.into(), slots);
+        machine.offerings[0].price = Some(HourlyPrice(price));
+        machine
+    });
+    let pools = [PoolView {
+        types: &types,
+        indices: &[(0, 0), (1, 0), (2, 0)],
+        budget: PoolBudget {
+            nodes: 2,
+            cores: 2,
+            memory_mib: 2048,
+        },
+        ..pool.view()
+    }];
+    let pods = ["a", "b", "c", "d"].map(|name| spread_replica(name, None));
+    // Two small nodes beat one medium. For four pods the cheapest split (3/1)
+    // violates skew. Its second domain must disappear before trying one large node.
+    for (count, limit, expected) in [(2, 3, 2), (4, 7, 1)] {
+        let (_, plan) = plan_replicas(&pods.each_ref()[..count], &pools, Some(HourlyPrice(limit)))
+            .await
+            .unwrap();
+        assert_eq!(plan.nodes.len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn hostname_spread_rechecks_ready_capacity_and_excludes_relocation_sources() {
+    let mut pool = ZonePool::new("east", 10, 1);
+    pool.machine.allocatable.insert(RESOURCE_PODS.into(), 4);
+    let mut node = worker("old");
+    Arc::make_mut(&mut node)
+        .labels_mut()
+        .insert(LABEL_HOSTNAME.into(), "old".into());
+    let pods = ["a", "b", "c", "d"].map(|name| spread_replica(name, None));
+    let limit = Some(HourlyPrice(3));
+    // Provisioning first fills the ready node (3/1). Retry must restore its free
+    // capacity. In Cheaper, a full node still counts unless it is the source.
+    for (slots, price, sources, expected) in [
+        (3, None, &[][..], Some((2, 2))),
+        (0, limit, &[], None),
+        (0, limit, &["old"], Some((0, 4))),
+    ] {
+        let mut ready = HashMap::from([("old".into(), [(RESOURCE_PODS.into(), slots)].into())]);
+        let result = PlacementBatch {
+            nodes: std::slice::from_ref(&node),
+            instances: &[],
+            ready: &mut ready,
+            in_flight: &mut HashMap::new(),
+            anti_affinity: &AntiAffinity::default(),
+        }
+        .place_with_spread(
+            pods.iter().map(|p| (p, None)),
+            std::iter::empty(),
+            &[pool.view()],
+            usize::MAX,
+            price,
+            sources,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.map(|(placement, plan)| (placement.ready, plan.nodes[0].pods.len())),
+            expected
+        );
+        if slots > 0 {
+            assert_eq!(ready["old"][RESOURCE_PODS], 1);
+        }
+    }
 }
