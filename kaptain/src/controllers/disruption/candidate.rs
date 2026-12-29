@@ -26,7 +26,7 @@ use kube::ResourceExt;
 use kube::core::FinalizerExt;
 
 use super::strategy::{self, Strategy};
-use super::{Activity, REASON, VALIDATION_DELAY, activity, elapsed};
+use super::{Activity, REASON, VALIDATION_DELAY, activity, elapsed, protection};
 use crate::controllers::conditions::{INITIALIZED, READY, has_condition, ready_status, true_since};
 use crate::controllers::node_pool::{controller_owner, owned_by};
 use crate::controllers::nomination::FINALIZER;
@@ -131,6 +131,7 @@ pub(super) type ByPool<'a> = HashMap<&'a str, Vec<Candidate<'a>>>;
 pub(super) struct Selection<'a> {
     candidates: HashMap<DisruptionReason, ByPool<'a>>,
     pub updates: Vec<(&'a NodeInstance, Timestamp)>,
+    pub notices: protection::Notices<'a>,
 }
 
 impl<'a> Selection<'a> {
@@ -152,6 +153,7 @@ pub(super) struct Snapshot<'a> {
     nodes: HashMap<&'a str, Option<&'a Node>>,
     pub pods: &'a [Arc<Pod>],
     busy: HashSet<&'a str>,
+    annotated: HashMap<&'a str, Vec<&'a Pod>>,
 }
 
 // Keep duplicates visible for budget accounting but never select them.
@@ -177,14 +179,25 @@ impl<'a> Snapshot<'a> {
         nodes: &'a [Arc<Node>],
         pods: &'a [Arc<Pod>],
     ) -> Self {
+        let mut busy = HashSet::new();
+        let mut annotated: HashMap<_, Vec<&Pod>> = HashMap::new();
+        for pod in pods {
+            if let Some(name) = activity::target(pod) {
+                busy.insert(name);
+            }
+            // Explicit protection also applies to node-local Pods ignored by emptiness.
+            if pod.annotations().contains_key(protection::KEY)
+                && let Some(name) = pod.spec.as_ref().and_then(|s| s.node_name.as_deref())
+            {
+                annotated.entry(name).or_default().push(pod);
+            }
+        }
         Self {
             pods,
             instances: unique(instances, id),
             nodes: unique(nodes, provider_id),
-            busy: pods
-                .iter()
-                .filter_map(|pod| activity::target(pod))
-                .collect(),
+            busy,
+            annotated,
         }
     }
 
@@ -241,11 +254,25 @@ impl<'a> Snapshot<'a> {
             let Some(candidate) = self.candidate(ni, activity, now) else {
                 continue;
             };
+            let pods = self
+                .annotated
+                .get(candidate.node_name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             for strategy in &policy.strategies {
-                if let Some(validated) = candidate.validated(strategy, &previous, waiting, now) {
-                    let pools = selection.candidates.entry(strategy.reason()).or_default();
-                    pools.entry(name).or_default().push(validated);
+                let Some(validated) = candidate.validated(strategy, &previous, waiting, now) else {
+                    continue;
+                };
+                if selection.notices.blocked(
+                    candidate.node,
+                    pods,
+                    strategy::marker(strategy.reason()),
+                    now,
+                ) {
+                    continue;
                 }
+                let pools = selection.candidates.entry(strategy.reason()).or_default();
+                pools.entry(name).or_default().push(validated);
             }
         }
         selection

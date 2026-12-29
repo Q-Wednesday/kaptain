@@ -94,7 +94,13 @@ impl<P: DriftProvider, S: Simulator> Planner<P, S> {
                 pool,
                 sources
             ),
-            workload::load_movable(&controller.pod_api, &names, &self.budgets, limits),
+            workload::load_movable(
+                &controller.pod_api,
+                sources,
+                strategy::marker(reason),
+                &self.budgets,
+                limits
+            ),
         )?;
         let (true, Some(pods)) = (valid, pods) else {
             return Ok(None);

@@ -21,7 +21,7 @@ mod replacement;
 
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use kaptain_api::v1alpha1::node_pool::DisruptionRecord;
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
@@ -29,7 +29,7 @@ use kube::api::{DeleteParams, PostParams, Preconditions};
 
 use super::candidate::{Snapshot, eligible_since, id};
 use super::planner::{Plan, Planner};
-use super::{Controller, REASON, Waiting, budget, history, strategy};
+use super::{Controller, REASON, Waiting, budget, history, protection, strategy, workload};
 use crate::controllers::ops::replace_versioned;
 use crate::controllers::provisioning::{ReplacementWriter, Simulator};
 use crate::model::node::{disrupting, disruption_taints};
@@ -63,6 +63,7 @@ fn still_valid(
     node: &Node,
     live: &NodeInstance,
     source: &Node,
+    pods: &[Pod],
     reason: &str,
 ) -> bool {
     live.uid() == ni.uid()
@@ -70,6 +71,7 @@ fn still_valid(
         && id(live) == id(ni)
         && source.uid() == node.uid()
         && marked(source, reason)
+        && !protection::blocked(source, pods, reason)
         && disrupting(source)
         && eligible_since(live, source).is_some()
 }

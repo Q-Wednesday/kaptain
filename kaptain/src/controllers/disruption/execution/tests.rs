@@ -22,6 +22,7 @@ use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty, Retirin
 use kaptain_api::v1alpha1::node_pool::PoolLifecycle;
 use serde_json::{Value, json};
 
+use super::super::protection::KEY as DO_NOT_DISRUPT;
 use super::super::tests::{
     candidate, controller, destination, drifted_worker, planner, pool, ready_pool, second_worker,
     source, waiting_for, worker, workload,
@@ -45,14 +46,19 @@ fn marked_node(node: &Node, reason: &str) -> Node {
 }
 
 #[tokio::test]
-async fn late_pod_or_taint_conflict_refunds_the_slot_without_deleting() {
+async fn late_pod_protection_or_taint_conflict_refunds_the_empty_slot() {
     let (ni, node) = worker();
     let now = Timestamp::now();
     let candidate = candidate(&ni, &node, now);
-    for conflict in [false, true] {
+    for (conflict, protected) in [(true, false), (false, false), (false, true)] {
         let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
         let instance = ni.clone();
-        let marked = marked_node(&node, "Empty");
+        let mut marked = marked_node(&node, "Empty");
+        if protected {
+            marked
+                .annotations_mut()
+                .insert(DO_NOT_DISRUPT.into(), "Empty".into());
+        }
         let c = controller(move |method, path, body| match (method, path) {
             (Method::PUT, "/api/v1/nodes/node") if conflict => Err(StatusCode::CONFLICT),
             (Method::PUT, "/api/v1/nodes/node") => {
@@ -62,6 +68,7 @@ async fn late_pod_or_taint_conflict_refunds_the_slot_without_deleting() {
             (Method::GET, "/api/v1/nodes/node") => Ok(json!(marked)),
             (Method::GET, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => Ok(json!(instance)),
             (Method::GET, "/apis/kaptain.sh/v1alpha1/nodepools/workers") => Ok(json!(pool())),
+            (Method::GET, "/api/v1/pods") if protected => Ok(json!({"items":[]})),
             (Method::GET, "/api/v1/pods") => {
                 Ok(json!({"items":[{"spec":{"nodeName":"node","containers":[]}}]}))
             }
@@ -518,6 +525,56 @@ async fn retiring_pool_deletes_an_empty_node_under_the_retiring_budget() {
     let mut p = planner(&c, test_provider(), None);
     c.scan(&mut waiting, &mut p).await.unwrap();
     assert_eq!(deletes.len(), 1);
+}
+
+#[tokio::test]
+async fn pod_protected_after_simulation_cancels_retirement_and_refunds_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (ni, mut node) = worker();
+    node.spec.as_mut().unwrap().taints = retiring_taints(&node, true);
+    let mut pool = pool();
+    pool.spec.lifecycle = PoolLifecycle::Retiring;
+    pool.spec.disruption_rules[0].reasons = vec![Retiring.into()];
+    let marked = marked_node(&node, "Retiring");
+    let live = ni.clone();
+    let reads = AtomicUsize::new(0);
+    let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let mut c = controller(move |method, path, body| match (method, path) {
+        (Method::GET, "/api/v1/pods") => {
+            if reads.fetch_add(1, Ordering::Relaxed) < 2 {
+                return Ok(json!({"items":[]}));
+            }
+            let mut pod = workload();
+            pod.annotations_mut()
+                .insert(DO_NOT_DISRUPT.into(), "Retiring".into());
+            Ok(json!({"items":[pod]}))
+        }
+        (Method::GET, "/api/v1/nodes/node") => Ok(json!(marked)),
+        (Method::GET, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => Ok(json!(live)),
+        (Method::PUT, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => Ok(body),
+        (
+            Method::PUT,
+            "/apis/kaptain.sh/v1alpha1/nodepools/workers/status" | "/api/v1/nodes/node",
+        ) => {
+            tx.send(body.clone()).unwrap();
+            Ok(body)
+        }
+        other => panic!("unexpected request {other:?}"),
+    });
+    let mut waiting = waiting_for(Retiring, &ni);
+    c.pools = synced([pool]);
+    c.nodes = synced([node]);
+    c.instances = synced([ni]);
+    let mut planner = planner(&c, test_provider(), None);
+    c.scan(&mut waiting, &mut planner).await.unwrap();
+    let writes: Vec<_> = std::iter::from_fn(|| updates.try_recv().ok()).collect();
+    let [_, _, rollback, refund] = writes.as_slice() else {
+        panic!("expected reservation, taint, rollback and refund");
+    };
+    let node: Node = serde_json::from_value(rollback.clone()).unwrap();
+    assert!(retiring(&node) && !disrupting(&node));
+    assert!(history(&serde_json::from_value(refund.clone()).unwrap()).is_empty());
 }
 
 #[tokio::test]

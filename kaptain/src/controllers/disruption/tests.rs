@@ -200,6 +200,7 @@ pub(super) fn controller_with_uri(
         node_api: Api::all(client.clone()),
         pod_api: Api::all(client),
         activity: Activity::default(),
+        recent_notices: HashMap::new(),
         queue: HashMap::new(),
         kind: "AWSNodeTemplate".into(),
     }
