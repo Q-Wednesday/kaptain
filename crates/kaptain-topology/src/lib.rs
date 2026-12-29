@@ -69,6 +69,11 @@ pub struct Matches {
 }
 
 impl Matches {
+    /// A pod without rules still affects every group that selects it.
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
     fn in_zone<'a>(
         &'a self,
         groups: &'a [Group],
@@ -237,6 +242,40 @@ pub struct Simulation<'a> {
     changed: HashMap<usize, Vec<usize>>,
 }
 
+/// First-fail scheduling state for callers that must yield between attempts.
+pub struct FirstFail {
+    pending: Vec<usize>,
+    cursor: usize,
+    blocked: usize,
+}
+
+impl FirstFail {
+    pub fn current(&self) -> Option<usize> {
+        self.pending.get(self.cursor).copied()
+    }
+
+    /// A blocked pod is retried only after a pass that made progress.
+    pub fn finish(&mut self, placed: bool) {
+        let Some(index) = self.current() else { return };
+        if !placed {
+            self.pending[self.blocked] = index;
+            self.blocked += 1;
+        }
+        self.cursor += 1;
+        if self.cursor == self.pending.len() && self.blocked < self.cursor {
+            self.pending.truncate(self.blocked);
+            self.cursor = 0;
+            self.blocked = 0;
+        }
+    }
+
+    /// Return blocked and unattempted indices, including when a caller stops early.
+    pub fn into_pending(mut self) -> Vec<usize> {
+        self.pending.drain(self.blocked..self.cursor);
+        self.pending
+    }
+}
+
 impl Simulation<'_> {
     fn counts(&self, id: usize) -> &[usize] {
         self.changed.get(&id).unwrap_or(&self.groups[id].counts)
@@ -258,26 +297,25 @@ impl Simulation<'_> {
         candidates: &[ZoneMask],
         mut try_place: impl FnMut(&mut Self, usize, &ZoneMask) -> Result<bool, SnapshotMismatch>,
     ) -> Result<Vec<usize>, SnapshotMismatch> {
+        let mut queue = self.first_fail_queue(candidates)?;
+        while let Some(i) = queue.current() {
+            queue.finish(try_place(self, i, &candidates[i])?);
+        }
+        Ok(queue.into_pending())
+    }
+
+    /// Use the same ordering as [Self::first_fail] with asynchronous placement checks.
+    pub fn first_fail_queue(&self, candidates: &[ZoneMask]) -> Result<FirstFail, SnapshotMismatch> {
         for mask in candidates {
             self.snapshot.check(mask.snapshot)?;
         }
         let mut pending: Vec<_> = (0..candidates.len()).collect();
         pending.sort_by_key(|&i| candidates[i].len());
-        while !pending.is_empty() {
-            let mut blocked = 0;
-            for pos in 0..pending.len() {
-                let i = pending[pos];
-                if !try_place(self, i, &candidates[i])? {
-                    pending[blocked] = i;
-                    blocked += 1;
-                }
-            }
-            if blocked == pending.len() {
-                break;
-            }
-            pending.truncate(blocked);
-        }
-        Ok(pending)
+        Ok(FirstFail {
+            pending,
+            cursor: 0,
+            blocked: 0,
+        })
     }
 
     /// Intersect static placement candidates with all hard rules. Re-evaluate

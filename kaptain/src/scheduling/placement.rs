@@ -52,6 +52,7 @@ pub(crate) struct Demand<'a> {
     pub(super) constraints: PodConstraints<'a>,
     unresolved: bool,
     scope: PodScope<'a>,
+    pub(super) launch: Option<Arc<spread::Launch<'a>>>,
     pub(super) requests: Requests<'a>,
 }
 
@@ -71,6 +72,7 @@ impl<'a> Demand<'a> {
             requests: Requests::from_pod(spec)?,
             constraints,
             unresolved: needs_workload_state(spec, volumes.is_some(), zones_resolved),
+            launch: None,
         })
     }
 

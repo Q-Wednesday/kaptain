@@ -134,6 +134,10 @@ impl<'a> PodConstraints<'a> {
         Some(constraints)
     }
 
+    pub(super) fn includes_all(&self) -> bool {
+        self.unrestricted() && self.tolerations.contains(&TOLERATE_ALL)
+    }
+
     pub(super) fn require_volumes(&mut self, selectors: &'a [NodeSelector]) {
         for selector in selectors {
             self.required

@@ -820,3 +820,42 @@ async fn cheaper_simulation_handles_ready_capacity_splits_and_missing_or_cheapes
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn zone_spread_relocation_excludes_the_source_replica_from_counts() {
+    let mut source = in_flight("");
+    source.metadata.name = Some("source-ni".into());
+    source.status.get_or_insert_default().node_name = Some("source".into());
+    let mut pod = job();
+    pod.labels_mut().insert("app".into(), "web".into());
+    let spec = pod.spec.as_mut().unwrap();
+    spec.node_name = Some("source".into());
+    spec.topology_spread_constraints = Some(
+        serde_saphyr::from_str(
+            r#"
+- topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: DoNotSchedule
+  maxSkew: 1
+  minDomains: 2
+  labelSelector: {matchLabels: {app: web}}
+"#,
+        )
+        .unwrap(),
+    );
+    // One eligible zone and minDomains=2 permit exactly one replica.
+    let mut scheduler = priced_scheduler(vec![pod.clone()], &source);
+    let mut node = (*worker()).clone();
+    node.metadata.name = Some("source".into());
+    node.labels_mut()
+        .insert(LABEL_ZONE.into(), "us-east-1a".into());
+    Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([node]);
+    let replacements = scheduler.simulate(&["source"], vec![pod]).await.unwrap();
+    assert_eq!(replacements.len(), 1);
+    let zone = replacements[0]
+        .spec
+        .requirements
+        .iter()
+        .find(|r| r.key == LABEL_ZONE)
+        .unwrap();
+    assert_eq!(zone.values, ["us-east-1a"]);
+}

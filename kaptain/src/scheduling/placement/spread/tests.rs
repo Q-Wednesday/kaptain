@@ -16,13 +16,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Node;
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
+use tokio::sync::OnceCell;
 
 use super::*;
 use crate::labels::LABEL_HOSTNAME;
+use crate::model::instance_type::InstanceType;
 use crate::model::resources::{Allocatable, RESOURCE_PODS};
-use crate::scheduling::AntiAffinity;
+use crate::scheduling::{AntiAffinity, PoolBudget};
 
 fn replica(name: &str) -> Pod {
     let mut pod: Pod = serde_saphyr::from_str(
@@ -67,6 +69,82 @@ fn rule(pod: &mut Pod) -> &mut TopologySpreadConstraint {
 }
 
 #[tokio::test]
+async fn zone_spread_pins_new_nodes_and_retries_a_pv_after_an_empty_zone_opens() {
+    let pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
+    let mut machine = InstanceType::test_machine();
+    machine.offerings[0].price = Some(HourlyPrice(1));
+    let mut west = machine.offerings[0].clone();
+    west.zone = "west".into();
+    machine.offerings.push(west);
+    let pools = [PoolView {
+        pool: &pool,
+        budget: PoolBudget {
+            nodes: 2,
+            cores: 2,
+            memory_mib: 2048,
+        },
+        types: &[machine],
+        index: &OnceCell::new(),
+        overhead: None,
+        indices: &[(0, 0), (0, 1)],
+    }];
+    let pv: Vec<NodeSelector> = serde_saphyr::from_str(
+        "- nodeSelectorTerms: [{matchExpressions: [{key: topology.ebs.csi.aws.com/zone, operator: In, values: [east]}]}]",
+    ).unwrap();
+    let mut bound = replica("running");
+    bound.spec.as_mut().unwrap().node_name = Some("east".into());
+    let pinned = replica("pinned");
+    let flexible = replica("flexible");
+    // Shares the flexible pod's normalized key, but cannot launch on a new node.
+    let mut fixed = replica("fixed");
+    fixed.spec.as_mut().unwrap().node_selector =
+        Some([(LABEL_HOSTNAME.into(), "existing".into())].into());
+    rule(&mut fixed).node_affinity_policy = Some("Ignore".into());
+    for limit in [None, Some(HourlyPrice(5))] {
+        let (placement, plan) = PlacementBatch {
+            nodes: &[worker("east")],
+            instances: &[],
+            ready: &mut HashMap::new(),
+            in_flight: &mut HashMap::new(),
+            anti_affinity: &AntiAffinity::default(),
+        }
+        .place_with_spread(
+            [
+                (&pinned, Some(pv.as_slice())),
+                (&fixed, Some(&[])),
+                (&flexible, Some(&[])),
+            ]
+            .into_iter(),
+            [(&bound, None)].into_iter(),
+            &pools,
+            usize::MAX,
+            limit,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(placement.deferred, 1);
+        assert_eq!(plan.nodes.len(), 2);
+        for node in plan.nodes {
+            let (spec, _) = node.to_spec(&pools);
+            let zone = spec
+                .requirements
+                .iter()
+                .find(|r| r.key == LABEL_ZONE)
+                .unwrap();
+            assert_eq!(
+                zone.values,
+                [if node.pods == [&pinned] {
+                    "east"
+                } else {
+                    "west"
+                }]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn zone_spread_counts_nominations_and_ignores_other_revisions_and_namespaces() {
     let mut old = replica("old");
     old.labels_mut().insert("revision".into(), "v0".into());
@@ -89,14 +167,16 @@ async fn zone_spread_counts_nominations_and_ignores_other_revisions_and_namespac
         in_flight: &mut HashMap::from([("pending".to_owned(), [(RESOURCE_PODS.into(), 4)].into())]),
         anti_affinity: &AntiAffinity::default(),
     };
-    let placement = batch
+    let (placement, _) = batch
         .place_with_spread(
             [&job, &hostname].into_iter().map(|p| (p, None)),
             [(&reserved, Some("pending")), (&old, None), (&foreign, None)].into_iter(),
             &[],
             usize::MAX,
+            None,
         )
         .await
+        .unwrap()
         .unwrap();
     assert_eq!((placement.ready, placement.deferred), (1, 1));
     assert!(placement.ready_nodes.contains("west"));
@@ -129,14 +209,16 @@ async fn zone_spread_inclusion_policies_change_counts_without_relaxing_placement
             in_flight: &mut HashMap::new(),
             anti_affinity: &AntiAffinity::default(),
         };
-        let result = batch
+        let (result, _) = batch
             .place_with_spread(
                 [(&job, None)].into_iter(),
                 [(&bound, None)].into_iter(),
                 &[],
                 0,
+                None,
             )
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(result.ready_nodes.contains("east"), fits);
         assert_eq!(result.deferred, usize::from(!fits));
@@ -150,7 +232,7 @@ async fn zone_spread_preserves_the_only_ready_slot_for_a_pinned_pod() {
     ordinary.labels_mut().clear();
     let mut pinned = replica("pinned");
     pinned.spec.as_mut().unwrap().node_selector = Some([(LABEL_ZONE.into(), "east".into())].into());
-    let result = PlacementBatch {
+    let (result, plan) = PlacementBatch {
         nodes: &[worker("east"), worker("west")],
         instances: &[],
         ready: &mut slots(1),
@@ -162,9 +244,99 @@ async fn zone_spread_preserves_the_only_ready_slot_for_a_pinned_pod() {
         std::iter::empty(),
         &[],
         usize::MAX,
+        None,
     )
     .await
+    .unwrap()
     .unwrap();
     assert_eq!((result.ready, result.deferred), (2, 0));
-    assert!(result.unplaced.is_empty());
+    assert!(plan.nodes.is_empty());
+}
+
+struct ZonePool {
+    pool: NodePool,
+    machine: InstanceType,
+    index: OnceCell<crate::scheduling::OfferingIndex>,
+}
+
+impl ZonePool {
+    fn new(zone: &str, priority: i32, price: u64) -> Self {
+        let mut pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
+        pool.metadata.name = Some(zone.into());
+        pool.spec.priority = priority;
+        let mut machine = InstanceType::test_machine();
+        machine.allocatable.insert(RESOURCE_PODS.into(), 1);
+        machine.offerings[0].zone = zone.into();
+        machine.offerings[0].price = Some(HourlyPrice(price));
+        Self {
+            pool,
+            machine,
+            index: OnceCell::new(),
+        }
+    }
+
+    fn view(&self) -> PoolView<'_> {
+        PoolView {
+            pool: &self.pool,
+            types: std::slice::from_ref(&self.machine),
+            index: &self.index,
+            indices: &[(0, 0)],
+            overhead: None,
+            budget: PoolBudget {
+                nodes: 1,
+                cores: 1,
+                memory_mib: 1024,
+            },
+        }
+    }
+}
+
+async fn launch<'a>(pods: &[&'a Pod], limit: Option<HourlyPrice>) -> (Placement<'a>, Plan<'a>) {
+    let east = ZonePool::new("east", 100, 12);
+    let west = ZonePool::new("west", 50, 6);
+    PlacementBatch {
+        nodes: &[],
+        instances: &[],
+        ready: &mut HashMap::new(),
+        in_flight: &mut HashMap::new(),
+        anti_affinity: &AntiAffinity::default(),
+    }
+    .place_with_spread(
+        pods.iter().map(|&p| (p, None)),
+        std::iter::empty(),
+        &[east.view(), west.view()],
+        usize::MAX,
+        limit,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn zone_spread_cheaper_ranks_cost_before_pool_priority() {
+    let pod = replica("web");
+    for (limit, pool) in [
+        (None, 0),
+        (Some(HourlyPrice(10)), 1),
+        (Some(HourlyPrice(15)), 1),
+    ] {
+        let (_, plan) = launch(&[&pod], limit).await;
+        assert_eq!(plan.nodes[0].pool, pool);
+    }
+}
+
+#[tokio::test]
+async fn zone_spread_quota_failure_does_not_defer_an_independent_group() {
+    let mut east = replica("east");
+    east.spec.as_mut().unwrap().node_selector = Some([(LABEL_ZONE.into(), "east".into())].into());
+    let mut blocked = east.clone();
+    blocked.metadata.name = Some("blocked".into());
+    let mut other = replica("other");
+    other.metadata.namespace = Some("other".into());
+    let (result, plan) = launch(&[&east, &blocked, &other], None).await;
+    assert_eq!(result.deferred, 1);
+    assert_eq!(plan.nodes.len(), 2);
+    assert_eq!(plan.nodes[1].pods, [&other]);
+    assert_eq!(plan.nodes[1].pool, 1);
 }

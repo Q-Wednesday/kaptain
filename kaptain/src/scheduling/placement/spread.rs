@@ -12,17 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Evaluate hard zone constraints on ready and in-flight capacity.
+//! Resolve hard zone constraints once for existing capacity and new-node packing.
 
+mod assignment;
 mod domains;
 
 use k8s_openapi::api::core::v1::{NodeSelector, Pod, TopologySpreadConstraint};
 use kaptain_topology::SnapshotMismatch;
 
+use self::assignment::Assignment;
+pub(in crate::scheduling) use self::domains::Launch;
 use self::domains::{Domains, Host};
-use super::{Placement, PlacementBatch, Search, Target, Targets};
+use super::{Placement, PlacementBatch, Target, Targets};
 use crate::labels::LABEL_ZONE;
-use crate::scheduling::{DO_NOT_SCHEDULE, PoolView};
+use crate::model::instance_type::HourlyPrice;
+use crate::scheduling::packing::Packer;
+use crate::scheduling::{BatchMatches, DO_NOT_SCHEDULE, Plan, PoolView};
 
 // Kubernetes requires each (topologyKey, whenUnsatisfiable) pair to be unique.
 pub(crate) fn zone_spread(pod: &Pod) -> Option<&TopologySpreadConstraint> {
@@ -39,7 +44,8 @@ impl PlacementBatch<'_> {
         residents: impl Iterator<Item = (&'p Pod, Option<&'p str>)>,
         pools: &[PoolView<'_>],
         budget: usize,
-    ) -> Result<Placement<'a>, SnapshotMismatch> {
+        cheaper_than: Option<HourlyPrice>,
+    ) -> Result<Option<(Placement<'a>, Plan<'a>)>, SnapshotMismatch> {
         let mut domains = Domains::default();
         let mut result = Placement::default();
         let mut items = Vec::new();
@@ -70,39 +76,15 @@ impl PlacementBatch<'_> {
             items.push((item, rule));
         }
         domains.count(residents, self.nodes, self.instances).await?;
-        let all = domains.topology.mask(domains.zones.values().copied())?;
-        let mut sim = domains.topology.simulate();
-        let mut targets = Targets::new(self, budget);
-        // Give replicas with hard spread rules first choice of existing capacity.
-        items.sort_by_key(|(_, rule)| rule.is_none());
-        for (mut item, rule) in items {
-            tokio::task::consume_budget().await;
-            if rule.is_some() {
-                let matches = domains.matching(item.pod, None);
-                item.key.allowed = Some(sim.allowed(&all, rule.as_slice(), &matches)?);
-            }
-            match targets
-                .place(&item, &mut result, |target, mask| {
-                    domains
-                        .zone(Host::Existing(target))
-                        .is_some_and(|zone| mask.contains(zone))
-                })
-                .await
-            {
-                Search::Placed(target) => {
-                    let host = Host::Existing(target);
-                    if let Some(zone) = domains.zone(host) {
-                        sim.record(zone, &domains.matching(item.pod, Some(host)))?;
-                    }
-                }
-                Search::Deferred => {}
-                Search::Unplaced if rule.is_none() => {
-                    result.unplaced.push((item.pod, item.key.demand))
-                }
-                Search::Unplaced => result.deferred += 1,
-            }
+        Assignment {
+            targets: Targets::new(self, budget),
+            batch: BatchMatches::new(pools, budget),
+            packer: Packer::new(pools),
+            result,
+            cheaper_than,
         }
-        Ok(result)
+        .assign(items, &domains)
+        .await
     }
 }
 

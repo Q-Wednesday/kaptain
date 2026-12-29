@@ -27,7 +27,13 @@ use k8s_openapi::api::core::v1::{Pod, PodSpec};
 
 pub(crate) use self::quota::PoolBudget;
 use self::quota::{Options, Quota};
-use super::{AntiAffinity, BatchMatches, CHECKS_PER_YIELD, Demand, Eligibility, PoolView};
+use super::placement::spread::Launch;
+use super::{
+    AntiAffinity, BatchMatches, CHECKS_PER_YIELD, Demand, Eligibility, OfferingIndex, PoolView,
+};
+use crate::labels::LABEL_ZONE;
+use crate::model::instance_type::HourlyPrice;
+use crate::model::requirements::IN;
 use crate::model::resources::Requests;
 
 #[derive(Default)]
@@ -62,6 +68,7 @@ impl<'a> BatchMatches<'_, 'a> {
         anti_affinity: &AntiAffinity,
     ) -> Group {
         let matches = self.match_demand(spec, demand).await;
+        let launch = demand.launch.as_deref();
         let mut group = Group {
             deferred: matches.eligibility == Eligibility::Deferred,
             ..Group::default()
@@ -72,11 +79,18 @@ impl<'a> BatchMatches<'_, 'a> {
         for matched in matches.pools.iter() {
             let pool = self.pools[matched.index];
             let (mut ids, mut deferred) = matched.selection.confirmed_ids(pool.indices.len());
-            if !anti_affinity.is_empty() {
+            if let Some(launch) = launch {
+                let index = pool.index.get_or_init(|| OfferingIndex::build(pool)).await;
+                index.restrict(&mut ids, LABEL_ZONE, IN, &[&launch.zone]);
+            }
+            if !anti_affinity.is_empty() || launch.is_some_and(Launch::constrained) {
                 let mut accepted = BitSet::new();
                 for (i, id) in ids.iter().enumerate() {
                     if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {
                         tokio::task::yield_now().await;
+                    }
+                    if launch.is_some_and(|l| !l.compatible(pool, id)) {
+                        continue;
                     }
                     match anti_affinity.evaluate(pod, |key| pool.label(id, key), false) {
                         Eligibility::Matched => {
@@ -246,6 +260,50 @@ impl<'a> Packer<'a> {
 }
 
 impl<'a> BatchMatches<'_, 'a> {
+    /// Rank each zone as the corresponding packer would. Cheaper uses price
+    /// first and only considers known quotes below the source total.
+    pub(super) async fn launch_zones(
+        &mut self,
+        pod: &'a Pod,
+        spec: &PodSpec,
+        demand: &Demand<'a>,
+        anti_affinity: &AntiAffinity,
+        cheaper_than: Option<HourlyPrice>,
+    ) -> Vec<(usize, usize)> {
+        let group = self.match_group(pod, spec, demand, anti_affinity).await;
+        let mut best = HashMap::new();
+        for (i, options) in group.choices {
+            let pool = self.pools[i];
+            for (pos, id) in options.ids.iter().enumerate() {
+                if pos > 0 && pos.is_multiple_of(CHECKS_PER_YIELD) {
+                    tokio::task::yield_now().await;
+                }
+                let (machine, offer) = pool.offering(id);
+                if let Some(limit) = cheaper_than
+                    && offer.price.is_none_or(|price| price >= limit)
+                {
+                    continue;
+                }
+                let rank = (
+                    cheaper_than.and(offer.price),
+                    Reverse(pool.pool.spec.priority),
+                    offer.price.is_none(),
+                    offer.price,
+                    pool.pool.metadata.name.as_deref(),
+                    &offer.zone,
+                    &machine.name,
+                    i,
+                    id,
+                );
+                let slot = best.entry(&offer.zone).or_insert(rank);
+                *slot = (*slot).min(rank);
+            }
+        }
+        let mut zones: Vec<_> = best.into_values().collect();
+        zones.sort_unstable();
+        zones.into_iter().map(|(.., pool, id)| (pool, id)).collect()
+    }
+
     pub(crate) async fn pack(
         &mut self,
         pods: Vec<(&'a Pod, Demand<'a>)>,
