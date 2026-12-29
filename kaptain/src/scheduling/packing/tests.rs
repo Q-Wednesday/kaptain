@@ -80,9 +80,14 @@ fn pod(cpu: i64, extra: &str) -> Pod {
 }
 
 fn demand(pod: &Pod) -> (&Pod, Demand<'_>) {
+    scoped_demand(pod, &AntiAffinity::default())
+}
+
+fn scoped_demand<'a>(pod: &'a Pod, anti: &AntiAffinity) -> (&'a Pod, Demand<'a>) {
+    let spec = pod.spec.as_ref().unwrap();
     (
         pod,
-        Demand::from_pod(pod.spec.as_ref().unwrap(), None).unwrap(),
+        Demand::prepare(spec, None, false, anti.scope(pod)).unwrap(),
     )
 }
 
@@ -519,7 +524,7 @@ affinity:
 #[tokio::test]
 async fn resident_anti_affinity_and_unknown_identity_cannot_be_bypassed_by_cached_matches() {
     let pool = pool("a", 0);
-    let types = [machine("east", 2, None), machine("west", 2, None)];
+    let types = [machine("east", 2, Some(1)), machine("west", 2, Some(2))];
     let index = OnceCell::new();
     let pools = [view(&pool, &types, &index)];
     let anti = exclude_web_from_east();
@@ -527,7 +532,9 @@ async fn resident_anti_affinity_and_unknown_identity_cannot_be_bypassed_by_cache
     let mut web = any.clone();
     web.metadata.labels = Some([("app".into(), "web".into())].into());
     let pinned = pod(500, "nodeSelector: {kubernetes.io/hostname: fixed}");
-    let pods = [&any, &web, &pinned].map(demand).into();
+    let pods = [&any, &web, &pinned]
+        .map(|p| scoped_demand(p, &anti))
+        .into();
     let plan = BatchMatches::new(&pools, usize::MAX)
         .pack(pods, &anti)
         .await;
@@ -536,6 +543,14 @@ async fn resident_anti_affinity_and_unknown_identity_cannot_be_bypassed_by_cache
         (1, 2, 1)
     );
     assert_eq!(plan.nodes[0].options.ids.iter().collect::<Vec<_>>(), [1]);
+
+    // The cheaper east offering must also be excluded when packing replacements.
+    let pods = [&any, &web].map(|p| scoped_demand(p, &anti));
+    let cheaper = BatchMatches::new(&pools, usize::MAX)
+        .pack_cheaper(pods.into(), &anti, HourlyPrice(3))
+        .await
+        .unwrap();
+    assert_eq!(cheaper.nodes[0].options.ids.iter().collect::<Vec<_>>(), [1]);
 }
 
 #[tokio::test]
@@ -560,10 +575,11 @@ async fn unrelated_pod_indices_do_not_split_the_anti_affinity_cursor() {
         })
         .collect();
     let mut batch = BatchMatches::new(&pools, 16 * 1024 * 1024);
+    let anti = exclude_web_from_east();
     let plan = batch
         .pack(
-            replicas.iter().map(demand).collect(),
-            &exclude_web_from_east(),
+            replicas.iter().map(|p| scoped_demand(p, &anti)).collect(),
+            &anti,
         )
         .await;
     assert_eq!(plan.nodes.len(), 1000);

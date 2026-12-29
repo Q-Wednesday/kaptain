@@ -20,7 +20,7 @@ use kaptain_api::v1alpha1::node_pool::{PoolLimits, RequirementOperator};
 use super::*;
 use crate::labels::{ARCH_AMD64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_TYPE};
 use crate::model::Eligibility;
-use crate::model::instance_type::{Capacity, HourlyPrice};
+use crate::model::instance_type::{Capacity, HourlyPrice, Offering};
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_PODS};
 use crate::scheduling::BatchMatches;
 
@@ -96,11 +96,11 @@ fn pools_share_machines_without_crossing_zones_or_purchase_options() {
         PoolResources::default(),
     );
     assert_eq!(
-        a.offerings().collect::<Vec<_>>(),
+        a.view().offerings().collect::<Vec<_>>(),
         [(&types[0], &types[0].offerings[1])]
     );
     assert_eq!(
-        b.offerings().collect::<Vec<_>>(),
+        b.view().offerings().collect::<Vec<_>>(),
         [(&types[0], &types[0].offerings[0])]
     );
 
@@ -111,7 +111,7 @@ fn pools_share_machines_without_crossing_zones_or_purchase_options() {
         Some(a),
         PoolResources::default(),
     );
-    assert_eq!(refreshed.offerings().len(), 0);
+    assert_eq!(refreshed.view().offerings().len(), 0);
 
     // A pool edit must not invent a Spot offering in the On-Demand-only zone.
     let zone = spot
@@ -122,7 +122,7 @@ fn pools_share_machines_without_crossing_zones_or_purchase_options() {
         .unwrap();
     zone.values = vec!["us-east-1b".into()];
     let updated = PoolCandidates::resolve(Arc::new(spot), types, Some(b), PoolResources::default());
-    assert_eq!(updated.offerings().len(), 0);
+    assert_eq!(updated.view().offerings().len(), 0);
 }
 
 #[test]
@@ -266,7 +266,7 @@ async fn offering_index_follows_the_filtered_pool_snapshot() {
         .labels
         .insert(LABEL_INSTANCE_TYPE.into(), replacement.name.clone());
     let refreshed = PoolCandidates::resolve(pool, Arc::from([replacement]), Some(cached), usage);
-    assert_eq!(refreshed.offerings().len(), 1);
+    assert_eq!(refreshed.view().offerings().len(), 1);
     let result = BatchMatches::new(&[refreshed.view()], 0)
         .match_pod(&spec)
         .await;
@@ -414,7 +414,7 @@ fn pool_quota_tracks_whole_machines_and_recovers_with_the_cached_catalog() {
             usage.charge(machine);
         }
         let candidates = PoolCandidates::resolve(pool.clone(), types.clone(), cached, usage);
-        assert_eq!(candidates.offerings().len() > 0, allowed);
+        assert_eq!(candidates.view().offerings().len() > 0, allowed);
         cached = Some(candidates);
     }
 }

@@ -305,7 +305,11 @@ impl<'a> PodConstraints<'a> {
 
     /// The provider may still select any value permitted by the instance.
     pub(super) fn matches_instance(&self, spec: &PodSpec, instance: &NodeInstance) -> bool {
-        if needs_hostname(spec) || instance.spec.taints.iter().any(|t| !self.tolerates(t)) {
+        !needs_hostname(spec) && self.accepts_instance(instance)
+    }
+
+    pub(super) fn accepts_instance(&self, instance: &NodeInstance) -> bool {
+        if instance.spec.taints.iter().any(|t| !self.tolerates(t)) {
             return false;
         }
         let guaranteed = |key: &str, op: &str, values: &[&str]| {
@@ -334,7 +338,7 @@ impl<'a> PodConstraints<'a> {
             })
     }
 
-    fn tolerates(&self, taint: &Taint) -> bool {
+    pub(super) fn tolerates(&self, taint: &Taint) -> bool {
         if !matches!(taint.effect.as_str(), NO_SCHEDULE | NO_EXECUTE) {
             return true;
         }
@@ -352,7 +356,13 @@ impl<'a> PodConstraints<'a> {
     }
 
     pub(super) fn evaluate(&self, view: PoolView<'_>, id: usize) -> Eligibility {
-        let label = |key: &str| view.label(id, key);
+        self.evaluate_labels(|key| view.label(id, key))
+    }
+
+    pub(super) fn evaluate_labels<'b>(
+        &self,
+        label: impl Fn(&str) -> Option<&'b str>,
+    ) -> Eligibility {
         if self
             .selector
             .iter()

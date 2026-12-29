@@ -19,7 +19,7 @@ mod quota;
 mod spec;
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bit_set::BitSet;
@@ -27,8 +27,6 @@ use k8s_openapi::api::core::v1::{Pod, PodSpec};
 
 pub(crate) use self::quota::PoolBudget;
 use self::quota::{Options, Quota};
-use super::batch::PodMatches;
-use super::placement::PodScope;
 use super::{AntiAffinity, BatchMatches, CHECKS_PER_YIELD, Demand, Eligibility, PoolView};
 use crate::model::resources::Requests;
 
@@ -55,22 +53,24 @@ struct Group {
     deferred: bool,
 }
 
-impl Group {
-    async fn new(
-        pools: &[PoolView<'_>],
+impl<'a> BatchMatches<'_, 'a> {
+    async fn match_group(
+        &mut self,
         pod: &Pod,
-        matches: PodMatches,
+        spec: &PodSpec,
+        demand: &Demand<'a>,
         anti_affinity: &AntiAffinity,
-    ) -> Self {
-        let mut group = Self {
+    ) -> Group {
+        let matches = self.match_demand(spec, demand).await;
+        let mut group = Group {
             deferred: matches.eligibility == Eligibility::Deferred,
-            ..Self::default()
+            ..Group::default()
         };
         if matches.eligibility != Eligibility::Matched {
             return group;
         }
         for matched in matches.pools.iter() {
-            let pool = pools[matched.index];
+            let pool = self.pools[matched.index];
             let (mut ids, mut deferred) = matched.selection.confirmed_ids(pool.indices.len());
             if !anti_affinity.is_empty() {
                 let mut accepted = BitSet::new();
@@ -96,7 +96,9 @@ impl Group {
         }
         group
     }
+}
 
+impl Group {
     fn heap_bytes(&self) -> usize {
         size_of::<Self>()
             + self.choices.capacity() * size_of::<(usize, Arc<Options>)>()
@@ -113,7 +115,7 @@ impl Group {
 
     async fn try_place<'a>(
         &mut self,
-        batch: &mut BatchMatches<'a>,
+        batch: &mut BatchMatches<'_, 'a>,
         nodes: &mut [PlannedNode<'a>],
         quotas: &mut [Quota],
         pod: &'a Pod,
@@ -156,93 +158,112 @@ impl Group {
     }
 }
 
-#[derive(Default)]
-struct Groups<'a, 'd> {
-    cached: HashMap<(&'d Demand<'a>, PodScope<'a>), Group>,
-    uncached: Group,
+/// Reserve quota as soon as a placement is accepted. Only successful nodes
+/// can contribute replicas to a subsequent spread decision.
+pub(super) struct Packer<'a> {
+    pub(super) plan: Plan<'a>,
+    quotas: Vec<Quota>,
+    groups: HashMap<Demand<'a>, Group>,
 }
 
-impl<'a, 'd> Groups<'a, 'd> {
-    async fn get(
-        &mut self,
-        batch: &mut BatchMatches<'a>,
-        pod: &'a Pod,
-        spec: &PodSpec,
-        demand: &'d Demand<'a>,
-        anti_affinity: &AntiAffinity,
-    ) -> &mut Group {
-        let entry = match self.cached.entry((demand, anti_affinity.scope(pod))) {
-            Entry::Occupied(entry) => {
-                batch.stats.hits += 1;
-                return entry.into_mut();
-            }
-            Entry::Vacant(entry) => entry,
-        };
-        let matches = batch.match_demand(spec, demand).await;
-        let group = Group::new(batch.pools, pod, matches, anti_affinity).await;
-        let bytes = size_of_val(entry.key()) + entry.key().1.heap_bytes() + group.heap_bytes();
-        if !demand.constraints.needs_identity(spec) && batch.stats.reserve(bytes) {
-            return entry.insert(group);
+impl<'a> Packer<'a> {
+    pub(super) fn new(pools: &[PoolView<'_>]) -> Self {
+        Self {
+            plan: Plan::default(),
+            quotas: pools.iter().map(|pool| Quota::new(pool.budget)).collect(),
+            groups: HashMap::new(),
         }
-        self.uncached = group;
-        &mut self.uncached
+    }
+
+    pub(super) async fn pack_one(
+        &mut self,
+        batch: &mut BatchMatches<'_, 'a>,
+        pod: &'a Pod,
+        demand: Demand<'a>,
+        anti_affinity: &AntiAffinity,
+    ) {
+        match self.add(batch, pod, demand, anti_affinity).await {
+            Eligibility::Matched => {}
+            Eligibility::Deferred => self.plan.deferred += 1,
+            Eligibility::Rejected => self.plan.rejected += 1,
+        }
+    }
+
+    pub(super) async fn add(
+        &mut self,
+        batch: &mut BatchMatches<'_, 'a>,
+        pod: &'a Pod,
+        demand: Demand<'a>,
+        anti_affinity: &AntiAffinity,
+    ) -> Eligibility {
+        let Some(spec) = pod.spec.as_ref().filter(|s| !demand.deferred(s)) else {
+            return Eligibility::Deferred;
+        };
+        let mut uncached;
+        let group = if let Some(group) = self.groups.get_mut(&demand) {
+            batch.stats.hits += 1;
+            group
+        } else {
+            let group = batch.match_group(pod, spec, &demand, anti_affinity).await;
+            let bytes = size_of_val(&demand) + demand.heap_bytes() + group.heap_bytes();
+            if !demand.constraints.needs_identity(spec) && batch.stats.reserve(bytes) {
+                self.groups.entry(demand.clone()).or_insert(group)
+            } else {
+                uncached = group;
+                &mut uncached
+            }
+        };
+        if group
+            .try_place(
+                batch,
+                &mut self.plan.nodes,
+                &mut self.quotas,
+                pod,
+                &demand.requests,
+            )
+            .await
+        {
+            return Eligibility::Matched;
+        }
+        let Some((pool, options)) = group.best(batch.pools, &self.quotas) else {
+            return if group.deferred {
+                Eligibility::Deferred
+            } else {
+                Eligibility::Rejected
+            };
+        };
+        self.quotas[pool]
+            .open(batch.pools[pool], &mut self.plan.nodes, &options)
+            .await;
+        self.plan.nodes.push(PlannedNode {
+            pool,
+            pods: vec![pod],
+            requests: demand.requests,
+            options,
+        });
+        Eligibility::Matched
     }
 }
 
-impl<'a> BatchMatches<'a> {
+impl<'a> BatchMatches<'_, 'a> {
     pub(crate) async fn pack(
         &mut self,
         pods: Vec<(&'a Pod, Demand<'a>)>,
         anti_affinity: &AntiAffinity,
     ) -> Plan<'a> {
-        let mut plan = Plan::default();
-        let mut quotas: Vec<_> = self
-            .pools
-            .iter()
-            .map(|pool| Quota::new(pool.budget))
-            .collect();
-        let mut groups = Groups::default();
-        for (pod, demand) in &pods {
+        let mut packer = Packer::new(self.pools);
+        for (pod, demand) in pods {
             tokio::task::consume_budget().await;
-            let Some(spec) = pod
-                .spec
-                .as_ref()
-                .filter(|spec| !super::needs_hostname(spec))
-            else {
-                plan.deferred += 1;
-                continue;
-            };
-            let group = groups.get(self, pod, spec, demand, anti_affinity).await;
-            if group
-                .try_place(self, &mut plan.nodes, &mut quotas, pod, &demand.requests)
-                .await
-            {
-                continue;
-            }
-            if let Some((pool, options)) = group.best(self.pools, &quotas) {
-                quotas[pool]
-                    .open(self.pools[pool], &mut plan.nodes, &options)
-                    .await;
-                plan.nodes.push(PlannedNode {
-                    pool,
-                    pods: vec![*pod],
-                    requests: demand.requests.clone(),
-                    options,
-                });
-            } else if group.deferred {
-                plan.deferred += 1;
-            } else {
-                plan.rejected += 1;
-            }
+            packer.pack_one(self, pod, demand, anti_affinity).await;
         }
-        plan
+        packer.plan
     }
 }
 
 impl<'a> PlannedNode<'a> {
     async fn try_add(
         &mut self,
-        batch: &mut BatchMatches<'a>,
+        batch: &mut BatchMatches<'_, 'a>,
         requests: &Requests<'a>,
         choices: &Options,
         quota: &mut Quota,

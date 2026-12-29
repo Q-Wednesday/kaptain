@@ -21,10 +21,11 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, NodeSelector, Pod, PodSpec};
 use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_topology::ZoneMask;
 use kube::ResourceExt;
 
 pub(crate) use self::anti_affinity::AntiAffinity;
-pub(super) use self::anti_affinity::PodScope;
+use self::anti_affinity::PodScope;
 use super::constraints::{PodConstraints, matches_volumes};
 use super::{CHECKS_PER_YIELD, Eligibility, needs_hostname, needs_workload_state};
 use crate::model::resources::{Allocatable, Requests, ResourceError};
@@ -39,6 +40,7 @@ pub(crate) struct Placement<'a> {
     pub(crate) unplaced: Vec<(&'a Pod, Demand<'a>)>,
 }
 
+#[derive(Clone, Copy)]
 enum Target<'a> {
     Ready(&'a Node),
     InFlight(&'a NodeInstance),
@@ -48,23 +50,31 @@ enum Target<'a> {
 pub(crate) struct Demand<'a> {
     pub(super) constraints: PodConstraints<'a>,
     unresolved: bool,
+    scope: PodScope<'a>,
     pub(super) requests: Requests<'a>,
 }
 
 impl<'a> Demand<'a> {
-    pub(super) fn from_pod(
+    pub(super) fn prepare(
         spec: &'a PodSpec,
         volumes: Option<&'a [NodeSelector]>,
+        zones_resolved: bool,
+        scope: PodScope<'a>,
     ) -> Result<Self, ResourceError> {
         let mut constraints = PodConstraints::new(spec);
         if let Some(selectors) = volumes {
             constraints.require_volumes(selectors);
         }
         Ok(Self {
+            scope,
             requests: Requests::from_pod(spec)?,
             constraints,
-            unresolved: needs_workload_state(spec, volumes.is_some()),
+            unresolved: needs_workload_state(spec, volumes.is_some(), zones_resolved),
         })
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.constraints.heap_bytes() + self.requests.heap_bytes() + self.scope.heap_bytes()
     }
 
     // A registered node can satisfy a hostname selector, a new offering cannot.
@@ -78,13 +88,23 @@ impl<'a> Placement<'a> {
         &mut self,
         pod: &'a Pod,
         volumes: Option<&'a [NodeSelector]>,
-    ) -> Option<(&'a PodSpec, Demand<'a>)> {
+        zones_resolved: bool,
+        anti_affinity: &AntiAffinity,
+    ) -> Option<Prepared<'a>> {
         let Some(spec) = pod.spec.as_ref().filter(|s| !uses_host_ports(s)) else {
             self.deferred += 1;
             return None;
         };
-        match Demand::from_pod(spec, volumes) {
-            Ok(demand) if !demand.unresolved => Some((spec, demand)),
+        match Demand::prepare(spec, volumes, zones_resolved, anti_affinity.scope(pod)) {
+            Ok(demand) if !demand.unresolved => Some(Prepared {
+                pod,
+                spec,
+                volumes: volumes.unwrap_or_default(),
+                key: CursorKey {
+                    demand,
+                    allowed: None,
+                },
+            }),
             Ok(_) => {
                 self.deferred += 1;
                 None
@@ -100,7 +120,19 @@ impl<'a> Placement<'a> {
     }
 }
 
-type CursorKey<'a> = (Demand<'a>, PodScope<'a>);
+struct Prepared<'a> {
+    pod: &'a Pod,
+    spec: &'a PodSpec,
+    volumes: &'a [NodeSelector],
+    key: CursorKey<'a>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct CursorKey<'a> {
+    demand: Demand<'a>,
+    // A previously skipped zone can reopen after a different replica is placed.
+    allowed: Option<ZoneMask>,
+}
 
 struct CursorCache<'a> {
     positions: HashMap<CursorKey<'a>, usize>,
@@ -114,10 +146,7 @@ impl<'a> CursorCache<'a> {
             *position = index;
             return;
         }
-        let bytes = size_of::<(CursorKey<'_>, usize)>()
-            + key.0.constraints.heap_bytes()
-            + key.0.requests.heap_bytes()
-            + key.1.heap_bytes();
+        let bytes = size_of::<(CursorKey<'_>, usize)>() + key.demand.heap_bytes();
         if let Some(left) = self.budget.checked_sub(bytes) {
             self.budget = left;
             self.positions.insert(key.clone(), index);
@@ -139,62 +168,118 @@ pub(crate) async fn place<'a>(
     if pods.len() == 0 {
         return result;
     }
-    let targets = ordered_targets(nodes, instances, ready, in_flight);
-    let mut cursors = CursorCache {
-        positions: HashMap::new(),
-        budget,
-    };
+    let mut targets = Targets::new(nodes, instances, ready, in_flight, anti_affinity, budget);
     for (pod, volumes) in pods {
         tokio::task::consume_budget().await;
-        let Some((spec, demand)) = result.prepare(pod, volumes) else {
+        let Some(item) = result.prepare(pod, volumes, false, anti_affinity) else {
             continue;
         };
-        let volumes = volumes.unwrap_or_default();
-        // Ready nodes must match the original CSI labels. The offering cache
-        // folds driver aliases into the zone label, so its key is insufficient here.
-        let reusable = volumes.is_empty() && !demand.constraints.needs_identity(spec);
-        let key = (demand, anti_affinity.scope(pod));
+        if let Search::Unplaced = targets.place(&item, &mut result, |_, _| true).await {
+            result.unplaced.push((pod, item.key.demand));
+        }
+    }
+    result
+}
+
+enum Search {
+    Placed,
+    Deferred,
+    Unplaced,
+}
+
+struct Targets<'h, 'a> {
+    ordered: Vec<(&'h str, Target<'h>)>,
+    ready: &'h mut HashMap<String, Allocatable>,
+    in_flight: &'h mut HashMap<String, Allocatable>,
+    anti_affinity: &'h AntiAffinity,
+    cursors: CursorCache<'a>,
+}
+
+impl<'h, 'a> Targets<'h, 'a> {
+    fn new(
+        nodes: &'h [Arc<Node>],
+        instances: &'h [Arc<NodeInstance>],
+        ready: &'h mut HashMap<String, Allocatable>,
+        in_flight: &'h mut HashMap<String, Allocatable>,
+        anti_affinity: &'h AntiAffinity,
+        budget: usize,
+    ) -> Self {
+        Self {
+            ordered: ordered_targets(nodes, instances, ready, in_flight),
+            ready,
+            in_flight,
+            anti_affinity,
+            cursors: CursorCache {
+                positions: HashMap::new(),
+                budget,
+            },
+        }
+    }
+
+    async fn place(
+        &mut self,
+        item: &Prepared<'a>,
+        result: &mut Placement<'a>,
+        eligible: impl Fn(Target<'h>, &ZoneMask) -> bool,
+    ) -> Search {
+        // CSI label aliases and node identity are not preserved in the static cache key.
+        let key = &item.key;
+        let reusable = item.volumes.is_empty() && !key.demand.constraints.needs_identity(item.spec);
         let start = if reusable {
-            cursors.positions.get(&key).copied().unwrap_or(0)
+            self.cursors.positions.get(key).copied().unwrap_or(0)
         } else {
             0
         };
-        let mut next = targets.len();
+        let mut next = self.ordered.len();
         let mut uncertain = false;
-        for (i, &(name, ref host)) in targets.iter().enumerate().skip(start) {
+        for (i, &(name, target)) in self.ordered.iter().enumerate().skip(start) {
             if i > start && (i - start).is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
-            let free = match host {
-                Target::Ready(_) => ready.get_mut(name),
-                Target::InFlight(_) => in_flight.get_mut(name),
+            if key
+                .allowed
+                .as_ref()
+                .is_some_and(|mask| !eligible(target, mask))
+            {
+                continue;
+            }
+            let Some(free) = (match target {
+                Target::Ready(_) => self.ready.get_mut(name),
+                Target::InFlight(_) => self.in_flight.get_mut(name),
+            }) else {
+                continue;
             };
-            let Some(free) = free else { continue };
-            match host.place(pod, spec, volumes, &key.0, free, anti_affinity) {
+            match target.check(item, free, self.anti_affinity) {
                 Eligibility::Rejected => continue,
                 Eligibility::Deferred => uncertain = true,
                 Eligibility::Matched => {
+                    key.demand.requests.subtract_from(free);
                     next = i;
                     break;
                 }
             }
         }
         if reusable && !uncertain && next > start {
-            cursors.advance(&key, next);
+            self.cursors.advance(key, next);
         }
-        match targets.get(next) {
-            Some((name, Target::Ready(_))) => {
-                result.ready += 1;
-                if !result.ready_nodes.contains(*name) {
-                    result.ready_nodes.insert((*name).to_owned());
+        if let Some(&(name, target)) = self.ordered.get(next) {
+            match target {
+                Target::Ready(_) => {
+                    result.ready += 1;
+                    if !result.ready_nodes.contains(name) {
+                        result.ready_nodes.insert(name.to_owned());
+                    }
                 }
+                Target::InFlight(_) => result.in_flight += 1,
             }
-            Some((_, Target::InFlight(_))) => result.in_flight += 1,
-            None if uncertain => result.deferred += 1,
-            None => result.unplaced.push((pod, key.0)),
+            Search::Placed
+        } else if uncertain {
+            result.deferred += 1;
+            Search::Deferred
+        } else {
+            Search::Unplaced
         }
     }
-    result
 }
 
 fn ordered_targets<'a>(
@@ -224,19 +309,23 @@ fn ordered_targets<'a>(
 }
 
 impl Target<'_> {
-    fn place(
+    fn check(
         &self,
-        pod: &Pod,
-        spec: &PodSpec,
-        volumes: &[NodeSelector],
-        demand: &Demand<'_>,
-        free: &mut Allocatable,
+        item: &Prepared<'_>,
+        free: &Allocatable,
         anti_affinity: &AntiAffinity,
     ) -> Eligibility {
+        let Prepared {
+            pod,
+            spec,
+            volumes,
+            key,
+        } = item;
+        let demand = &key.demand;
         if !demand.requests.fits_free(free) {
             return Eligibility::Rejected;
         }
-        let state = match self {
+        match self {
             Self::Ready(node)
                 if demand.constraints.matches_node(spec, node)
                     && matches_volumes(volumes, node) =>
@@ -247,11 +336,7 @@ impl Target<'_> {
                 anti_affinity.check(pod, instance.labels(), true)
             }
             _ => Eligibility::Rejected,
-        };
-        if state == Eligibility::Matched {
-            demand.requests.subtract_from(free);
         }
-        state
     }
 }
 
