@@ -22,8 +22,7 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodePool;
 use kaptain_api::v1alpha1::node_pool::DisruptionRecord;
 use kube::ResourceExt;
-use kube::api::{Patch, PatchParams};
-use serde_json::json;
+use kube::api::PostParams;
 
 use super::super::candidate::id;
 use super::super::{Controller, REASON, Snapshot, budget, elapsed, history, strategy};
@@ -194,21 +193,17 @@ impl Controller {
 
         // Race a delayed DELETE on the same resourceVersion. Only the winner can
         // commit. A retry after an interrupted rollback reuses the same marker.
-        let Some(version) = ni.resource_version() else {
+        if ni.metadata.resource_version.is_none() {
             return Ok(Keep);
-        };
+        }
         let cancelled = record.started_at.0.to_string();
-        let patch = json!({"metadata": {
-            "resourceVersion": version,
-            "annotations": {CANCELLED: cancelled}
-        }});
+        let mut updated = ni.clone();
+        updated
+            .annotations_mut()
+            .insert(CANCELLED.into(), cancelled.clone());
         let updated = self
             .instance_api
-            .patch(
-                &ni.name_any(),
-                &PatchParams::default(),
-                &Patch::Merge(patch),
-            )
+            .replace(&ni.name_any(), &PostParams::default(), &updated)
             .await?;
         if updated.metadata.deletion_timestamp.is_some()
             || !owned_by(pool, &updated)

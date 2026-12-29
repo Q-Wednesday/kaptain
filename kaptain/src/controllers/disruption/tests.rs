@@ -22,7 +22,7 @@ use kaptain_api::v1alpha1::node_pool::{DisruptionReason, DisruptionRuleReason};
 use kube::client::Body;
 use kube::runtime::reflector;
 use kube::runtime::watcher::Event;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::budget::{RuleError, prune, remaining};
 use super::*;
@@ -230,14 +230,13 @@ async fn rejected_node_revalidates_while_the_next_node_uses_the_slot() {
     let (second, other) = second_worker(first.clone(), node.clone());
 
     let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
-    let mut c = controller(move |method, path, patch| match (method, path) {
-        (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
-            tx.send(patch["status"]["disruptions"].clone()).unwrap();
-            let mut updated = json!(pool());
-            updated["status"] = patch["status"].clone();
-            Ok(updated)
+    let mut c = controller(move |method, path, body| match (method, path) {
+        (Method::PUT, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
+            let saved: NodePool = serde_json::from_value(body.clone()).unwrap();
+            tx.send(json!(history(&saved))).unwrap();
+            Ok(body)
         }
-        (Method::PATCH, path) if path.starts_with("/api/v1/nodes/") => {
+        (Method::PUT, path) if path.starts_with("/api/v1/nodes/") => {
             tx.send(json!(path)).unwrap();
             Err(StatusCode::FORBIDDEN)
         }

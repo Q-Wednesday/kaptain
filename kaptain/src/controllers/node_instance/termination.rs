@@ -24,11 +24,10 @@ use kaptain_api::v1alpha1::NodeInstance;
 use kube::api::{DeleteParams, EvictParams, ListParams, Preconditions};
 use kube::core::FinalizerExt;
 use kube::{Api, ResourceExt};
-use serde_json::json;
 use tokio::time::timeout;
 
 use super::{Controller, Error, FINALIZER, LiveList};
-use crate::controllers::ops::{cordon_node, patch_node};
+use crate::controllers::ops::{cordon_node, replace_versioned};
 use crate::model::pod::{completed, node_local};
 use crate::providers::instance::InstanceProvider;
 
@@ -92,8 +91,7 @@ impl<P: InstanceProvider> Controller<P> {
             return Err(Error::Draining);
         }
         if node.remove_finalizer(FINALIZER) {
-            let patch = json!({"metadata": {"finalizers": node.finalizers()}});
-            patch_node(&self.node_api, &node, patch).await?;
+            replace_versioned(&self.node_api, &node).await?;
         }
         Ok(())
     }

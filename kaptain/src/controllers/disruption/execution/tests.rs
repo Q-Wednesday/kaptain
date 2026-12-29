@@ -20,7 +20,7 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::AWSNodeTemplate;
 use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty, Retiring};
 use kaptain_api::v1alpha1::node_pool::PoolLifecycle;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::super::tests::{
     candidate, controller, destination, drifted_worker, planner, pool, ready_pool, second_worker,
@@ -44,12 +44,6 @@ fn marked_node(node: &Node, reason: &str) -> Node {
     marked
 }
 
-fn patched_instance(ni: &NodeInstance, patch: &Value) -> Value {
-    let mut updated = json!(ni);
-    updated["metadata"]["annotations"] = patch["metadata"]["annotations"].clone();
-    updated
-}
-
 #[tokio::test]
 async fn late_pod_or_taint_conflict_refunds_the_slot_without_deleting() {
     let (ni, node) = worker();
@@ -59,10 +53,10 @@ async fn late_pod_or_taint_conflict_refunds_the_slot_without_deleting() {
         let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
         let instance = ni.clone();
         let marked = marked_node(&node, "Empty");
-        let c = controller(move |method, path, patch| match (method, path) {
-            (Method::PATCH, "/api/v1/nodes/node") if conflict => Err(StatusCode::CONFLICT),
-            (Method::PATCH, "/api/v1/nodes/node") => {
-                tx.send(patch).unwrap();
+        let c = controller(move |method, path, body| match (method, path) {
+            (Method::PUT, "/api/v1/nodes/node") if conflict => Err(StatusCode::CONFLICT),
+            (Method::PUT, "/api/v1/nodes/node") => {
+                tx.send(body).unwrap();
                 Ok(json!(marked))
             }
             (Method::GET, "/api/v1/nodes/node") => Ok(json!(marked)),
@@ -100,10 +94,8 @@ async fn retire_in_one_scan_when_existing_nodes_fit_all_workloads() {
 fn rotation_controller(
     ni: &NodeInstance,
     node: Node,
-    pool: NodePool,
     template: Option<AWSNodeTemplate>,
 ) -> (Controller, tokio::sync::mpsc::UnboundedReceiver<Value>) {
-    let source = node.clone();
     let (tx, writes) = tokio::sync::mpsc::unbounded_channel();
     let mut c = controller(move |method, path, body| match (method, path) {
         (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => Ok(json!(
@@ -113,20 +105,11 @@ fn rotation_controller(
         )),
         (Method::GET, "/api/v1/pods") => Ok(json!({"items":[workload()]})),
         (Method::GET, "/apis/policy/v1/poddisruptionbudgets") => Ok(json!({"items":[]})),
-        (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
-            let mut saved = json!(pool);
-            saved["status"]["disruptions"] = body["status"]["disruptions"].clone();
-            tx.send(saved.clone()).unwrap();
-            Ok(saved)
-        }
-        (Method::PATCH, "/api/v1/nodes/node") => {
-            let mut marked = json!(source);
-            marked["spec"]["taints"] = body["spec"]["taints"].clone();
-            marked["metadata"]["annotations"] = body["metadata"]["annotations"].clone();
-            tx.send(marked.clone()).unwrap();
-            Ok(marked)
-        }
-        (Method::POST, "/apis/kaptain.sh/v1alpha1/nodeinstances") => {
+        (
+            Method::PUT,
+            "/apis/kaptain.sh/v1alpha1/nodepools/workers/status" | "/api/v1/nodes/node",
+        )
+        | (Method::POST, "/apis/kaptain.sh/v1alpha1/nodeinstances") => {
             tx.send(body.clone()).unwrap();
             Ok(body)
         }
@@ -141,7 +124,7 @@ fn rotation_controller(
 #[tokio::test]
 async fn reserve_before_create_then_delete_only_the_source_after_revalidation() {
     let (ni, node, provider, template) = source();
-    let (mut c, mut writes) = rotation_controller(&ni, node, ready_pool(), Some(template.clone()));
+    let (mut c, mut writes) = rotation_controller(&ni, node, Some(template.clone()));
     c.pools = synced([ready_pool()]);
     let mut planner = planner(&c, provider, Some(template.clone()));
     let mut waiting = waiting_for(Drifted, &ni);
@@ -202,14 +185,10 @@ async fn assert_retired(
         (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => Ok(json!(template)),
         (Method::GET, "/api/v1/pods") => Ok(json!({"items":[workload()]})),
         (Method::GET, "/apis/policy/v1/poddisruptionbudgets") => Ok(json!({"items":[]})),
-        (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status")
-            if ready.is_none() =>
-        {
-            let mut saved = json!(current);
-            saved["status"]["disruptions"] = body["status"]["disruptions"].clone();
-            Ok(saved)
+        (Method::PUT, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") if ready.is_none() => {
+            Ok(body)
         }
-        (Method::PATCH, "/api/v1/nodes/node") if ready.is_none() => {
+        (Method::PUT, "/api/v1/nodes/node") if ready.is_none() => {
             assert_eq!(body["metadata"]["annotations"], json!({REASON: DRIFTED}));
             Ok(json!(marked))
         }
@@ -260,21 +239,19 @@ async fn recovery_checks_the_owner_and_invalidates_the_delete_even_after_label_c
     let instances = [Arc::new(ni)];
     let snapshot = Snapshot::new(&instances, &[], &[]);
     for conflict in [false, true] {
-        let mut updated = (*instances[0]).clone();
         let marked = marked_node(&node, "Empty");
-        updated.metadata.resource_version = Some("10".into());
         let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
-        let c = controller(move |method, path, patch| match (method, path) {
-            (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => {
-                assert_eq!(patch["metadata"]["resourceVersion"], "7");
+        let c = controller(move |method, path, body| match (method, path) {
+            (Method::PUT, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => {
+                assert_eq!(body["metadata"]["resourceVersion"], "7");
                 if conflict {
                     return Err(StatusCode::CONFLICT);
                 }
-                Ok(patched_instance(&updated, &patch))
+                Ok(body)
             }
             (Method::GET, "/api/v1/nodes/node") if !conflict => Ok(json!(marked)),
-            (Method::PATCH, "/api/v1/nodes/node") if !conflict => {
-                tx.send(patch).unwrap();
+            (Method::PUT, "/api/v1/nodes/node") if !conflict => {
+                tx.send(body).unwrap();
                 Ok(json!(marked))
             }
             other => panic!("unexpected request {other:?}"),
@@ -293,10 +270,7 @@ async fn recovery_checks_the_owner_and_invalidates_the_delete_even_after_label_c
         } else {
             assert_eq!(result.unwrap(), Reservation::Refund);
             let rollback = writes.try_recv().unwrap();
-            assert_eq!(
-                rollback["metadata"]["annotations"].get(REASON),
-                Some(&Value::Null)
-            );
+            assert!(rollback["metadata"]["annotations"].get(REASON).is_none());
             assert_eq!(
                 rollback["spec"]["taints"],
                 json!(node.spec.as_ref().unwrap().taints)
@@ -354,32 +328,23 @@ async fn only_queued_rotations_wait_for_replacements_after_a_scan() {
         }
         let instances = [draining.clone(), ni.clone(), second.clone()];
         let nodes = [node.clone(), second_node.clone()];
-        let source = ni.clone();
-        let second = second.clone();
-        let mut c = controller(move |method, path, patch| match (method, path) {
+        let mut c = controller(move |method, path, body| match (method, path) {
             (Method::GET, "/api/v1/nodes/node-b") => Ok(json!(second_node)),
             (Method::GET, "/api/v1/nodes/node") => Ok(json!(node)),
             (Method::GET, "/apis/kaptain.sh/v1alpha1/nodeinstances/new") if queued => {
                 Ok(json!(replacement))
             }
-            (Method::PATCH, path)
-                if path.starts_with("/apis/kaptain.sh/v1alpha1/nodeinstances/") =>
-            {
-                let ni = if path.ends_with("worker-b") {
-                    &second
-                } else {
-                    &source
-                };
-                Ok(patched_instance(ni, &patch))
+            (Method::PUT, path) if path.starts_with("/apis/kaptain.sh/v1alpha1/nodeinstances/") => {
+                Ok(body)
             }
-            (Method::PATCH, "/api/v1/nodes/node" | "/api/v1/nodes/node-b") => {
-                tx.send(patch["metadata"]["annotations"][REASON].clone())
-                    .unwrap();
-                Ok(json!(node))
-            }
-            (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
-                tx.send(patch["status"]["disruptions"].clone()).unwrap();
-                Ok(json!(ready_pool()))
+            (
+                Method::PUT,
+                "/api/v1/nodes/node"
+                | "/api/v1/nodes/node-b"
+                | "/apis/kaptain.sh/v1alpha1/nodepools/workers/status",
+            ) => {
+                tx.send(body.clone()).unwrap();
+                Ok(body)
             }
             other => panic!("unexpected request {other:?}"),
         });
@@ -400,9 +365,12 @@ async fn only_queued_rotations_wait_for_replacements_after_a_scan() {
         let cancelled = !queued || failed || reason == Retiring;
         assert_eq!(c.queue.is_empty(), cancelled);
         if cancelled {
-            assert!(writes.try_recv().unwrap().is_null());
-            assert!(writes.try_recv().unwrap().is_null());
-            assert_eq!(writes.try_recv().unwrap(), json!([]));
+            for _ in 0..2 {
+                let node: Node = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
+                assert!(!node.annotations().contains_key(REASON));
+            }
+            let saved: NodePool = serde_json::from_value(writes.try_recv().unwrap()).unwrap();
+            assert!(history(&saved).is_empty());
         }
         assert!(writes.try_recv().is_err());
     }
@@ -419,10 +387,10 @@ async fn orphan_cleanup_preserves_a_source_that_started_terminating() {
             live.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
         }
         let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
-        let mut c = controller(move |method, path, patch| match (method, path) {
+        let mut c = controller(move |method, path, body| match (method, path) {
             (Method::GET, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => Ok(json!(live)),
-            (Method::PATCH, "/api/v1/nodes/node") if !terminating => {
-                tx.send(patch).unwrap();
+            (Method::PUT, "/api/v1/nodes/node") if !terminating => {
+                tx.send(body).unwrap();
                 Ok(json!(worker().1))
             }
             other => panic!("unexpected request {other:?}"),
@@ -433,10 +401,10 @@ async fn orphan_cleanup_preserves_a_source_that_started_terminating() {
         let mut planner = planner(&c, test_provider(), None);
         c.scan(&mut Waiting::default(), &mut planner).await.unwrap();
         if !terminating {
-            let patch = writes.try_recv().unwrap();
-            assert_eq!(patch["metadata"]["annotations"][REASON], Value::Null);
+            let body = writes.try_recv().unwrap();
+            assert_eq!(body["metadata"]["annotations"][REASON], Value::Null);
             assert_eq!(
-                patch["spec"]["taints"],
+                body["spec"]["taints"],
                 json!(node.spec.as_ref().unwrap().taints)
             );
         }
@@ -463,15 +431,12 @@ async fn interrupted_empty_reservation_is_refunded_before_drift_planning() {
         },
     ];
     let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
-    let instance = ni.clone();
     let live_node = node.clone();
-    let mut c = controller(move |method, path, patch| match (method, path) {
-        (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => {
-            Ok(patched_instance(&instance, &patch))
-        }
+    let mut c = controller(move |method, path, body| match (method, path) {
+        (Method::PUT, "/apis/kaptain.sh/v1alpha1/nodeinstances/worker") => Ok(body),
         (Method::GET, "/api/v1/nodes/node") => Ok(json!(live_node)),
-        (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
-            tx.send(patch["status"]["disruptions"].clone()).unwrap();
+        (Method::PUT, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
+            tx.send(body["status"]["disruptions"].clone()).unwrap();
             Ok(json!(ready_pool()))
         }
         other => panic!("unexpected request before the refund is observed: {other:?}"),
@@ -499,9 +464,9 @@ async fn retiring_taint_follows_lifecycle_even_with_disruption_disabled() {
         pool.spec.lifecycle = lifecycle;
         pool.spec.disruption_rules.clear();
         let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
-        let mut c = controller(move |method, path, patch| {
-            assert_eq!((method, path), (Method::PATCH, "/api/v1/nodes/node"));
-            tx.send(patch["spec"]["taints"].clone()).unwrap();
+        let mut c = controller(move |method, path, body| {
+            assert_eq!((method, path), (Method::PUT, "/api/v1/nodes/node"));
+            tx.send(body["spec"]["taints"].clone()).unwrap();
             Ok(json!(worker().1))
         });
         c.pools = synced([pool]);
@@ -528,13 +493,11 @@ async fn retiring_pool_deletes_an_empty_node_under_the_retiring_budget() {
     let saved = pool.clone();
     let (tx, deletes) = tokio::sync::mpsc::unbounded_channel();
     let mut c = controller(move |method, path, body| match (method, path) {
-        (Method::PATCH, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
+        (Method::PUT, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") => {
             assert_eq!(body["status"]["disruptions"][0]["reason"], "Retiring");
-            let mut updated = json!(saved);
-            updated["status"] = body["status"].clone();
-            Ok(updated)
+            Ok(body)
         }
-        (Method::PATCH, "/api/v1/nodes/node") => {
+        (Method::PUT, "/api/v1/nodes/node") => {
             assert_eq!(body["metadata"]["annotations"][REASON], "Retiring");
             Ok(json!(marked))
         }
@@ -567,7 +530,7 @@ async fn retiring_rotation_launches_in_an_active_pool() {
     let mut new = ready_pool();
     new.metadata.name = Some("replacement-pool".into());
     new.metadata.uid = Some("replacement-pool-uid".into());
-    let (mut c, mut writes) = rotation_controller(&ni, node, old.clone(), None);
+    let (mut c, mut writes) = rotation_controller(&ni, node, None);
     c.pools = synced([old, new]);
     let mut p = planner(&c, provider, Some(template));
     c.scan(&mut waiting_for(Retiring, &ni), &mut p)

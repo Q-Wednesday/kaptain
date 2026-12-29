@@ -162,7 +162,7 @@ impl ErrorPolicy for FinalizerError<Error> {
 
     fn retry_action(&self) -> Action {
         match self.kube_error() {
-            // A Node can disappear between the live lookup and a patch or delete.
+            // A Node can disappear between the live lookup and an update or delete.
             Some(kube::Error::Api(s))
                 if matches!(self, Self::CleanupFailed(_)) && s.is_not_found() =>
             {

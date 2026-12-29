@@ -21,14 +21,13 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::interruption::InterruptionNotice;
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
-use kube::api::{ListParams, Patch, PatchParams};
+use kube::api::ListParams;
 use kube::runtime::controller::Action;
-use serde_json::json;
 
 use super::Controller;
 use crate::controllers::conditions::{FAILED, RELEASED, ready_status};
 use crate::controllers::ops::{
-    ReplacementProgress, cordon_node, replacement_progress, versioned_patch,
+    ReplacementProgress, cordon_node, replace_versioned, replacement_progress,
 };
 use crate::controllers::provisioning::{ReplacementWriter, Simulator};
 use crate::model::node::{disrupting, interrupted, unschedulable};
@@ -122,17 +121,11 @@ where
         }
 
         let names: Vec<_> = replacements.iter().map(ResourceExt::name_any).collect();
-        let patch = versioned_patch(
-            ni,
-            json!({"metadata": {"annotations": {REPLACEMENTS_ANNOTATION: names.join(",")}}}),
-        )?;
-        self.instance_api
-            .patch(
-                &ni.name_any(),
-                &PatchParams::default(),
-                &Patch::Merge(patch),
-            )
-            .await?;
+        let mut updated = ni.clone();
+        updated
+            .annotations_mut()
+            .insert(REPLACEMENTS_ANNOTATION.into(), names.join(","));
+        replace_versioned(&self.instance_api, &updated).await?;
         let submitted = scheduler
             .submit_replacements(&[node_name], replacements)
             .await;
