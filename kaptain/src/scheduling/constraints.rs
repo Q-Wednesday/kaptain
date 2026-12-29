@@ -18,7 +18,9 @@ use std::borrow::Cow;
 use std::convert::identity;
 
 use bit_set::BitSet;
-use k8s_openapi::api::core::v1::{Node, NodeSelector, NodeSelectorTerm, PodSpec, Taint};
+use k8s_openapi::api::core::v1::{
+    Node, NodeSelector, NodeSelectorTerm, PodSpec, Taint, TopologySpreadConstraint,
+};
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
@@ -34,6 +36,8 @@ const EBS_ZONE: &str = "topology.ebs.csi.aws.com/zone";
 const LEGACY_ZONE: &str = "failure-domain.beta.kubernetes.io/zone";
 const LEGACY_REGION: &str = "failure-domain.beta.kubernetes.io/region";
 const EQUAL: &str = "Equal";
+const HONOR: &str = "Honor";
+const IGNORE: &str = "Ignore";
 
 const TAINT_DISK_PRESSURE: &str = "node.kubernetes.io/disk-pressure";
 const TAINT_MEMORY_PRESSURE: &str = "node.kubernetes.io/memory-pressure";
@@ -66,6 +70,12 @@ struct Toleration<'a> {
     /// Exists accepts any value. Equal can explicitly require an empty value.
     value: Option<&'a str>,
 }
+
+const TOLERATE_ALL: Toleration<'static> = Toleration {
+    key: "",
+    effect: "",
+    value: None,
+};
 
 impl<'a> PodConstraints<'a> {
     pub(super) fn new(spec: &'a PodSpec) -> Self {
@@ -102,6 +112,26 @@ impl<'a> PodConstraints<'a> {
             required,
             tolerations,
         }
+    }
+
+    // Domain inclusion is independent of PVCs and resource fit. Kubernetes defaults
+    // to honoring node affinity and ignoring taints for topology spread.
+    pub(super) fn for_spread(spec: &'a PodSpec, rule: &TopologySpreadConstraint) -> Option<Self> {
+        let mut constraints = Self::new(spec);
+        match rule.node_affinity_policy.as_deref().unwrap_or(HONOR) {
+            IGNORE => {
+                constraints.selector.clear();
+                constraints.required.clear();
+            }
+            HONOR if !constraints.needs_identity(spec) => {}
+            _ => return None,
+        }
+        match rule.node_taints_policy.as_deref().unwrap_or(IGNORE) {
+            IGNORE => constraints.tolerations = vec![TOLERATE_ALL],
+            HONOR => {}
+            _ => return None,
+        }
+        Some(constraints)
     }
 
     pub(super) fn require_volumes(&mut self, selectors: &'a [NodeSelector]) {

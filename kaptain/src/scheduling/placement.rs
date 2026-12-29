@@ -15,6 +15,7 @@
 //! Simulate first-fit placement against capacity left after binding and reservations.
 
 mod anti_affinity;
+pub(super) mod spread;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -154,35 +155,41 @@ impl<'a> CursorCache<'a> {
     }
 }
 
-/// The capacity snapshot has already excluded unhealthy or unavailable machines.
-pub(crate) async fn place<'a>(
-    pods: impl ExactSizeIterator<Item = (&'a Pod, Option<&'a [NodeSelector]>)>,
-    nodes: &[Arc<Node>],
-    instances: &[Arc<NodeInstance>],
-    ready: &mut HashMap<String, Allocatable>,
-    in_flight: &mut HashMap<String, Allocatable>,
-    anti_affinity: &AntiAffinity,
-    budget: usize,
-) -> Placement<'a> {
-    let mut result = Placement::default();
-    if pods.len() == 0 {
-        return result;
-    }
-    let mut targets = Targets::new(nodes, instances, ready, in_flight, anti_affinity, budget);
-    for (pod, volumes) in pods {
-        tokio::task::consume_budget().await;
-        let Some(item) = result.prepare(pod, volumes, false, anti_affinity) else {
-            continue;
-        };
-        if let Search::Unplaced = targets.place(&item, &mut result, |_, _| true).await {
-            result.unplaced.push((pod, item.key.demand));
-        }
-    }
-    result
+/// The full snapshot supplies topology. Only the free capacity maps allow placement.
+pub(crate) struct PlacementBatch<'h> {
+    pub(crate) nodes: &'h [Arc<Node>],
+    pub(crate) instances: &'h [Arc<NodeInstance>],
+    pub(crate) ready: &'h mut HashMap<String, Allocatable>,
+    pub(crate) in_flight: &'h mut HashMap<String, Allocatable>,
+    pub(crate) anti_affinity: &'h AntiAffinity,
 }
 
-enum Search {
-    Placed,
+impl PlacementBatch<'_> {
+    pub(crate) async fn place<'a>(
+        self,
+        pods: impl ExactSizeIterator<Item = (&'a Pod, Option<&'a [NodeSelector]>)>,
+        budget: usize,
+    ) -> Placement<'a> {
+        let mut result = Placement::default();
+        if pods.len() == 0 {
+            return result;
+        }
+        let mut targets = Targets::new(self, budget);
+        for (pod, volumes) in pods {
+            tokio::task::consume_budget().await;
+            let Some(item) = result.prepare(pod, volumes, false, targets.anti_affinity) else {
+                continue;
+            };
+            if let Search::Unplaced = targets.place(&item, &mut result, |_, _| true).await {
+                result.unplaced.push((pod, item.key.demand));
+            }
+        }
+        result
+    }
+}
+
+enum Search<'a> {
+    Placed(Target<'a>),
     Deferred,
     Unplaced,
 }
@@ -196,19 +203,12 @@ struct Targets<'h, 'a> {
 }
 
 impl<'h, 'a> Targets<'h, 'a> {
-    fn new(
-        nodes: &'h [Arc<Node>],
-        instances: &'h [Arc<NodeInstance>],
-        ready: &'h mut HashMap<String, Allocatable>,
-        in_flight: &'h mut HashMap<String, Allocatable>,
-        anti_affinity: &'h AntiAffinity,
-        budget: usize,
-    ) -> Self {
+    fn new(batch: PlacementBatch<'h>, budget: usize) -> Self {
         Self {
-            ordered: ordered_targets(nodes, instances, ready, in_flight),
-            ready,
-            in_flight,
-            anti_affinity,
+            ordered: ordered_targets(batch.nodes, batch.instances, batch.ready, batch.in_flight),
+            ready: batch.ready,
+            in_flight: batch.in_flight,
+            anti_affinity: batch.anti_affinity,
             cursors: CursorCache {
                 positions: HashMap::new(),
                 budget,
@@ -221,7 +221,7 @@ impl<'h, 'a> Targets<'h, 'a> {
         item: &Prepared<'a>,
         result: &mut Placement<'a>,
         eligible: impl Fn(Target<'h>, &ZoneMask) -> bool,
-    ) -> Search {
+    ) -> Search<'h> {
         // CSI label aliases and node identity are not preserved in the static cache key.
         let key = &item.key;
         let reusable = item.volumes.is_empty() && !key.demand.constraints.needs_identity(item.spec);
@@ -272,7 +272,7 @@ impl<'h, 'a> Targets<'h, 'a> {
                 }
                 Target::InFlight(_) => result.in_flight += 1,
             }
-            Search::Placed
+            Search::Placed(target)
         } else if uncertain {
             result.deferred += 1;
             Search::Deferred

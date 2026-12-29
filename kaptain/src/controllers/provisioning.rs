@@ -44,7 +44,7 @@ use super::instance_type::CandidateResolver;
 use crate::model::instance_type::HourlyPrice;
 use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::{Manager, SharedStore};
-use crate::scheduling::{BatchMatches, Demand, Placement, Plan, PoolView};
+use crate::scheduling::{BatchMatches, Demand, Placement, Plan, PoolView, zone_spread};
 
 const TRIGGER_BUFFER: usize = 128;
 const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -132,14 +132,18 @@ impl Provisioner {
                 .await?;
             self.activity.nominate(reserved);
         }
+        let spread = workloads.iter().any(|w| zone_spread(w.pod).is_some());
         let mut result = ScheduleResult {
             capacity,
             ..Default::default()
         };
-        result.placement = result.capacity.place(workloads, &nodes, instances).await;
-        if result.placement.unplaced.is_empty() {
-            return Some(result);
+        if !spread {
+            result.placement = result.capacity.place(workloads, &nodes, instances).await;
+            if result.placement.unplaced.is_empty() {
+                return Some(result);
+            }
         }
+        // Spread needs empty provisionable zones even when all pods fit on existing nodes.
         let Some(resolved) = resolver
             .resolve(
                 &self.pools,
@@ -149,7 +153,7 @@ impl Provisioner {
             )
             .await
         else {
-            if matches!(selection.mode, PlacementMode::Provision) {
+            if !spread && matches!(selection.mode, PlacementMode::Provision) {
                 self.activity.nominate(result.placement.ready_nodes);
             }
             return None;
@@ -164,6 +168,23 @@ impl Provisioner {
                     .and_then(|machines| resolved.total_price(&machines)),
             },
         };
+        if spread {
+            result.placement = result
+                .capacity
+                .batch(&nodes, instances)
+                .place_with_spread(
+                    workloads.iter().map(|w| (w.pod, w.selectors.as_deref())),
+                    selection.residents(),
+                    &result.pools,
+                    MATCH_CACHE_BYTES,
+                )
+                .await
+                .inspect_err(|error| tracing::error!(%error, "Inconsistent zone spread snapshot"))
+                .ok()?;
+            if result.placement.unplaced.is_empty() {
+                return Some(result);
+            }
+        }
         let pods = std::mem::take(&mut result.placement.unplaced);
         result.plan = if cheaper_sources.is_some() {
             BatchMatches::new(&result.pools, MATCH_CACHE_BYTES)

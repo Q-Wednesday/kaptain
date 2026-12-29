@@ -66,13 +66,15 @@ async fn normalized_targets_accept_request_only_pods_up_to_available_cpu() {
         "initContainers: [{name: setup, resources: {requests: {cpu: 600m}}}]",
     );
     let extra = pod("extra", 1, "");
-    let result = place(
+    let result = PlacementBatch {
+        nodes: &[node],
+        instances: &[Arc::new(ni)],
+        ready: &mut HashMap::from([("worker".into(), free(600, 2))]),
+        in_flight: &mut HashMap::from([("launching".into(), free(600, 2))]),
+        anti_affinity: &AntiAffinity::default(),
+    }
+    .place(
         [&job, &job, &extra].into_iter().map(|pod| (pod, None)),
-        &[node],
-        &[Arc::new(ni)],
-        &mut HashMap::from([("worker".into(), free(600, 2))]),
-        &mut HashMap::from([("launching".into(), free(600, 2))]),
-        &AntiAffinity::default(),
         usize::MAX,
     )
     .await;
@@ -93,15 +95,14 @@ async fn replicas_consume_only_remaining_capacity_in_a_stable_order() {
     for budget in [0, usize::MAX] {
         let mut ready = HashMap::from([("y".into(), free(600, 2)), ("z".into(), free(1500, 1))]);
         let mut launching = HashMap::from([("launching".into(), free(1000, 3))]);
-        let result = place(
-            pending.iter().map(|&pod| (pod, None)),
-            &nodes,
-            &instances,
-            &mut ready,
-            &mut launching,
-            &AntiAffinity::default(),
-            budget,
-        )
+        let result = PlacementBatch {
+            nodes: &nodes,
+            instances: &instances,
+            ready: &mut ready,
+            in_flight: &mut launching,
+            anti_affinity: &AntiAffinity::default(),
+        }
+        .place(pending.iter().map(|&pod| (pod, None)), budget)
         .await;
         assert_eq!((result.ready, result.in_flight), (3, 2));
         assert_eq!(result.ready_nodes, HashSet::from(["y".into(), "z".into()]));
@@ -133,15 +134,17 @@ async fn placement_prefers_ready_nodes_and_never_assumes_a_possible_zone() {
         500,
         &format!("{toleration}\nnodeSelector: {{kaptain.sh/nodepool: batch}}"),
     );
-    let result = place(
+    let result = PlacementBatch {
+        nodes: &nodes,
+        instances: &instances,
+        ready: &mut ready,
+        in_flight: &mut launching,
+        anti_affinity: &AntiAffinity::default(),
+    }
+    .place(
         [&any, &blocked, &zonal, &batch]
             .into_iter()
             .map(|pod| (pod, None)),
-        &nodes,
-        &instances,
-        &mut ready,
-        &mut launching,
-        &AntiAffinity::default(),
         usize::MAX,
     )
     .await;
@@ -175,13 +178,15 @@ affinity:
         500,
         "volumes: [{name: data, persistentVolumeClaim: {claimName: data}}]",
     );
-    let result = place(
+    let result = PlacementBatch {
+        nodes: &nodes,
+        instances: &[],
+        ready: &mut ready,
+        in_flight: &mut HashMap::new(),
+        anti_affinity: &AntiAffinity::default(),
+    }
+    .place(
         [&other, &pvc, &local].into_iter().map(|pod| (pod, None)),
-        &nodes,
-        &[],
-        &mut ready,
-        &mut HashMap::new(),
-        &AntiAffinity::default(),
         usize::MAX,
     )
     .await;
@@ -224,15 +229,17 @@ affinity:
     let upper = constrained(7, 15, "t3");
     let family = constrained(7, 16, "t3, t4");
     let invalid = pod("bad", -1, "");
-    let result = place(
+    let result = PlacementBatch {
+        nodes: &[],
+        instances: &[Arc::new(ni)],
+        ready: &mut HashMap::new(),
+        in_flight: &mut HashMap::from([("launching".into(), free(2000, 4))]),
+        anti_affinity: &AntiAffinity::default(),
+    }
+    .place(
         [&invalid, &lower, &upper, &family, &fits]
             .into_iter()
             .map(|pod| (pod, None)),
-        &[],
-        &[Arc::new(ni)],
-        &mut HashMap::new(),
-        &mut HashMap::from([("launching".into(), free(2000, 4))]),
-        &AntiAffinity::default(),
         usize::MAX,
     )
     .await;

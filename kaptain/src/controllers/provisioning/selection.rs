@@ -24,6 +24,7 @@ use kube::runtime::reflector::{ObjectRef, Store};
 
 use super::pod;
 use crate::controllers::nomination::{nominated_pods, reservation_until};
+use crate::model::pod::node_name;
 
 pub(super) enum PlacementMode<'a> {
     Provision,
@@ -49,6 +50,18 @@ fn pod_key(pod: &Pod) -> Option<(&str, &str)> {
 }
 
 impl Selection<'_> {
+    // Moving pods are counted again only after the simulation finds a destination.
+    pub(super) fn residents(&self) -> impl Iterator<Item = (&Pod, Option<&str>)> {
+        self.pods.iter().filter_map(|pod| {
+            if let PlacementMode::Relocate { sources } = self.mode
+                && node_name(pod).is_some_and(|name| sources.contains(&name))
+            {
+                return None;
+            }
+            Some((pod.as_ref(), self.reservation(pod)))
+        })
+    }
+
     // Any active nomination blocks creation, even when no single node owns the charge.
     pub(super) fn has_nomination(&self, pod: &Pod) -> bool {
         pod_key(pod).is_some_and(|key| self.reservations.contains_key(&key))
@@ -74,7 +87,7 @@ pub(super) fn select<'a>(
     let unbound: HashMap<_, _> = pods
         .iter()
         .filter_map(|pod| {
-            if pod::node_name(pod).is_some() {
+            if node_name(pod).is_some() {
                 return None;
             }
             Some((pod_key(pod)?, pod.as_ref()))
