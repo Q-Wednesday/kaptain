@@ -18,8 +18,10 @@
 mod protocol;
 mod quota;
 #[cfg(unix)]
+mod readiness;
+#[cfg(unix)]
 mod runtime;
 
 pub use quota::quota_update_us;
 #[cfg(unix)]
-pub use runtime::run;
+pub use runtime::{run, run_with_readiness};

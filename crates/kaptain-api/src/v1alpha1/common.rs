@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Node label set by the controller when a NodeInstance registers.
 pub const LABEL_REGISTERED: &str = "kaptain.sh/registered";
+pub const TAINT_UNREGISTERED: &str = "kaptain.sh/unregistered";
 
 // k8s-openapi represents Taint.effect as a String.
 pub const NO_SCHEDULE: &str = "NoSchedule";

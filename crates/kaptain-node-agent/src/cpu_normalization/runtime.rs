@@ -33,7 +33,7 @@ use super::protocol::{
     ContainerAdjustment, ContainerRequest, ContainerUpdate, CreateResponse, LinuxAdjustment,
     LinuxCpu, LinuxResources, LinuxUpdate, UpdateResponse,
 };
-use super::quota_update_us;
+use super::{quota_update_us, readiness};
 use crate::nri::{self, ContainerEvent};
 
 const RETRY: Duration = Duration::from_secs(5);
@@ -42,16 +42,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Serve CPU quota requests for the local Node until the caller cancels the task.
 /// Reload the Node's ratio on each connection attempt.
 pub async fn run(nodes: &Api<Node>, name: &str, socket: &Path) {
+    run_with_readiness(nodes, name, socket, "").await;
+}
+
+/// Additionally report bootstrap readiness when running in the agent DaemonSet.
+pub async fn run_with_readiness(nodes: &Api<Node>, name: &str, socket: &Path, baseline: &str) {
     loop {
-        if let Err(error) = session(nodes, name, socket).await {
+        if let Err(error) = session(nodes, name, socket, baseline).await {
             tracing::warn!(node = name, %error, "CPU normalization unavailable, retrying");
         }
         sleep(RETRY).await;
     }
 }
 
-async fn session(nodes: &Api<Node>, name: &str, socket: &Path) -> Result<(), Box<dyn Error>> {
-    let node = nodes.get_metadata(name).await?;
+async fn session(
+    nodes: &Api<Node>,
+    name: &str,
+    socket: &Path,
+    baseline: &str,
+) -> Result<(), Box<dyn Error>> {
+    let node = nodes.get(name).await?;
     if node.metadata.name.as_deref() != Some(name)
         || node.metadata.deletion_timestamp.is_some()
         || node.labels().get(LABEL_REGISTERED).map(String::as_str) != Some("true")
@@ -68,13 +78,19 @@ async fn session(nodes: &Api<Node>, name: &str, socket: &Path) -> Result<(), Box
         ratio = value,
         "Connecting CPU normalization to NRI"
     );
-    nri::serve(socket, |event, payload| {
-        let result = adjust(&ratio, event, payload);
-        if let Err(error) = result {
-            tracing::warn!(node = name, error, "Rejected NRI CPU adjustment");
-        }
-        result
-    })
+    let report = readiness::report(&node, baseline, value);
+    drop(node);
+    nri::serve_with_sync(
+        socket,
+        |event, payload| {
+            let result = adjust(&ratio, event, payload);
+            if let Err(error) = result {
+                tracing::warn!(node = name, error, "Rejected NRI CPU adjustment");
+            }
+            result
+        },
+        |stop| readiness::publish(nodes, name, report, stop),
+    )
     .await?;
     Ok(())
 }
