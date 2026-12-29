@@ -19,6 +19,7 @@ mod budget;
 mod candidate;
 mod execution;
 mod planner;
+mod protection;
 mod strategy;
 mod workload;
 
@@ -75,6 +76,7 @@ struct Controller {
     node_api: Api<Node>,
     pod_api: Api<Pod>,
     activity: Activity,
+    recent_notices: protection::RecentNotices,
     queue: HashMap<String, execution::Command>,
     kind: String,
 }
@@ -103,6 +105,7 @@ pub(super) fn register<P: DriftProvider>(
         node_api,
         pod_api,
         activity,
+        recent_notices: HashMap::new(),
         queue: HashMap::new(),
         kind: P::Template::kind(&()).into_owned(),
     };
@@ -212,6 +215,7 @@ impl Controller {
                 }
             }
         }
+        self.publish_notices(selection.notices).await;
         Some(())
     }
 

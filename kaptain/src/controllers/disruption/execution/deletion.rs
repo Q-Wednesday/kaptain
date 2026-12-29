@@ -19,13 +19,12 @@ use std::collections::{HashMap, HashSet};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodePool;
 use kube::ResourceExt;
-use kube::api::ListParams;
 
 use super::super::budget::Batch;
 use super::super::candidate::Candidate;
 use super::super::{Controller, Snapshot, elapsed};
 use super::Reservation::{Keep, Refund};
-use super::{RESERVATION_TIMEOUT, Reservation, still_valid};
+use super::{RESERVATION_TIMEOUT, Reservation, still_valid, workload};
 use crate::model::pod::bound;
 
 impl Controller {
@@ -89,12 +88,11 @@ impl Controller {
             }
             Err(error) => return Err(error),
         }
-        let params = ListParams::default().fields(&format!("spec.nodeName={name}"));
         let pool_name = pool.name_any();
         let (ni, node, pods, current) = tokio::try_join!(
             self.instance_api.get(&instance),
             self.node_api.get(name),
-            self.pod_api.list(&params),
+            workload::on_node(&self.pod_api, name),
             self.pool_api.get(&pool_name),
         )?;
         if ni.metadata.deletion_timestamp.is_some()
@@ -104,8 +102,8 @@ impl Controller {
             return Ok(Keep);
         }
         if current.resource_version() != pool.resource_version()
-            || !still_valid(candidate.ni, candidate.node, &ni, &node, marker)
-            || pods.items.iter().any(|pod| bound(pod).is_some())
+            || !still_valid(candidate.ni, candidate.node, &ni, &node, &pods, marker)
+            || pods.iter().any(|pod| bound(pod).is_some())
             || !self.caches_ready().await
             || cancelled()
         {

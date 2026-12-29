@@ -25,7 +25,7 @@ use super::super::budget::{self, Batch};
 use super::super::candidate::{Snapshot, eligible_since};
 use super::super::planner::Planner;
 use super::super::{Controller, VALIDATION_DELAY, elapsed, history, strategy};
-use super::{Command, CommandState, marked, still_valid};
+use super::{Command, CommandState, marked, protection, still_valid, workload};
 use crate::controllers::conditions::{FAILED, RELEASED};
 use crate::controllers::node_pool::owned_by;
 use crate::controllers::ops::{ReplacementProgress, replacement_progress};
@@ -116,7 +116,10 @@ impl Controller {
             let Some(node) = node.filter(|n| marked(n, marker) && disrupting(n)) else {
                 return self.cancel_rotation(pool, snapshot, records).await;
             };
-            if eligible_since(ni, &node).is_none() || !policy.still_eligible(ni) {
+            if eligible_since(ni, &node).is_none()
+                || !policy.still_eligible(ni)
+                || protection::blocked(&node, [], marker)
+            {
                 return self.cancel_rotation(pool, snapshot, records).await;
             }
             nodes.push((*ni, node));
@@ -174,9 +177,12 @@ impl Controller {
         for &(ni, node) in sources {
             let name = node.name_any();
             let instance = ni.name_any();
-            let (live, source) =
-                tokio::try_join!(self.instance_api.get(&instance), self.node_api.get(&name))?;
-            if !still_valid(ni, node, &live, &source, marker) {
+            let (live, source, pods) = tokio::try_join!(
+                self.instance_api.get(&instance),
+                self.node_api.get(&name),
+                workload::on_node(&self.pod_api, &name)
+            )?;
+            if !still_valid(ni, node, &live, &source, &pods, marker) {
                 return Ok(false);
             }
         }

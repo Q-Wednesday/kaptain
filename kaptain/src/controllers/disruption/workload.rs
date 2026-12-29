@@ -17,29 +17,38 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
-use kaptain_api::v1alpha1::NodePool;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::ListParams;
 use kube::core::{Selector, SelectorExt};
 use kube::{Api, ResourceExt};
 
-use super::Candidate;
+use super::{Candidate, protection};
 use crate::controllers::conditions::{READY, STATUS_FALSE};
 use crate::model::pod::{bound, movable};
 
 const ALWAYS_ALLOW: &str = "AlwaysAllow";
 
+pub(super) async fn on_node(api: &Api<Pod>, node: &str) -> Result<Vec<Pod>, kube::Error> {
+    let params = ListParams::default().fields(&format!("spec.nodeName={node}"));
+    Ok(api.list(&params).await?.items)
+}
+
 pub(super) async fn load_movable(
     api: &Api<Pod>,
-    nodes: &[&str],
+    sources: &[(&NodeInstance, &Node)],
+    marker: &str,
     budgets: &Api<PodDisruptionBudget>,
     limits: Option<&EvictionLimits>,
 ) -> Result<Option<Vec<Pod>>, kube::Error> {
     let mut pods = Vec::new();
-    for node in nodes {
-        let params = ListParams::default().fields(&format!("spec.nodeName={node}"));
-        pods.extend(api.list(&params).await?.items);
+    for &(_, node) in sources {
+        let items = on_node(api, &node.name_any()).await?;
+        if protection::blocked(node, &items, marker) {
+            return Ok(None);
+        }
+        pods.extend(items);
     }
     pods.retain(|pod| bound(pod).is_some());
     if pods.is_empty() {
