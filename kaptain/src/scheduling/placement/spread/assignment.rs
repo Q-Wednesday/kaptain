@@ -12,31 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Assign replicas to zones before packing unrelated Pods into the remaining capacity.
+//! Assign replicas to real domain combinations before packing unrelated Pods into the remaining capacity.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use kaptain_topology::{Constraint, Matches, Simulation, SnapshotMismatch, ZoneMask};
+use kaptain_topology::{Constraint, DomainId, FirstFail, Simulation, SnapshotMismatch};
 
-use super::domains::{Domains, Host};
+use super::domains::{Domains, Host, Selection};
 use crate::model::Eligibility;
 use crate::model::instance_type::HourlyPrice;
 use crate::scheduling::packing::Packer;
-use crate::scheduling::placement::{CursorKey, Placement, Prepared, Search, Target, Targets};
+use crate::scheduling::placement::{Placement, Prepared, Search, Target, Targets};
 use crate::scheduling::{BatchMatches, CHECKS_PER_YIELD, Plan};
 
+#[derive(Clone)]
 struct Candidates {
     launches: Arc<[(usize, usize)]>,
-    // Only reusable when the original CSI selectors do not need checking.
-    zones: Option<ZoneMask>,
+    count: usize,
 }
 
 struct Pending<'a> {
     item: Prepared<'a>,
-    rule: Option<Constraint>,
-    matches: Matches,
-    launches: Arc<[(usize, usize)]>,
+    selections: Vec<Selection<'a>>,
+    candidates: Candidates,
 }
 
 pub(super) struct Assignment<'h, 'p, 'a> {
@@ -50,72 +49,56 @@ pub(super) struct Assignment<'h, 'p, 'a> {
 impl<'a> Assignment<'_, '_, 'a> {
     pub(super) async fn assign(
         mut self,
-        items: Vec<(Prepared<'a>, Option<Constraint>)>,
+        items: Vec<(Prepared<'a>, Vec<(usize, Constraint)>)>,
         domains: &Domains<'a>,
     ) -> Result<Option<(Placement<'a>, Plan<'a>)>, SnapshotMismatch> {
         let mut pending = Vec::new();
-        let mut masks = Vec::new();
         let mut ordinary = Vec::new();
-        let mut cached: HashMap<CursorKey<'a>, Candidates> = HashMap::new();
-        for (item, rule) in items {
+        let mut cached = HashMap::new();
+        for (item, rules) in items {
             tokio::task::consume_budget().await;
-            let matches = domains.matching(item.pod, None);
-            if rule.is_none() && matches.is_empty() {
+            let selections = domains.selections(item.pod, &rules);
+            if selections.is_empty() {
                 ordinary.push(item);
                 continue;
             }
             let demand = &item.key.demand;
-            let cached_choice = cached
-                .get(&item.key)
-                .filter(|_| !demand.deferred(item.spec));
-            let launches: Arc<[(usize, usize)]> = if let Some(choice) = cached_choice {
-                Arc::clone(&choice.launches)
-            } else if demand.deferred(item.spec) {
-                Arc::default()
+            let reusable = item.volumes.is_empty() && !demand.constraints.needs_identity(item.spec);
+            let keys: Vec<_> = selections
+                .iter()
+                .map(|s| (s.key, s.rule.is_some()))
+                .collect();
+            let cache_key = (demand.clone(), keys);
+            let candidates = if let Some(choice) = cached.get(&cache_key).filter(|_| reusable) {
+                Candidates::clone(choice)
             } else {
-                self.batch
-                    .launch_zones(
-                        item.pod,
-                        item.spec,
-                        demand,
-                        self.targets.anti_affinity,
-                        self.cheaper_than,
-                    )
-                    .await
-                    .into()
-            };
-            let zones = match cached_choice.and_then(|c| c.zones.as_ref()) {
-                Some(zones) if item.volumes.is_empty() => zones.clone(),
-                _ => self.candidates(&item, &launches, domains).await?,
-            };
-            if cached_choice.is_none() && !demand.constraints.needs_identity(item.spec) {
-                let bytes = size_of::<(CursorKey<'_>, Candidates)>()
+                let choice = self.candidates(&item, &selections, domains).await;
+                let bytes = size_of_val(&cache_key)
+                    + size_of::<Candidates>()
                     + demand.heap_bytes()
-                    + size_of_val(launches.as_ref());
-                if self.batch.stats.reserve(bytes) {
-                    cached.insert(
-                        item.key.clone(),
-                        Candidates {
-                            launches: Arc::clone(&launches),
-                            zones: item.volumes.is_empty().then(|| zones.clone()),
-                        },
-                    );
+                    + size_of_val(cache_key.1.as_slice())
+                    + size_of_val(choice.launches.as_ref());
+                if reusable && self.batch.stats.reserve(bytes) {
+                    cached.insert(cache_key, choice.clone());
                 }
-            }
-            masks.push(zones);
+                choice
+            };
             pending.push(Pending {
                 item,
-                rule,
-                matches,
-                launches,
+                selections,
+                candidates,
             });
         }
-        let mut sim = domains.topology.simulate();
-        let mut queue = sim.first_fail_queue(&masks)?;
+        let mut simulations: Vec<_> = domains
+            .keys
+            .iter()
+            .map(|key| key.topology.simulate())
+            .collect();
+        let mut queue = FirstFail::by_count(&pending, |p| p.candidates.count);
         while let Some(i) = queue.current() {
             tokio::task::consume_budget().await;
             let placed = self
-                .attempt(&mut pending[i], &masks[i], domains, &mut sim)
+                .attempt(&mut pending[i], domains, &mut simulations)
                 .await?;
             queue.finish(placed);
         }
@@ -124,11 +107,7 @@ impl<'a> Assignment<'_, '_, 'a> {
         // choice of capacity, then use the ordinary placement path.
         for item in ordinary {
             tokio::task::consume_budget().await;
-            if let Search::Unplaced = self
-                .targets
-                .place(&item, &mut self.result, |_, _| true)
-                .await
-            {
+            if let Search::Unplaced = self.targets.place(&item, &mut self.result, |_| true).await {
                 if self.cheaper_than.is_some() {
                     self.result.unplaced.push((item.pod, item.key.demand));
                 } else {
@@ -157,50 +136,45 @@ impl<'a> Assignment<'_, '_, 'a> {
     async fn attempt(
         &mut self,
         pending: &mut Pending<'a>,
-        mask: &ZoneMask,
         domains: &Domains<'a>,
-        sim: &mut Simulation<'_>,
+        simulations: &mut [Simulation<'_>],
     ) -> Result<bool, SnapshotMismatch> {
         let item = &mut pending.item;
-        if pending.rule.is_some() {
-            let allowed = sim.allowed(mask, pending.rule.as_slice(), &pending.matches)?;
-            if allowed.is_empty() {
-                return Ok(false);
+        let selections = &pending.selections;
+        item.key.allowed.clear();
+        for selection in selections {
+            if let Some(rule) = &selection.rule {
+                let mask = simulations[selection.key].allowed_domains(rule, &selection.matches)?;
+                if mask.is_empty() {
+                    return Ok(false);
+                }
+                item.key.allowed.push((selection.key, mask));
             }
-            item.key.allowed = Some(allowed);
         }
-        let eligible = |host: Host<'_>, mask: &ZoneMask| {
-            domains.zone(host).is_some_and(|zone| mask.contains(zone))
-        };
         match self
             .targets
-            .place(item, &mut self.result, |target, mask| {
-                eligible(Host::Existing(target), mask)
+            .place(item, &mut self.result, |i| {
+                item.key.allowed.iter().all(|(key, mask)| {
+                    domains.keys[*key].targets[i].is_some_and(|id| mask.contains(id))
+                })
             })
             .await
         {
             Search::Placed(target) => {
-                let host = Host::Existing(target);
-                if let Some(zone) = domains.zone(host) {
-                    sim.record(zone, &domains.matching(item.pod, Some(host)))?;
-                }
+                domains.record(item.pod, Host::Existing(target), selections, simulations)?;
                 return Ok(true);
             }
             Search::Deferred => return Ok(true),
             Search::Unplaced => {}
         }
-        for &(pool, id) in pending.launches.iter() {
-            let pool = self.batch.pools[pool];
-            if item
-                .key
-                .allowed
-                .as_ref()
-                .is_some_and(|m| !eligible(Host::Offering(pool, id), m))
-            {
+        for &(pool, id) in pending.candidates.launches.iter() {
+            if !item.key.allowed.iter().all(|(key, mask)| {
+                domains.keys[*key].offerings[pool][id].is_some_and(|id| mask.contains(id))
+            }) {
                 continue;
             }
-            let (launch, matches) = domains.launch(item.pod, pool, id);
-            let zone = domains.zones.get(&launch.zone);
+            let host = Host::Offering(self.batch.pools[pool], id);
+            let launch = domains.launch(host, selections);
             let mut demand = item.key.demand.clone();
             demand.launch = Some(Arc::new(launch));
             // Cheaper validates its entire replacement set atomically. Ordinary
@@ -220,37 +194,55 @@ impl<'a> Assignment<'_, '_, 'a> {
             {
                 continue;
             }
-            if let Some(zone) = zone {
-                sim.record(*zone, &matches)?;
-            }
+            domains.record(item.pod, host, selections, simulations)?;
             return Ok(true);
         }
         Ok(false)
     }
 
     async fn candidates(
-        &self,
-        item: &Prepared<'_>,
-        launches: &[(usize, usize)],
+        &mut self,
+        item: &Prepared<'a>,
+        selections: &[Selection<'_>],
         domains: &Domains<'_>,
-    ) -> Result<ZoneMask, SnapshotMismatch> {
-        let mut zones = Vec::new();
-        for &(pool, id) in launches {
-            if let Some(zone) = domains.zone(Host::Offering(self.batch.pools[pool], id)) {
-                zones.push(zone);
-            }
-        }
+    ) -> Candidates {
+        // Count actual combinations only. Reuse the scratch row across offerings.
+        let mut seen = HashMap::new();
+        let mut row = Vec::with_capacity(selections.len());
+        let demand = &item.key.demand;
+        let launches = if demand.deferred(item.spec) {
+            Vec::new()
+        } else {
+            self.batch
+                .launch_choices(
+                    item.pod,
+                    item.spec,
+                    demand,
+                    self.targets.anti_affinity,
+                    self.cheaper_than,
+                    |pool, id| {
+                        if !project(selections, &mut row, |key| {
+                            domains.keys[key].offerings[pool][id]
+                        }) {
+                            return None;
+                        }
+                        if let Some(&index) = seen.get(&row) {
+                            return Some(index);
+                        }
+                        let next = seen.len();
+                        seen.insert(row.clone(), next);
+                        Some(next)
+                    },
+                )
+                .await
+        };
         for (i, &(name, target)) in self.targets.ordered.iter().enumerate() {
-            if zones.len() == domains.zones.len() {
-                break;
-            }
             if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
-            let Some(zone) = domains.zone(Host::Existing(target)) else {
-                continue;
-            };
-            if zones.contains(&zone) {
+            if !project(selections, &mut row, |key| domains.keys[key].targets[i])
+                || seen.contains_key(&row)
+            {
                 continue;
             }
             let free = match target {
@@ -260,9 +252,30 @@ impl<'a> Assignment<'_, '_, 'a> {
             if free.is_some_and(|f| {
                 target.check(item, f, self.targets.anti_affinity) == Eligibility::Matched
             }) {
-                zones.push(zone);
+                seen.insert(row.clone(), seen.len());
             }
         }
-        domains.topology.mask(zones)
+        Candidates {
+            launches: launches.into(),
+            count: seen.len(),
+        }
     }
+}
+
+// A missing label blocks a declared rule, but a pod merely selected by another
+// group's rule may still land there without incrementing that group's counts.
+fn project(
+    selections: &[Selection<'_>],
+    row: &mut Vec<Option<DomainId>>,
+    value: impl Fn(usize) -> Option<DomainId>,
+) -> bool {
+    row.clear();
+    for selection in selections {
+        let domain = value(selection.key);
+        if domain.is_none() && selection.rule.is_some() {
+            return false;
+        }
+        row.push(domain);
+    }
+    true
 }

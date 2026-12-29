@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Incremental zone spread constraints for scheduling simulations"
+description = "Incremental topology spread constraints for scheduling simulations"
 publish = false
 
 [dependencies]

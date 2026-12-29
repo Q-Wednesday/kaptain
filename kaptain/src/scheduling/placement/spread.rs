@@ -12,30 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Resolve hard zone constraints once for existing capacity and new-node packing.
+//! Resolve hard topology spread constraints once for existing capacity and new-node packing.
 
 mod assignment;
 mod domains;
 
-use k8s_openapi::api::core::v1::{NodeSelector, Pod, TopologySpreadConstraint};
+use k8s_openapi::api::core::v1::{NodeSelector, Pod};
 use kaptain_topology::SnapshotMismatch;
 
 use self::assignment::Assignment;
 pub(in crate::scheduling) use self::domains::Launch;
 use self::domains::{Domains, Host};
 use super::{Placement, PlacementBatch, Target, Targets};
-use crate::labels::LABEL_ZONE;
 use crate::model::instance_type::HourlyPrice;
 use crate::scheduling::packing::Packer;
-use crate::scheduling::{BatchMatches, DO_NOT_SCHEDULE, Plan, PoolView};
-
-// Kubernetes requires each (topologyKey, whenUnsatisfiable) pair to be unique.
-pub(crate) fn zone_spread(pod: &Pod) -> Option<&TopologySpreadConstraint> {
-    let rules = pod.spec.as_ref()?.topology_spread_constraints.as_ref()?;
-    rules
-        .iter()
-        .find(|r| r.when_unsatisfiable == DO_NOT_SCHEDULE && r.topology_key == LABEL_ZONE)
-}
+use crate::scheduling::{BatchMatches, Plan, PoolView, hard_spread};
 
 impl PlacementBatch<'_> {
     pub(crate) async fn place_with_spread<'a, 'p>(
@@ -59,25 +50,26 @@ impl PlacementBatch<'_> {
             .iter()
             .flat_map(|&pool| (0..pool.indices.len()).map(move |id| Host::Offering(pool, id)));
         let hosts = nodes.chain(launching).map(Host::Existing).chain(offerings);
-        for (pod, volumes) in pods {
+        'pods: for (pod, volumes) in pods {
             tokio::task::consume_budget().await;
             let Some(item) = result.prepare(pod, volumes, true, self.anti_affinity) else {
                 continue;
             };
-            let rule = if let Some(rule) = zone_spread(pod) {
+            let mut rules = Vec::new();
+            for rule in hard_spread(item.spec) {
                 let Some(rule) = domains.rule(pod, item.spec, rule, hosts.clone()).await? else {
                     result.deferred += 1;
-                    continue;
+                    continue 'pods;
                 };
-                Some(rule)
-            } else {
-                None
-            };
-            items.push((item, rule));
+                rules.push(rule);
+            }
+            items.push((item, rules));
         }
         domains.count(residents, self.nodes, self.instances).await?;
+        let targets = Targets::new(self, budget);
+        domains.index_hosts(&targets.ordered, pools).await;
         Assignment {
-            targets: Targets::new(self, budget),
+            targets,
             batch: BatchMatches::new(pools, budget),
             packer: Packer::new(pools),
             result,

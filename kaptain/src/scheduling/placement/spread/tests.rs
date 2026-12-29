@@ -15,13 +15,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::core::v1::{Node, TopologySpreadConstraint};
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
 use tokio::sync::OnceCell;
 
 use super::*;
-use crate::labels::LABEL_HOSTNAME;
+use crate::labels::{LABEL_HOSTNAME, LABEL_ZONE};
 use crate::model::instance_type::InstanceType;
 use crate::model::resources::{Allocatable, RESOURCE_PODS};
 use crate::scheduling::{AntiAffinity, PoolBudget};
@@ -339,4 +339,101 @@ async fn zone_spread_quota_failure_does_not_defer_an_independent_group() {
     assert_eq!(plan.nodes.len(), 2);
     assert_eq!(plan.nodes[1].pods, [&other]);
     assert_eq!(plan.nodes[1].pool, 1);
+}
+
+#[tokio::test]
+async fn zone_and_rack_must_match_the_same_offering_through_packing() {
+    const RACK: &str = "example.com/rack";
+    let mut pod = replica("pending");
+    let mut rack = rule(&mut pod).clone();
+    rack.topology_key = RACK.into();
+    pod.spec
+        .as_mut()
+        .unwrap()
+        .topology_spread_constraints
+        .as_mut()
+        .unwrap()
+        .push(rack);
+    let mut resident = replica("resident");
+    resident.spec.as_mut().unwrap().node_name = Some("east".into());
+    let mut node = worker("east");
+    Arc::make_mut(&mut node)
+        .labels_mut()
+        .insert(RACK.into(), "a".into());
+
+    // Only (west, b) satisfies both rules. Each cheaper offering violates one.
+    let make_pool = |zone: &str, rack: &str, price| {
+        let mut pool = ZonePool::new(zone, 10, price);
+        pool.pool.metadata.name = Some(format!("{zone}-{rack}"));
+        pool.pool
+            .spec
+            .node
+            .as_mut()
+            .unwrap()
+            .labels
+            .insert(RACK.into(), rack.into());
+        pool
+    };
+    let east_b = make_pool("east", "b", 1);
+    let west_a = make_pool("west", "a", 2);
+    let west_b = make_pool("west", "b", 3);
+    let pools = [east_b.view(), west_a.view(), west_b.view()];
+    for (count, limit) in [(2, None), (3, None), (3, Some(HourlyPrice(5)))] {
+        let (result, plan) = PlacementBatch {
+            nodes: std::slice::from_ref(&node),
+            instances: &[],
+            ready: &mut HashMap::new(),
+            in_flight: &mut HashMap::new(),
+            anti_affinity: &AntiAffinity::default(),
+        }
+        .place_with_spread(
+            [(&pod, None)].into_iter(),
+            [(&resident, None)].into_iter(),
+            &pools[..count],
+            usize::MAX,
+            limit,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.deferred, usize::from(count == 2));
+        assert_eq!(plan.nodes.len(), usize::from(count == 3));
+        if let Some(node) = plan.nodes.first() {
+            assert_eq!(node.pool, 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn hostname_spread_counts_selected_pods_without_their_own_rule() {
+    let nodes = ["east", "west"].map(|name| {
+        let mut node = worker(name);
+        Arc::make_mut(&mut node)
+            .labels_mut()
+            .insert(LABEL_HOSTNAME.into(), name.into());
+        node
+    });
+    let mut selected = replica("selected");
+    selected.spec.as_mut().unwrap().topology_spread_constraints = None;
+    let mut pod = replica("pending");
+    rule(&mut pod).topology_key = LABEL_HOSTNAME.into();
+    let (result, _) = PlacementBatch {
+        nodes: &nodes,
+        instances: &[],
+        ready: &mut slots(2),
+        in_flight: &mut HashMap::new(),
+        anti_affinity: &AntiAffinity::default(),
+    }
+    .place_with_spread(
+        [&selected, &pod].into_iter().map(|p| (p, None)),
+        std::iter::empty(),
+        &[],
+        usize::MAX,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.ready, 2);
+    assert_eq!(result.ready_nodes.len(), 2);
 }

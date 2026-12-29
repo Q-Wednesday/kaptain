@@ -44,7 +44,7 @@ use super::instance_type::CandidateResolver;
 use crate::model::instance_type::HourlyPrice;
 use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::{Manager, SharedStore};
-use crate::scheduling::{BatchMatches, Demand, Placement, Plan, PoolView, zone_spread};
+use crate::scheduling::{BatchMatches, Demand, Placement, Plan, PoolView, hard_spread};
 
 const TRIGGER_BUFFER: usize = 128;
 const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -132,7 +132,12 @@ impl Provisioner {
                 .await?;
             self.activity.nominate(reserved);
         }
-        let spread = workloads.iter().any(|w| zone_spread(w.pod).is_some());
+        let spread = workloads.iter().any(|w| {
+            w.pod
+                .spec
+                .as_ref()
+                .is_some_and(|spec| hard_spread(spec).next().is_some())
+        });
         let mut result = ScheduleResult {
             capacity,
             ..Default::default()
@@ -143,7 +148,7 @@ impl Provisioner {
                 return Some(result);
             }
         }
-        // Spread needs empty provisionable zones even when all pods fit on existing nodes.
+        // Spread needs empty provisionable domains even when all pods fit on existing nodes.
         let Some(resolved) = resolver
             .resolve(
                 &self.pools,
@@ -183,7 +188,9 @@ impl Provisioner {
                     cheaper_than,
                 )
                 .await
-                .inspect_err(|error| tracing::error!(%error, "Inconsistent zone spread snapshot"))
+                .inspect_err(
+                    |error| tracing::error!(%error, "Inconsistent topology spread snapshot"),
+                )
                 .ok()
                 .flatten()?;
             return Some(result);

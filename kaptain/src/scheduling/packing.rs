@@ -27,13 +27,8 @@ use k8s_openapi::api::core::v1::{Pod, PodSpec};
 
 pub(crate) use self::quota::PoolBudget;
 use self::quota::{Options, Quota};
-use super::placement::spread::Launch;
-use super::{
-    AntiAffinity, BatchMatches, CHECKS_PER_YIELD, Demand, Eligibility, OfferingIndex, PoolView,
-};
-use crate::labels::LABEL_ZONE;
+use super::{AntiAffinity, BatchMatches, CHECKS_PER_YIELD, Demand, Eligibility, PoolView};
 use crate::model::instance_type::HourlyPrice;
-use crate::model::requirements::IN;
 use crate::model::resources::Requests;
 
 #[derive(Default)]
@@ -68,7 +63,6 @@ impl<'a> BatchMatches<'_, 'a> {
         anti_affinity: &AntiAffinity,
     ) -> Group {
         let matches = self.match_demand(spec, demand).await;
-        let launch = demand.launch.as_deref();
         let mut group = Group {
             deferred: matches.eligibility == Eligibility::Deferred,
             ..Group::default()
@@ -79,11 +73,11 @@ impl<'a> BatchMatches<'_, 'a> {
         for matched in matches.pools.iter() {
             let pool = self.pools[matched.index];
             let (mut ids, mut deferred) = matched.selection.confirmed_ids(pool.indices.len());
-            if let Some(launch) = launch {
-                let index = pool.index.get_or_init(|| OfferingIndex::build(pool)).await;
-                index.restrict(&mut ids, LABEL_ZONE, IN, &[&launch.zone]);
-            }
-            if !anti_affinity.is_empty() || launch.is_some_and(Launch::constrained) {
+            let launch = match demand.launch.as_deref() {
+                Some(launch) => launch.restrict(pool, &mut ids).await,
+                None => None,
+            };
+            if !anti_affinity.is_empty() || launch.is_some() {
                 let mut accepted = BitSet::new();
                 for (i, id) in ids.iter().enumerate() {
                     if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {
@@ -260,18 +254,19 @@ impl<'a> Packer<'a> {
 }
 
 impl<'a> BatchMatches<'_, 'a> {
-    /// Rank each zone as the corresponding packer would. Cheaper uses price
+    /// Rank each observed domain combination as the packer would. Cheaper uses price
     /// first and only considers known quotes below the source total.
-    pub(super) async fn launch_zones(
+    pub(super) async fn launch_choices(
         &mut self,
         pod: &'a Pod,
         spec: &PodSpec,
         demand: &Demand<'a>,
         anti_affinity: &AntiAffinity,
         cheaper_than: Option<HourlyPrice>,
+        mut combination: impl FnMut(usize, usize) -> Option<usize>,
     ) -> Vec<(usize, usize)> {
         let group = self.match_group(pod, spec, demand, anti_affinity).await;
-        let mut best = HashMap::new();
+        let mut best = Vec::new();
         for (i, options) in group.choices {
             let pool = self.pools[i];
             for (pos, id) in options.ids.iter().enumerate() {
@@ -295,13 +290,19 @@ impl<'a> BatchMatches<'_, 'a> {
                     i,
                     id,
                 );
-                let slot = best.entry(&offer.zone).or_insert(rank);
-                *slot = (*slot).min(rank);
+                let Some(choice) = combination(i, id) else {
+                    continue;
+                };
+                // Combination IDs are assigned densely in order of first encounter.
+                if choice == best.len() {
+                    best.push(rank);
+                } else {
+                    best[choice] = best[choice].min(rank);
+                }
             }
         }
-        let mut zones: Vec<_> = best.into_values().collect();
-        zones.sort_unstable();
-        zones.into_iter().map(|(.., pool, id)| (pool, id)).collect()
+        best.sort_unstable();
+        best.into_iter().map(|(.., pool, id)| (pool, id)).collect()
     }
 
     pub(crate) async fn pack(
