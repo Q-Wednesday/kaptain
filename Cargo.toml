@@ -4,6 +4,7 @@ members = [
     "crates/kaptain-api",
     "crates/kaptain-node-agent",
     "crates/kaptain-packing",
+    "crates/kaptain-topology",
     "hack/generate-pricing",
 ]
 resolver = "3"

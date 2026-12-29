@@ -2108,6 +2108,14 @@ name = "kaptain-packing"
 version = "0.1.0"
 
 [[package]]
+name = "kaptain-topology"
+version = "0.1.0"
+dependencies = [
+ "bit-set",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "konst"
 version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
