@@ -140,7 +140,6 @@ cargo test --locked --jobs 1 -p kaptain --lib providers::aws::instance_type::cpu
 
 ### Enable CPU normalization
 
-CPU normalization is disabled by default. To enable it, uncomment
-`cpuNormalizationBaseline: m5.large` in the [dev ConfigMap](../config/dev/kaptain-kind.yaml)
-before deployment. If Kaptain is already running, reapply the ConfigMap and
-restart the Deployment.
+To test CPU normalization, enable external NRI plugins in containerd and
+uncomment `cpuNormalizationBaseline` and both `nri` entries in the
+[Kind manifest](../config/dev/kaptain-kind.yaml) before deployment.

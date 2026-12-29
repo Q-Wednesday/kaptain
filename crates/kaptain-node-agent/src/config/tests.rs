@@ -19,6 +19,18 @@ fn parses_shared_controller_config_and_ignores_extra_fields() {
     let sample = include_str!("../../../../config/samples/kaptain-config.yaml");
     let config = Config::parse(sample).unwrap();
     assert_eq!(config.cloud_provider, CloudProvider::AWS);
+    assert!(!config.normalize_cpu());
+}
+
+#[test]
+fn cpu_subscription_requires_a_nonempty_controller_baseline() {
+    for (value, enabled) in [("null", false), ("''", false), ("m5.large", true)] {
+        let config = Config::parse(&format!(
+            "cloudProvider: aws\ncpuNormalizationBaseline: {value}"
+        ))
+        .unwrap();
+        assert_eq!(config.normalize_cpu(), enabled);
+    }
 }
 
 #[test]

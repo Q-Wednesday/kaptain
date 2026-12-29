@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/kaptain/config.yaml";
+const DEFAULT_NRI_SOCKET: &str = "/var/run/nri/nri.sock";
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -29,10 +30,14 @@ struct Args {
     /// Path to the mounted Kaptain configuration file.
     #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
     config: PathBuf,
+
+    /// External plugin socket for containerd NRI on CPU-normalized nodes.
+    #[arg(long, default_value = DEFAULT_NRI_SOCKET)]
+    nri_socket: PathBuf,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
-    agent::run(args.config).await
+    agent::run(args).await
 }

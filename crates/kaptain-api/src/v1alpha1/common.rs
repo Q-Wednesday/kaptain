@@ -18,6 +18,9 @@ use kube::KubeSchema;
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
+/// Node label set by the controller when a NodeInstance registers.
+pub const LABEL_REGISTERED: &str = "kaptain.sh/registered";
+
 // k8s-openapi represents Taint.effect as a String.
 pub const NO_SCHEDULE: &str = "NoSchedule";
 pub const PREFER_NO_SCHEDULE: &str = "PreferNoSchedule";
