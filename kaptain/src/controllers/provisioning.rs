@@ -169,7 +169,10 @@ impl Provisioner {
             },
         };
         if spread {
-            result.placement = result
+            // Without a source quote only a move to existing capacity is valid.
+            let cheaper_than =
+                cheaper_sources.map(|_| result.source_price.unwrap_or(HourlyPrice(0)));
+            (result.placement, result.plan) = result
                 .capacity
                 .batch(&nodes, instances)
                 .place_with_spread(
@@ -177,13 +180,13 @@ impl Provisioner {
                     selection.residents(),
                     &result.pools,
                     MATCH_CACHE_BYTES,
+                    cheaper_than,
                 )
                 .await
                 .inspect_err(|error| tracing::error!(%error, "Inconsistent zone spread snapshot"))
-                .ok()?;
-            if result.placement.unplaced.is_empty() {
-                return Some(result);
-            }
+                .ok()
+                .flatten()?;
+            return Some(result);
         }
         let pods = std::mem::take(&mut result.placement.unplaced);
         result.plan = if cheaper_sources.is_some() {

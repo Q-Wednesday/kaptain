@@ -96,6 +96,27 @@ impl<'a> Host<'a> {
     }
 }
 
+/// Packing may change the machine or pool after zone assignment. Preserve
+/// membership in every overlapping spread group that counted this placement.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(in crate::scheduling) struct Launch<'a> {
+    pub(in crate::scheduling) zone: String,
+    scopes: Vec<(Arc<PodConstraints<'a>>, bool)>,
+}
+
+impl Launch<'_> {
+    pub(in crate::scheduling) fn compatible(&self, pool: PoolView<'_>, id: usize) -> bool {
+        let host = Host::Offering(pool, id);
+        self.scopes
+            .iter()
+            .all(|(scope, included)| host.included(scope) == *included)
+    }
+
+    pub(in crate::scheduling) fn constrained(&self) -> bool {
+        !self.scopes.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Domains<'a> {
     pub(super) topology: Topology<Predicate<'a>>,
@@ -191,6 +212,33 @@ impl<'a> Domains<'a> {
     }
 
     pub(super) fn matching(&self, pod: &Pod, host: Option<Host<'_>>) -> Matches {
+        self.select(pod, |scope| host.is_none_or(|h| h.included(scope)))
+    }
+
+    pub(super) fn launch(&self, pod: &Pod, pool: PoolView<'_>, id: usize) -> (Launch<'a>, Matches) {
+        let mut scopes = Vec::new();
+        let host = Host::Offering(pool, id);
+        let matches = self.select(pod, |scope| {
+            let included = host.included(scope);
+            if !scope.includes_all() {
+                scopes.push((Arc::clone(scope), included));
+            }
+            included
+        });
+        (
+            Launch {
+                zone: pool.offering(id).1.zone.clone(),
+                scopes,
+            },
+            matches,
+        )
+    }
+
+    fn select(
+        &self,
+        pod: &Pod,
+        mut include: impl FnMut(&Arc<PodConstraints<'a>>) -> bool,
+    ) -> Matches {
         self.topology.matching(
             pod.metadata.namespace.as_deref().unwrap_or_default(),
             pod.labels(),
@@ -198,7 +246,7 @@ impl<'a> Domains<'a> {
                 key.selector
                     .as_ref()
                     .is_some_and(|s| s.matches(pod.labels()))
-                    && host.is_none_or(|h| h.included(&key.scope))
+                    && include(&key.scope)
             },
         )
     }
