@@ -139,7 +139,7 @@ fn spot_pair() -> (NodeInstance, Node) {
                 LABEL_CAPACITY_TYPE: "spot",
             }
         },
-        "spec": {"templateRef": {"kind": "AWSNodeTemplate", "name": "default"}, "requirements": []},
+        "spec": {"templateRef": {"group": "aws.kaptain.sh", "kind": "AWSNodeTemplate", "name": "default"}, "requirements": []},
         "status": {
             "nodeName": "node-spot",
             "providerID": "aws:///us-east-1a/i-spot1",
@@ -210,7 +210,7 @@ fn replacement_instance(
             "generation": 1,
             "labels": {LABEL_NODE_POOL: "workers"}
         },
-        "spec": {"templateRef": {"kind": "AWSNodeTemplate", "name": "default"}, "requirements": []},
+        "spec": {"templateRef": {"group": "aws.kaptain.sh", "kind": "AWSNodeTemplate", "name": "default"}, "requirements": []},
         "status": {
             "nodeName": node_name,
             "providerID": format!("aws:///us-east-1b/i-{name}"),

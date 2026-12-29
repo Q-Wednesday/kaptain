@@ -226,10 +226,13 @@ async fn template_cleanup_waits_for_terminating_instances_on_later_pages() {
         let page = if next {
             json!({"items": [{
                 "metadata": {"name": "worker", "deletionTimestamp": "2026-12-21T01:00:00Z"},
-                "spec": {"templateRef": {"kind": "AWSNodeTemplate", "name": "workers"}, "requirements": []}
+                "spec": {"templateRef": {"group": "aws.kaptain.sh", "kind": "AWSNodeTemplate", "name": "workers"}, "requirements": []}
             }]})
         } else {
-            json!({"metadata": {"continue": "next"}, "items": []})
+            json!({"metadata": {"continue": "next"}, "items": [{
+                "metadata": {"name": "other-worker"},
+                "spec": {"templateRef": {"group": "other.example.com", "kind": "AWSNodeTemplate", "name": "other"}, "requirements": []}
+            }]})
         };
         let response = http::Response::new(Body::from(serde_json::to_vec(&page).unwrap()));
         std::future::ready(Ok::<_, std::convert::Infallible>(response))

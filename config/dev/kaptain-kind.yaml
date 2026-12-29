@@ -42,7 +42,7 @@ rules:
     resources: ["leases"]
     resourceNames: ["kaptain-leader-election"]
     verbs: ["get", "update"]
-  - apiGroups: [kaptain.sh]
+  - apiGroups: [kaptain.sh, aws.kaptain.sh]
     resources: ["*"]
     verbs: ["*"]
 ---

@@ -105,7 +105,7 @@ fn rotation_controller(
 ) -> (Controller, tokio::sync::mpsc::UnboundedReceiver<Value>) {
     let (tx, writes) = tokio::sync::mpsc::unbounded_channel();
     let mut c = controller(move |method, path, body| match (method, path) {
-        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => Ok(json!(
+        (Method::GET, "/apis/aws.kaptain.sh/v1alpha1/awsnodetemplates/default") => Ok(json!(
             template
                 .as_ref()
                 .expect("only drift checks the live template")
@@ -189,7 +189,9 @@ async fn assert_retired(
     let destination = target.clone();
     let (tx, mut deletes) = tokio::sync::mpsc::unbounded_channel();
     let mut c = controller(move |method, path, body| match (method, path) {
-        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => Ok(json!(template)),
+        (Method::GET, "/apis/aws.kaptain.sh/v1alpha1/awsnodetemplates/default") => {
+            Ok(json!(template))
+        }
         (Method::GET, "/api/v1/pods") => Ok(json!({"items":[workload()]})),
         (Method::GET, "/apis/policy/v1/poddisruptionbudgets") => Ok(json!({"items":[]})),
         (Method::PUT, "/apis/kaptain.sh/v1alpha1/nodepools/workers/status") if ready.is_none() => {

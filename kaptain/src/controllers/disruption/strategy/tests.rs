@@ -54,7 +54,7 @@ async fn planning_a_drifted_source_only_reads_cluster_state() {
     let (ni, node, provider, template) = source();
     let live_template = template.clone();
     let mut c = controller(move |method, path, _| match (method, path) {
-        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => {
+        (Method::GET, "/apis/aws.kaptain.sh/v1alpha1/awsnodetemplates/default") => {
             Ok(json!(live_template))
         }
         (Method::GET, "/api/v1/pods") => Ok(json!({"items":[workload()]})),
@@ -266,7 +266,7 @@ async fn cheaper_strategy_skips_optimal_nodes_and_plans_after_consolidate_after(
     let p2 = second_pod.clone();
     let pod_calls = AtomicUsize::new(0);
     let mut c = controller(move |method, path, _| match (method, path) {
-        (Method::GET, "/apis/kaptain.sh/v1alpha1/awsnodetemplates/default") => {
+        (Method::GET, "/apis/aws.kaptain.sh/v1alpha1/awsnodetemplates/default") => {
             Ok(json!(live_template))
         }
         (Method::GET, "/api/v1/pods") => {

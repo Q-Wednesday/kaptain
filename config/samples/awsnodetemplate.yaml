@@ -1,5 +1,5 @@
 # Names, amounts, and counts are illustrative.
-apiVersion: kaptain.sh/v1alpha1
+apiVersion: aws.kaptain.sh/v1alpha1
 kind: AWSNodeTemplate
 metadata:
   name: aws-default

@@ -221,7 +221,10 @@ impl<'a> Snapshot<'a> {
             }
             let owner = controller_owner(ni)?;
             let pool = *by_uid.get(owner.uid.as_str())?;
-            (ni.spec.template_ref.kind == pool.spec.template_ref.kind).then_some((pool, ni, node))
+            ni.spec
+                .template_ref
+                .same_type_as(&pool.spec.template_ref)
+                .then_some((pool, ni, node))
         })
     }
 

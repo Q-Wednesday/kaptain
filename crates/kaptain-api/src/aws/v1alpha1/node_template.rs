@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 /// AWS instance identity, networking, image, storage, and bootstrap inputs.
 #[derive(Clone, CustomResource, Debug, Deserialize, KubeSchema, Serialize)]
 #[kube(
-    group = "kaptain.sh",
+    group = "aws.kaptain.sh",
     version = "v1alpha1",
     kind = "AWSNodeTemplate",
     plural = "awsnodetemplates",

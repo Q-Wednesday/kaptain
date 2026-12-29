@@ -14,7 +14,7 @@
 
 use k8s_openapi::api::core::v1::Taint;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
-use kube::KubeSchema;
+use kube::{KubeSchema, Resource};
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
@@ -27,14 +27,34 @@ pub const NO_SCHEDULE: &str = "NoSchedule";
 pub const PREFER_NO_SCHEDULE: &str = "PreferNoSchedule";
 pub const NO_EXECUTE: &str = "NoExecute";
 
-/// A cluster-scoped KAPTAIN resource reference identified by kind and name.
+/// A cluster-scoped resource identified by API group, kind, and name.
 #[derive(Clone, Debug, Deserialize, KubeSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceRef {
+    /// API group without the version, for example `aws.kaptain.sh`.
+    #[schemars(
+        length(min = 1, max = 253),
+        regex(pattern = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
+    )]
+    pub group: String,
     #[schemars(length(min = 1, max = 63))]
     pub kind: String,
     #[schemars(length(min = 1, max = 253))]
     pub name: String,
+}
+
+impl ResourceRef {
+    pub fn is_type<T: Resource<DynamicType = ()>>(&self) -> bool {
+        self.group == T::group(&()) && self.kind == T::kind(&())
+    }
+
+    pub fn refers_to<T: Resource<DynamicType = ()>>(&self, name: &str) -> bool {
+        self.is_type::<T>() && self.name == name
+    }
+
+    pub fn same_type_as(&self, other: &Self) -> bool {
+        self.group == other.group && self.kind == other.kind
+    }
 }
 
 /// A Kubernetes-style constraint. Conditions are ANDed; In values are unordered.

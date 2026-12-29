@@ -154,7 +154,7 @@ async fn zone_spread_counts_nominations_and_ignores_other_revisions_and_namespac
     foreign.spec.as_mut().unwrap().node_name = Some("west".into());
     let reserved = replica("nominated");
     let ni: NodeInstance = serde_saphyr::from_str(
-        "metadata: {name: pending}\nspec:\n  templateRef: {kind: AWSNodeTemplate, name: default}\n  requirements: [{key: topology.kubernetes.io/zone, operator: In, values: [east]}]",
+        "metadata: {name: pending}\nspec:\n  templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}\n  requirements: [{key: topology.kubernetes.io/zone, operator: In, values: [east]}]",
     ).unwrap();
     let mut job = replica("job");
     rule(&mut job).min_domains = Some(3);

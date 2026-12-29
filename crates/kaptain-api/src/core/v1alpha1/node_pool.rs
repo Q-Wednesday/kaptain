@@ -64,7 +64,7 @@ pub struct NodePoolSpec {
     pub template_ref: ResourceRef,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 100))]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["kind".into(), "name".into()]))]
+    #[x_kube(merge_strategy = ListMerge::Map(vec!["group".into(), "kind".into(), "name".into()]))]
     pub commitment_refs: Vec<ResourceRef>,
     #[serde(default)]
     pub priority: i32,

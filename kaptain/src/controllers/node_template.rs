@@ -29,14 +29,14 @@ pub(super) async fn is_referenced<T: NodeTemplate>(
     api: &Api<NodeInstance>,
     name: &str,
 ) -> Result<bool, kube::Error> {
-    let kind = T::kind(&());
     let mut params = ListParams::default().limit(INSTANCE_PAGE_SIZE);
     loop {
         let page = api.list(&params).await?;
-        if page.items.iter().any(|instance| {
-            let reference = &instance.spec.template_ref;
-            reference.kind == kind && reference.name == name
-        }) {
+        if page
+            .items
+            .iter()
+            .any(|instance| instance.spec.template_ref.refers_to::<T>(name))
+        {
             return Ok(true);
         }
         params.continue_token = page.metadata.continue_.filter(|token| !token.is_empty());

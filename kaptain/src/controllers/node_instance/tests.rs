@@ -75,7 +75,7 @@ pub(super) fn worker() -> NodeInstance {
         r#"
 metadata: {name: worker, uid: worker-uid, generation: 1, resourceVersion: "7"}
 spec:
-  templateRef: {kind: AWSNodeTemplate, name: default}
+  templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}
   requirements:
     - {key: kaptain.sh/capacity-type, operator: In, values: [spot, on-demand]}
 "#,
@@ -152,7 +152,7 @@ status:
 fn pool_labels_apply_only_changes_since_the_snapshot() {
     let mut ni = worker();
     let mut snapshot = json!({
-        "templateRef": {"kind": "AWSNodeTemplate", "name": "original"},
+        "templateRef": {"group": "aws.kaptain.sh", "kind": "AWSNodeTemplate", "name": "original"},
         "node": {"labels": {"team": "old", "retire": "yes", "stable": "v1", LABEL_ZONE: "az1"},
                  "taints": [{"key": "dedicated", "effect": "NoSchedule"}]}
     });

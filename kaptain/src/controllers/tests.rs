@@ -112,7 +112,7 @@ async fn shared_controllers_watch_the_selected_template_kind() {
 
     // Hold each initial list open so a duplicate watch produces a duplicate request.
     let mut expected = HashSet::from([
-        "/apis/kaptain.sh/v1alpha1/awsnodetemplates",
+        "/apis/aws.kaptain.sh/v1alpha1/awsnodetemplates",
         "/apis/kaptain.sh/v1alpha1/nodepools",
         "/apis/kaptain.sh/v1alpha1/nodeinstances",
         "/apis/apps/v1/daemonsets",
@@ -156,6 +156,7 @@ async fn ready_pools_share_one_template_resolution_per_batch() {
     template.metadata.generation = Some(1);
     template.status.get_or_insert_default().conditions = Some(ready.clone());
     let mut pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
+    pool.spec.template_ref.group = "networking.k8s.io".into();
     pool.spec.template_ref.kind = "ServiceCIDR".into();
     pool.spec.template_ref.name = "shared".into();
     pool.status.get_or_insert_default().conditions = ready;
@@ -190,7 +191,7 @@ async fn resolved_candidates_price_running_instances_from_the_same_snapshot() {
         let mut ni = NodeInstance::new(
             "ni",
             serde_saphyr::from_str(
-                "templateRef: {kind: AWSNodeTemplate, name: shared}\nrequirements: []",
+                "templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: shared}\nrequirements: []",
             )
             .unwrap(),
         );

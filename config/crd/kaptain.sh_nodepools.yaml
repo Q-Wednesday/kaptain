@@ -37,8 +37,14 @@ spec:
             properties:
               commitmentRefs:
                 items:
-                  description: A cluster-scoped KAPTAIN resource reference identified by kind and name.
+                  description: A cluster-scoped resource identified by API group, kind, and name.
                   properties:
+                    group:
+                      description: API group without the version, for example `aws.kaptain.sh`.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
                     kind:
                       maxLength: 63
                       minLength: 1
@@ -48,12 +54,14 @@ spec:
                       minLength: 1
                       type: string
                   required:
+                  - group
                   - kind
                   - name
                   type: object
                 maxItems: 100
                 type: array
                 x-kubernetes-list-map-keys:
+                - group
                 - kind
                 - name
                 x-kubernetes-list-type: map
@@ -302,8 +310,14 @@ spec:
                 - message: duration must be nonnegative
                   rule: duration(self) >= duration('0s')
               templateRef:
-                description: A cluster-scoped KAPTAIN resource reference identified by kind and name.
+                description: A cluster-scoped resource identified by API group, kind, and name.
                 properties:
+                  group:
+                    description: API group without the version, for example `aws.kaptain.sh`.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
                   kind:
                     maxLength: 63
                     minLength: 1
@@ -313,6 +327,7 @@ spec:
                     minLength: 1
                     type: string
                 required:
+                - group
                 - kind
                 - name
                 type: object

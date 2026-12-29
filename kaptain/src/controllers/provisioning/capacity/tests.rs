@@ -470,7 +470,7 @@ async fn relocation_requires_room_for_every_draining_workload() {
 #[tokio::test]
 async fn retiring_pool_excludes_untainted_nodes_and_launches_but_keeps_quota() {
     let pool: NodePool = serde_saphyr::from_str(
-        "metadata: {name: workers}\nspec: {templateRef: {kind: AWSNodeTemplate, name: default}, lifecycle: Retiring}",
+        "metadata: {name: workers}\nspec: {templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}, lifecycle: Retiring}",
     )
     .unwrap();
     let pools = synced([pool]);

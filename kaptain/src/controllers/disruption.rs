@@ -34,7 +34,7 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::core::v1alpha1::node_pool::{DisruptionRecord, PoolLifecycle};
 use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::api::PostParams;
-use kube::{Api, Client, Resource, ResourceExt};
+use kube::{Api, Client, ResourceExt};
 use tokio::time::sleep;
 
 pub(super) use self::activity::Activity;
@@ -78,7 +78,6 @@ struct Controller {
     activity: Activity,
     recent_notices: protection::RecentNotices,
     queue: HashMap<String, execution::Command>,
-    kind: String,
 }
 
 pub(super) fn register<P: DriftProvider>(
@@ -107,7 +106,6 @@ pub(super) fn register<P: DriftProvider>(
         activity,
         recent_notices: HashMap::new(),
         queue: HashMap::new(),
-        kind: P::Template::kind(&()).into_owned(),
     };
     manager.add(controller.run(planner));
 }
@@ -127,17 +125,17 @@ impl Controller {
         }
     }
 
-    async fn scan(
+    async fn scan<P: DriftProvider>(
         &mut self,
         waiting: &mut Waiting,
-        planner: &mut Planner<impl DriftProvider, impl Simulator + ReplacementWriter>,
+        planner: &mut Planner<P, impl Simulator + ReplacementWriter>,
     ) -> Option<()> {
         let pools = self
             .pools
             .ready()
             .await
             .ok()?
-            .state_filter(|p| p.spec.template_ref.kind == self.kind);
+            .state_filter(|p| p.spec.template_ref.is_type::<P::Template>());
         let active = active_pools(&pools);
         let nodes = self.nodes.ready().await.ok()?.state();
         self.activity.prune(&nodes, Timestamp::now());

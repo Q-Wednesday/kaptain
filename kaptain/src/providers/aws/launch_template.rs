@@ -40,7 +40,7 @@ use kaptain_api::aws::v1alpha1::node_template::{
     AMIFamily, AWSNodeTemplateStatus, BlockDeviceMapping,
 };
 use kaptain_api::core::v1alpha1::NodeInstance;
-use kube::{Resource, ResourceExt};
+use kube::ResourceExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -318,7 +318,7 @@ fn ready_status<'a>(
     template: &'a AWSNodeTemplate,
 ) -> Result<&'a AWSNodeTemplateStatus, LaunchTemplateError> {
     let reference = &instance.spec.template_ref;
-    if reference.kind != AWSNodeTemplate::kind(&()) || reference.name != template.name_any() {
+    if !reference.refers_to::<AWSNodeTemplate>(&template.name_any()) {
         return Err(Invalid("AWSNodeTemplate does not match spec.templateRef"));
     }
     validate_launch_family(&template.spec.ami_family).map_err(Invalid)?;

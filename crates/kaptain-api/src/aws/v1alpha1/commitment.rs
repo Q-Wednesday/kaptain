@@ -22,7 +22,7 @@ use crate::core::v1alpha1::common::ResourceStatus;
 /// Exactly one AWS commitment variant with a shared expiration time.
 #[derive(Clone, CustomResource, Debug, Deserialize, KubeSchema, Serialize)]
 #[kube(
-    group = "kaptain.sh",
+    group = "aws.kaptain.sh",
     version = "v1alpha1",
     kind = "AWSCommitment",
     plural = "awscommitments",

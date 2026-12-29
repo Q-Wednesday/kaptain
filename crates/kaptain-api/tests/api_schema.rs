@@ -88,6 +88,7 @@ fn node_instance() -> NodeInstance {
     let spec = NodeInstanceSpec {
         cpu_normalization_baseline: None,
         template_ref: ResourceRef {
+            group: "aws.kaptain.sh".into(),
             kind: "AWSNodeTemplate".into(),
             name: "example".into(),
         },
@@ -148,7 +149,8 @@ fn node_instance_accepts_pod_constraints_on_top_of_a_full_pool() {
 
 #[test]
 fn omitted_and_empty_disruption_rules_have_distinct_meanings() {
-    let reference = json!({"kind": "AWSNodeTemplate", "name": "example"});
+    let reference =
+        json!({"group": "aws.kaptain.sh", "kind": "AWSNodeTemplate", "name": "example"});
     let omitted: NodePoolSpec = serde_json::from_value(json!({"templateRef": reference})).unwrap();
     let explicit: NodePoolSpec =
         serde_json::from_value(json!({"templateRef": reference, "disruptionRules": []})).unwrap();
@@ -419,13 +421,13 @@ fn aws_template_validates_identity_selectors_and_disk_sizes() {
 
 #[test]
 fn generated_crds_are_cluster_scoped_with_status_subresources() {
-    for crd in [
-        NodePool::crd(),
-        NodeInstance::crd(),
-        AWSCommitment::crd(),
-        AWSNodeTemplate::crd(),
+    for (crd, group) in [
+        (NodePool::crd(), "kaptain.sh"),
+        (NodeInstance::crd(), "kaptain.sh"),
+        (AWSCommitment::crd(), "aws.kaptain.sh"),
+        (AWSNodeTemplate::crd(), "aws.kaptain.sh"),
     ] {
-        assert_eq!(crd.spec.group, "kaptain.sh");
+        assert_eq!(crd.spec.group, group);
         assert_eq!(crd.spec.scope, "Cluster");
         assert_eq!(crd.spec.versions[0].name, "v1alpha1");
         assert!(crd.spec.versions[0].served && crd.spec.versions[0].storage);
@@ -546,16 +548,12 @@ fn pool_limits_accept_kubernetes_quantity_suffixes() {
 }
 
 #[test]
-fn pool_references_require_only_kind_and_name() {
+fn resource_references_require_group_kind_and_name() {
     let crd = NodePool::crd();
     let original = sample::<NodePool>(POOL);
-    assert!(accepts::<NodePoolSpec>(&crd, &original));
     for path in ["/spec/templateRef", "/spec/commitmentRefs/0"] {
-        let reference = original.pointer(path).unwrap().as_object().unwrap();
-        assert_eq!(reference.len(), 2);
-        assert!(!reference.contains_key("apiVersion"));
-        assert!(!reference.contains_key("group"));
-        for field in ["kind", "name"] {
+        assert_eq!(original.pointer(path).unwrap()["group"], "aws.kaptain.sh");
+        for field in ["group", "kind", "name"] {
             let mut value = original.clone();
             value
                 .pointer_mut(path)
@@ -567,17 +565,28 @@ fn pool_references_require_only_kind_and_name() {
             assert!(serde_json::from_value::<NodePool>(value).is_err());
         }
     }
-    let definition = schema(&crd);
-    assert_eq!(
-        definition["properties"]["spec"]["properties"]["commitmentRefs"]["x-kubernetes-list-map-keys"],
-        json!(["kind", "name"])
-    );
+    let pool = schema(&crd);
+    let instance = schema(&NodeInstance::crd());
+    let spec = &pool["properties"]["spec"]["properties"];
+    let keys = json!(["group", "kind", "name"]);
+    assert_eq!(spec["commitmentRefs"]["x-kubernetes-list-map-keys"], keys);
     for reference in [
-        &definition["properties"]["spec"]["properties"]["templateRef"],
-        &definition["properties"]["spec"]["properties"]["commitmentRefs"]["items"],
+        &spec["templateRef"],
+        &spec["commitmentRefs"]["items"],
+        &instance["properties"]["spec"]["properties"]["templateRef"],
     ] {
-        assert_eq!(reference["required"], json!(["kind", "name"]));
+        assert_eq!(reference["required"], keys);
         assert!(reference["properties"].get("apiVersion").is_none());
-        assert!(reference["properties"].get("group").is_none());
+        let group = jsonschema::validator_for(&reference["properties"]["group"]).unwrap();
+        assert!(group.is_valid(&json!("cloud-2.example.com")));
+        for invalid in [
+            "",
+            " ",
+            "aws.kaptain.sh/v1alpha1",
+            "aws..kaptain.sh",
+            "AWS.example",
+        ] {
+            assert!(!group.is_valid(&json!(invalid)), "{invalid:?}");
+        }
     }
 }

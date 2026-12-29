@@ -48,15 +48,16 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// Render one Kubernetes CRD per file, in a stable order.
-fn manifests() -> Result<Vec<(&'static str, String)>, Box<dyn Error>> {
+fn manifests() -> Result<Vec<(String, String)>, Box<dyn Error>> {
     [
-        ("kaptain.sh_nodepools.yaml", NodePool::crd()),
-        ("kaptain.sh_nodeinstances.yaml", NodeInstance::crd()),
-        ("kaptain.sh_awscommitments.yaml", AWSCommitment::crd()),
-        ("kaptain.sh_awsnodetemplates.yaml", AWSNodeTemplate::crd()),
+        NodePool::crd(),
+        NodeInstance::crd(),
+        AWSCommitment::crd(),
+        AWSNodeTemplate::crd(),
     ]
     .into_iter()
-    .map(|(name, crd)| {
+    .map(|crd| {
+        let name = format!("{}_{}.yaml", crd.spec.group, crd.spec.names.plural);
         let yaml = serde_saphyr::to_string(&crd)?;
         Ok((name, format!("{HEADER}{yaml}")))
     })

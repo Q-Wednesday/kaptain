@@ -32,7 +32,7 @@ use kube::runtime::controller::Action;
 use kube::runtime::events::Recorder;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
 use kube::runtime::reflector::ObjectRef;
-use kube::{Api, Client, Resource, ResourceExt};
+use kube::{Api, Client, ResourceExt};
 use thiserror::Error;
 
 pub(super) use self::drift::still_drifted;
@@ -124,10 +124,14 @@ impl<P: DriftProvider> Reconciler for Controller<P> {
     }
 
     fn should_enqueue(ni: &NodeInstance) -> bool {
-        ni.spec.template_ref.kind == P::Template::kind(&())
+        ni.spec.template_ref.is_type::<P::Template>()
     }
 
     async fn reconcile(&self, ni: Arc<NodeInstance>) -> Result<Action, Self::Error> {
+        // Secondary watch events and relists can bypass the primary event filter.
+        if !Self::should_enqueue(&ni) {
+            return Ok(Action::await_change());
+        }
         let result = finalizer(&self.api, FINALIZER, ni, |event| async {
             match event {
                 Event::Apply(ni) => self.apply(&ni).await,

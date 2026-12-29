@@ -34,7 +34,7 @@ fn instance() -> NodeInstance {
         r#"
 metadata: {name: launching, labels: {kaptain.sh/nodepool: batch}}
 spec:
-  templateRef: {kind: AWSNodeTemplate, name: default}
+  templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}
   requirements:
     - {key: topology.kubernetes.io/zone, operator: In, values: [east, west]}
 "#,
