@@ -17,8 +17,8 @@ use std::convert::Infallible;
 
 use http::{Method, StatusCode};
 use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty};
-use kaptain_api::v1alpha1::node_pool::DisruptionRuleReason;
+use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty, Retiring};
+use kaptain_api::v1alpha1::node_pool::{DisruptionReason, DisruptionRuleReason};
 use kube::client::Body;
 use kube::runtime::reflector;
 use kube::runtime::watcher::Event;
@@ -32,7 +32,6 @@ use crate::controllers::nomination::FINALIZER;
 use crate::controllers::provisioning::test_simulator;
 use crate::controllers::tests::synced;
 use crate::labels::LABEL_NODE_POOL;
-
 use crate::providers::aws::{AWSProvider, drift_fixture, test_provider};
 use crate::providers::drift::DRIFTED;
 
@@ -79,9 +78,9 @@ pub(super) fn second_worker(mut second: NodeInstance, mut other: Node) -> (NodeI
     (second, other)
 }
 
-pub(super) fn drift_waiting(ni: &NodeInstance) -> Waiting {
+pub(super) fn waiting_for(reason: DisruptionReason, ni: &NodeInstance) -> Waiting {
     let since = Timestamp::now() - VALIDATION_DELAY;
-    Waiting::from([(Drifted, HashMap::from([(ni.uid().unwrap(), since)]))])
+    Waiting::from([(reason, HashMap::from([(ni.uid().unwrap(), since)]))])
 }
 
 pub(super) fn candidate<'a>(ni: &'a NodeInstance, node: &'a Node, now: Timestamp) -> Candidate<'a> {
@@ -406,15 +405,24 @@ fn budgets_count_recent_and_unfinished_starts_across_maintenance_windows() {
 }
 
 #[test]
-fn all_enables_every_strategy_and_shares_one_budget() {
+fn all_shares_one_budget_and_selects_only_retiring_during_retirement() {
     let mut pool = ready_pool();
     let rule = &mut pool.spec.disruption_rules[0];
     rule.reasons = vec![DisruptionRuleReason::All];
     rule.node_budget = 3;
     for reason in strategy::ORDER {
-        assert!(
+        assert_eq!(
             strategy::Strategy::active(reason, &pool).is_some(),
-            "{reason:?}"
+            reason != Retiring,
+            "Active: {reason:?}"
+        );
+    }
+    pool.spec.lifecycle = PoolLifecycle::Retiring;
+    for reason in strategy::ORDER {
+        assert_eq!(
+            strategy::Strategy::active(reason, &pool).is_some(),
+            reason == Retiring,
+            "Retiring: {reason:?}"
         );
     }
     let rules = &pool.spec.disruption_rules;

@@ -16,8 +16,10 @@
 
 use std::sync::Arc;
 
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
-use kaptain_api::v1alpha1::{NodePool, node_pool::NodePoolStatus};
+use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{OwnerReference, Time};
+use kaptain_api::v1alpha1::node_pool::{NodePoolStatus, PoolLifecycle};
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::PostParams;
 use kube::runtime::controller::Action;
 use kube::runtime::reflector::{ObjectRef, Store};
@@ -30,8 +32,39 @@ use super::conditions::{
     set_ready,
 };
 use super::defaults::REFRESH_INTERVAL;
+use crate::labels::LABEL_NODE_POOL;
 use crate::providers::NodeTemplate;
 use crate::runtime::{Manager, RETRY_INTERVAL, Reconciler, SharedStore};
+
+pub(super) fn controller_owner(ni: &NodeInstance) -> Option<&OwnerReference> {
+    ni.owner_references()
+        .iter()
+        .find(|owner| owner.controller == Some(true))
+}
+
+// Recovery must still recognize the owner if the mutable pool label changed.
+pub(super) fn owned_by(pool: &NodePool, ni: &NodeInstance) -> bool {
+    ni.spec.template_ref.kind == pool.spec.template_ref.kind
+        && controller_owner(ni).is_some_and(|owner| pool.metadata.uid.as_ref() == Some(&owner.uid))
+}
+
+// The Node watch can lag behind a lifecycle change. Prefer the controller owner over mutable labels.
+pub(super) fn in_retiring_pool(
+    pools: &Store<NodePool>,
+    instance: Option<&NodeInstance>,
+    node: Option<&Node>,
+) -> bool {
+    let owner = instance.and_then(controller_owner);
+    let name = owner
+        .map(|r| &r.name)
+        .or_else(|| instance?.labels().get(LABEL_NODE_POOL))
+        .or_else(|| node?.labels().get(LABEL_NODE_POOL));
+    name.and_then(|name| pools.get(&ObjectRef::new(name)))
+        .is_some_and(|pool| {
+            pool.spec.lifecycle == PoolLifecycle::Retiring
+                && owner.is_none_or(|r| pool.metadata.uid.as_ref() == Some(&r.uid))
+        })
+}
 
 struct Controller<T: NodeTemplate> {
     node_pool_api: Api<NodePool>,

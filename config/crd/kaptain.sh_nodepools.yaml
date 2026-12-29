@@ -101,8 +101,9 @@ spec:
                         - Empty
                         - Drifted
                         - Cheaper
+                        - Retiring
                         type: string
-                      maxItems: 3
+                      maxItems: 4
                       minItems: 1
                       type: array
                       x-kubernetes-list-type: set
@@ -140,6 +141,7 @@ spec:
                 type: array
               lifecycle:
                 default: Active
+                description: Lifecycle state controlling provisioning and retirement for a NodePool.
                 enum:
                 - Active
                 - Retiring
@@ -387,6 +389,7 @@ spec:
                       - Empty
                       - Drifted
                       - Cheaper
+                      - Retiring
                       type: string
                     startedAt:
                       description: Original start time, preserved across retries.

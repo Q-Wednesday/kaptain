@@ -22,11 +22,12 @@ use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
 
 use super::super::budget::{self, Batch};
-use super::super::candidate::{Snapshot, eligible_since, owned_by};
+use super::super::candidate::{Snapshot, eligible_since};
 use super::super::planner::Planner;
 use super::super::{Controller, VALIDATION_DELAY, elapsed, history, strategy};
 use super::{Command, CommandState, marked, still_valid};
 use crate::controllers::conditions::{FAILED, RELEASED};
+use crate::controllers::node_pool::owned_by;
 use crate::controllers::ops::{ReplacementProgress, replacement_progress};
 use crate::controllers::provisioning::{ReplacementWriter, Simulator};
 use crate::model::node::disrupting;
@@ -126,6 +127,7 @@ impl Controller {
         match replacement_progress(
             &self.instance_api,
             &self.node_api,
+            &self.pools,
             &self.activity,
             &command.replacements,
             &[FAILED, RELEASED, DRIFTED],

@@ -22,7 +22,6 @@ use std::sync::{Arc, Weak};
 use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::DaemonSet;
 use k8s_openapi::api::core::v1::{Node, Pod, PodSpec};
-use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kaptain_api::v1alpha1::node_instance::PowerState;
 use kube::ResourceExt;
@@ -37,6 +36,7 @@ use super::{MATCH_CACHE_BYTES, pod};
 use crate::controllers::conditions::{FAILED, READY, has_condition, ready_status};
 use crate::controllers::instance_type::PoolResources;
 use crate::controllers::node_instance::initialization_blocker;
+use crate::controllers::node_pool::in_retiring_pool;
 use crate::controllers::nomination::active_until;
 use crate::model::node::{disrupting, unregistered, unschedulable};
 use crate::model::pod::completed;
@@ -78,7 +78,6 @@ impl Capacity {
         nodes: &[Arc<Node>],
         instances: &[Arc<NodeInstance>],
         selection: &Selection<'_>,
-        now: Timestamp,
         sets: &[Arc<DaemonSet>],
         cache: &mut PodRequests,
     ) -> Self {
@@ -87,17 +86,23 @@ impl Capacity {
         let mut registered = HashMap::new();
         let mut reservations = ReservationCache::default();
         result.pools = account_machines(nodes, instances, &mut reservations, |instance, node| {
-            if let Some(instance) = instance {
-                if instance.metadata.deletion_timestamp.is_some() {
-                    if relocating
-                        && let Some(name) = node
-                            .and_then(|n| n.metadata.name.as_ref())
-                            .or_else(|| instance.status.as_ref()?.node_name.as_ref())
-                    {
-                        result.draining.insert(name.clone());
-                    }
-                    return;
+            if let Some(ni) = instance
+                && ni.metadata.deletion_timestamp.is_some()
+            {
+                if relocating
+                    && let Some(name) = node
+                        .and_then(|n| n.metadata.name.as_ref())
+                        .or_else(|| ni.status.as_ref()?.node_name.as_ref())
+                {
+                    result.draining.insert(name.clone());
                 }
+                return;
+            }
+            // account_machines has already charged quota, including instances still launching.
+            if in_retiring_pool(selection.pools, instance, node) || node.is_some_and(unplaceable) {
+                return;
+            }
+            if let Some(instance) = instance {
                 if (relocating && !has_condition(instance, READY))
                     || has_condition(instance, FAILED)
                     || !matches!(
@@ -107,11 +112,6 @@ impl Capacity {
                 {
                     return;
                 }
-                if node.is_some_and(|n| {
-                    n.metadata.deletion_timestamp.is_some() || disrupting(n) || unschedulable(n)
-                }) {
-                    return;
-                }
                 let initializing = !has_condition(instance, READY)
                     && node.is_none_or(|n| {
                         unregistered(n)
@@ -119,7 +119,7 @@ impl Capacity {
                             || initialization_blocker(instance, n).is_some()
                     });
                 if initializing {
-                    if !relocating && active_until(instance, now).is_some() {
+                    if !relocating && active_until(instance, selection.now).is_some() {
                         result.launching(instance);
                     }
                     return;
@@ -255,9 +255,6 @@ impl Capacity {
         let Some(status) = ready_status(node) else {
             return;
         };
-        if node.metadata.deletion_timestamp.is_some() || disrupting(node) || unschedulable(node) {
-            return;
-        }
         let Some(allocatable) = &status.allocatable else {
             return;
         };
@@ -294,6 +291,10 @@ impl Capacity {
     }
 }
 
+fn unplaceable(node: &Node) -> bool {
+    node.metadata.deletion_timestamp.is_some() || disrupting(node) || unschedulable(node)
+}
+
 fn resources(values: &ResourceList) -> Result<Allocatable, ResourceError> {
     values
         .iter()
@@ -311,3 +312,6 @@ pub(super) fn total_free(machines: &HashMap<String, Allocatable>) -> Allocatable
     }
     total
 }
+
+#[cfg(test)]
+mod tests;

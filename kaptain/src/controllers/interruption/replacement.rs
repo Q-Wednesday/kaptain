@@ -79,6 +79,7 @@ where
         match replacement_progress(
             &self.instance_api,
             &self.node_api,
+            &self.pools,
             &self.activity,
             &names,
             &[FAILED, RELEASED],

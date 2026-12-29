@@ -25,11 +25,12 @@ use kube::ResourceExt;
 use kube::api::{Patch, PatchParams};
 use serde_json::json;
 
-use super::super::candidate::{id, owned_by};
+use super::super::candidate::id;
 use super::super::{Controller, REASON, Snapshot, budget, elapsed, history, strategy};
 use super::CommandState;
 use super::Reservation::{Keep, Refund};
 use super::{RESERVATION_TIMEOUT, Reservation, marked};
+use crate::controllers::node_pool::owned_by;
 use crate::model::node::provider_id;
 
 const CANCELLED: &str = "kaptain.sh/cancelled-disruption";
@@ -39,31 +40,13 @@ impl Controller {
     pub(in crate::controllers::disruption) async fn clear_orphan_marks(
         &self,
         pools: &[Arc<NodePool>],
-        nodes: &[Arc<Node>],
         snapshot: &Snapshot<'_>,
     ) {
-        for node in nodes {
-            if !node.annotations().contains_key(REASON)
-                || node.metadata.deletion_timestamp.is_some()
-            {
+        for (pool, ni, node) in snapshot.managed_nodes(pools) {
+            if !node.annotations().contains_key(REASON) {
                 continue;
             }
             let Some(id) = provider_id(node) else {
-                continue;
-            };
-            let Some(Some(ni)) = snapshot.instances.get(id) else {
-                continue;
-            };
-            if ni.metadata.deletion_timestamp.is_some()
-                || ni
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.node_name.as_ref())
-                    != node.metadata.name.as_ref()
-            {
-                continue;
-            }
-            let Some(pool) = pools.iter().find(|pool| owned_by(pool, ni)) else {
                 continue;
             };
             let queued = pool

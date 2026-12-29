@@ -178,6 +178,25 @@ fn all_selects_reasons_in_rules_but_not_in_records() {
         json!([{"reasons": ["All"], "nodeBudget": 1, "window": "1h"}]);
     assert!(accepts::<NodePoolSpec>(&crd, &value));
     assert!(serde_json::from_value::<NodePool>(value.clone()).is_ok());
+
+    value["spec"]["disruptionRules"] = json!([{
+        "reasons": ["Empty", "Drifted", "Cheaper", "Retiring"],
+        "nodeBudget": 1,
+        "window": "1h"
+    }]);
+    value["status"] = json!({"disruptions": [{
+        "providerID": "example:///instance",
+        "reason": "Retiring",
+        "startedAt": "2026-01-01T00:00:00Z"
+    }]});
+    assert!(accepts::<NodePoolSpec>(&crd, &value));
+
+    value["spec"]["disruptionRules"] =
+        json!([{"reasons": ["All", "Retiring"], "nodeBudget": 1, "window": "1h"}]);
+    assert!(!accepts::<NodePoolSpec>(&crd, &value));
+
+    value["spec"]["disruptionRules"] =
+        json!([{"reasons": ["All"], "nodeBudget": 1, "window": "1h"}]);
     value["status"] = json!({"disruptions": [{
         "providerID": "example:///instance",
         "reason": "All",

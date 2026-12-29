@@ -21,7 +21,7 @@ use std::sync::Arc;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::interruption::{INTERRUPTION_ANNOTATION, InterruptionKind, InterruptionNotice};
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::api::{DeleteParams, Preconditions};
 use kube::runtime::controller::Action;
 use kube::runtime::reflector::ObjectRef;
@@ -43,6 +43,7 @@ struct Controller<C, S> {
     scheduler: Mutex<S>,
     activity: Activity,
     instances: SharedStore<NodeInstance>,
+    pools: SharedStore<NodePool>,
     node_api: Api<Node>,
     instance_api: Api<NodeInstance>,
     pod_api: Api<Pod>,
@@ -61,6 +62,7 @@ pub(super) fn register<C, S>(
 {
     let node_api = Api::all(client.clone());
     let instance_api = Api::all(client.clone());
+    let pools = manager.store(&Api::all(client.clone()));
     let pod_api = Api::all(client);
     let controller = Controller {
         strategy,
@@ -68,6 +70,7 @@ pub(super) fn register<C, S>(
         scheduler: Mutex::new(scheduler),
         activity,
         instances: manager.store(&instance_api),
+        pools,
         node_api,
         instance_api: instance_api.clone(),
         pod_api,

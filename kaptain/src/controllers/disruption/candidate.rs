@@ -28,6 +28,7 @@ use kube::core::FinalizerExt;
 use super::strategy::{self, Strategy};
 use super::{Activity, REASON, VALIDATION_DELAY, activity, elapsed};
 use crate::controllers::conditions::{INITIALIZED, READY, has_condition, ready_status, true_since};
+use crate::controllers::node_pool::{controller_owner, owned_by};
 use crate::controllers::nomination::FINALIZER;
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::node::{disrupting, interrupted, provider_id, unschedulable};
@@ -38,14 +39,6 @@ pub(super) fn id(ni: &NodeInstance) -> Option<&str> {
         .provider_id
         .as_deref()
         .filter(|id| !id.is_empty())
-}
-
-// Recovery must still recognize the owner if the mutable pool label changed.
-pub(in crate::controllers) fn owned_by(pool: &NodePool, ni: &NodeInstance) -> bool {
-    ni.spec.template_ref.kind == pool.spec.template_ref.kind
-        && ni.owner_references().iter().any(|owner| {
-            owner.controller == Some(true) && Some(&owner.uid) == pool.metadata.uid.as_ref()
-        })
 }
 
 /// Return the initialization time only for a healthy, matching pair.
@@ -175,6 +168,10 @@ fn unique<T>(items: &[Arc<T>], key: fn(&T) -> Option<&str>) -> HashMap<&str, Opt
 }
 
 impl<'a> Snapshot<'a> {
+    pub(super) fn node(&self, id: &str) -> Option<&'a Node> {
+        self.nodes.get(id).copied().flatten()
+    }
+
     pub(super) fn new(
         instances: &'a [Arc<NodeInstance>],
         nodes: &'a [Arc<Node>],
@@ -189,6 +186,30 @@ impl<'a> Snapshot<'a> {
                 .filter_map(|pod| activity::target(pod))
                 .collect(),
         }
+    }
+
+    // Both orphan cleanup and taint reconciliation require an unambiguous live pair.
+    pub(super) fn managed_nodes(
+        &self,
+        pools: &'a [Arc<NodePool>],
+    ) -> impl Iterator<Item = (&'a NodePool, &'a NodeInstance, &'a Node)> {
+        let by_uid: HashMap<_, _> = pools
+            .iter()
+            .filter_map(|pool| Some((pool.metadata.uid.as_deref()?, pool.as_ref())))
+            .collect();
+        self.instances.iter().filter_map(move |(&id, entry)| {
+            let ni = (*entry)?;
+            let node = self.node(id)?;
+            if ni.metadata.deletion_timestamp.is_some()
+                || node.metadata.deletion_timestamp.is_some()
+                || ni.status.as_ref()?.node_name.as_deref()? != node.metadata.name.as_deref()?
+            {
+                return None;
+            }
+            let owner = controller_owner(ni)?;
+            let pool = *by_uid.get(owner.uid.as_str())?;
+            (ni.spec.template_ref.kind == pool.spec.template_ref.kind).then_some((pool, ni, node))
+        })
     }
 
     pub(super) fn select(
@@ -237,7 +258,7 @@ impl<'a> Snapshot<'a> {
         now: Timestamp,
     ) -> Option<Candidate<'a>> {
         let id = id(ni)?;
-        let node = self.nodes.get(id).copied().flatten()?;
+        let node = self.node(id)?;
         let name = node.metadata.name.as_deref()?;
         if disrupting(node) || node.annotations().contains_key(REASON) {
             return None;

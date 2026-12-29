@@ -164,7 +164,7 @@ pub struct PoolLimits {
 ))]
 pub struct DisruptionRule {
     /// All enables every reason, including ones added later, and must be the only entry.
-    #[schemars(length(min = 1, max = 3))]
+    #[schemars(length(min = 1, max = 4))]
     #[x_kube(
         merge_strategy = ListMerge::Set,
         validation = ("!('All' in self) || size(self) == 1", "All cannot be combined with other reasons")
@@ -199,6 +199,8 @@ pub enum DisruptionReason {
     Empty,
     Drifted,
     Cheaper,
+    /// Pool lifecycle is Retiring; migrate workloads onto Active pools before deleting nodes.
+    Retiring,
 }
 
 // Kept separate from DisruptionReason so a DisruptionRecord cannot store All.
@@ -208,6 +210,8 @@ pub enum DisruptionRuleReason {
     Empty,
     Drifted,
     Cheaper,
+    /// Enables controlled migration of nodes belonging to a Retiring pool.
+    Retiring,
 }
 
 impl From<DisruptionReason> for DisruptionRuleReason {
@@ -216,14 +220,19 @@ impl From<DisruptionReason> for DisruptionRuleReason {
             DisruptionReason::Empty => Self::Empty,
             DisruptionReason::Drifted => Self::Drifted,
             DisruptionReason::Cheaper => Self::Cheaper,
+            DisruptionReason::Retiring => Self::Retiring,
         }
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
+/// Lifecycle state controlling provisioning and retirement for a NodePool.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub enum PoolLifecycle {
+    /// Normal operation: accepts new provisioning and configured voluntary disruptions.
     #[default]
     Active,
+    /// Stops provisioning and applies `kaptain.sh/retiring:NoSchedule`.
+    /// Only `Retiring` or `All` rules can remove nodes, including empty ones.
     Retiring,
 }
 

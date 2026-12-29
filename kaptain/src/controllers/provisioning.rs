@@ -95,7 +95,6 @@ impl Provisioner {
         &self,
         selection: &selection::Selection<'a>,
         instances: &[Arc<NodeInstance>],
-        now: Timestamp,
         requests: &mut PodRequests,
     ) -> Option<(Capacity, Vec<Arc<DaemonSet>>, Placement<'a>)> {
         let nodes = self.nodes.ready().await.ok()?.state();
@@ -106,7 +105,7 @@ impl Provisioner {
             .ok()?
             .state_filter(|ds| ds.metadata.deletion_timestamp.is_none());
         let mut capacity =
-            Capacity::snapshot(&nodes, instances, selection, now, &daemon_sets, requests).await;
+            Capacity::snapshot(&nodes, instances, selection, &daemon_sets, requests).await;
         if let PlacementMode::Relocate { .. } = selection.mode {
             // Include retirements whose DELETE event has not reached the watch yet.
             capacity.draining.extend(self.activity.draining());
@@ -135,13 +134,16 @@ async fn run(
         };
         // Binding replaces the unbound pod in this snapshot, so it can never be charged twice.
         let pods = pods.state();
-        let now = Timestamp::now();
-        let selection = selection::select(&pods, &instances, batch, now);
+        let Ok(pools) = provisioner.pools.ready().await else {
+            tracing::debug!("Deferring provisioning until the NodePool cache is synchronized");
+            continue;
+        };
+        let selection = selection::select(&pods, &instances, pools, batch, Timestamp::now());
         if selection.pending.is_empty() && selection.nominated == 0 {
             continue;
         }
         let Some((capacity, daemon_sets, placement)) = provisioner
-            .schedule(&selection, &instances, now, &mut requests)
+            .schedule(&selection, &instances, &mut requests)
             .await
         else {
             tracing::debug!("Deferring provisioning until scheduling caches are synchronized");

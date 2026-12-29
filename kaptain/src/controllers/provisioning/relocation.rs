@@ -82,8 +82,8 @@ impl<C: InstanceCatalog> Scheduler<C> {
         }
         let provisioner = &self.provisioner;
         let instances = provisioner.instances().await?;
-        let now = Timestamp::now();
-        let mut selection = selection::reservations(&instances, now);
+        let pools = provisioner.pools.ready().await.ok()?;
+        let mut selection = selection::reservations(&instances, pools, Timestamp::now());
         // A partially submitted earlier rotation can still be launching for these Pods.
         if workloads.iter().any(|pod| selection.has_nomination(pod)) {
             return None;
@@ -93,7 +93,7 @@ impl<C: InstanceCatalog> Scheduler<C> {
         selection.pods = &pods;
         selection.pending = workloads.iter().collect();
         let (capacity, daemon_sets, placement) = provisioner
-            .schedule(&selection, &instances, now, &mut PodRequests::default())
+            .schedule(&selection, &instances, &mut PodRequests::default())
             .await?;
         if placement.deferred != 0 || placement.invalid_requests != 0 {
             return None;
