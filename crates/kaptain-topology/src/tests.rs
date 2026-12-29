@@ -23,40 +23,40 @@ fn rule(group: GroupId) -> Constraint {
 }
 
 #[test]
-fn placement_filters_offerings_by_zone_without_poisoning_static_candidates()
+fn placement_filters_offerings_by_domain_without_poisoning_static_candidates()
 -> Result<(), SnapshotMismatch> {
     let mut topology = Topology::new();
-    let [a, b, c] = ["a", "b", "c"].map(|name| topology.zone(name));
-    let zones = topology.mask([a, b, c])?;
-    let group = topology.group("ns", "web", None, &zones)?;
+    let [a, b, c] = ["a", "b", "c"].map(|name| topology.domain(name));
+    let domains = topology.mask([a, b, c])?;
+    let group = topology.group("ns", "web", None, &domains)?;
     let web = topology.matching("ns", &BTreeMap::new(), |_| true);
-    for zone in [a, b, a, b, c] {
-        topology.record(zone, &web)?;
+    for domain in [a, b, a, b, c] {
+        topology.record(domain, &web)?;
     }
 
     let mut sim = topology.simulate();
     let pinned = topology.mask([a])?;
     assert!(sim.allowed(&pinned, &[rule(group)], &web)?.is_empty());
 
-    // Pool-local IDs have a different order and multiple offerings per zone.
+    // Pool-local IDs have a different order and multiple offerings per domain.
     let offerings = ["c", "b", "a", "c", "c"];
     let candidates: BitSet = BitSet::from_iter([0, 2, 4]);
-    let filter = |allowed: &ZoneMask| {
+    let filter = |allowed: &DomainMask| {
         let mut ids = candidates.clone();
         let names = topology.names(allowed).unwrap().collect::<Vec<_>>();
-        let in_zone = offerings
+        let in_domain = offerings
             .iter()
             .enumerate()
             .filter_map(|(id, name)| names.contains(name).then_some(id))
             .collect();
-        ids.intersect_with(&in_zone);
+        ids.intersect_with(&in_domain);
         ids
     };
-    let allowed = sim.allowed(&zones, &[rule(group)], &web)?;
+    let allowed = sim.allowed(&domains, &[rule(group)], &web)?;
     assert_eq!(filter(&allowed), BitSet::from_iter([0, 4]));
     sim.record(c, &web)?;
     assert_eq!(
-        filter(&sim.allowed(&zones, &[rule(group)], &web)?),
+        filter(&sim.allowed(&domains, &[rule(group)], &web)?),
         candidates
     );
     assert_eq!(sim.allowed(&pinned, &[rule(group)], &web)?, pinned);
@@ -66,9 +66,9 @@ fn placement_filters_offerings_by_zone_without_poisoning_static_candidates()
 #[test]
 fn shared_counts_respect_each_rules_limits_and_self_match() -> Result<(), SnapshotMismatch> {
     let mut topology = Topology::new();
-    let [a, b] = ["a", "b"].map(|name| topology.zone(name));
-    let zones = topology.mask([a, b])?;
-    let group = topology.group("ns", "web", None, &zones)?;
+    let [a, b] = ["a", "b"].map(|name| topology.domain(name));
+    let domains = topology.mask([a, b])?;
+    let group = topology.group("ns", "web", None, &domains)?;
     let web = topology.matching("ns", &BTreeMap::new(), |_| true);
     topology.record(a, &web)?;
     topology.record(b, &web)?;
@@ -83,10 +83,10 @@ fn shared_counts_respect_each_rules_limits_and_self_match() -> Result<(), Snapsh
         max_skew: 2,
         ..strict
     };
-    assert_eq!(sim.allowed(&zones, &[rule(group)], &web)?, zones);
-    assert!(sim.allowed(&zones, &[strict], &web)?.is_empty());
-    assert_eq!(sim.allowed(&zones, &[relaxed], &web)?, zones);
-    assert_eq!(sim.allowed(&zones, &[strict], &other)?, zones);
+    assert_eq!(sim.allowed(&domains, &[rule(group)], &web)?, domains);
+    assert!(sim.allowed(&domains, &[strict], &web)?.is_empty());
+    assert_eq!(sim.allowed(&domains, &[relaxed], &web)?, domains);
+    assert_eq!(sim.allowed(&domains, &[strict], &other)?, domains);
     Ok(())
 }
 
@@ -94,10 +94,10 @@ fn shared_counts_respect_each_rules_limits_and_self_match() -> Result<(), Snapsh
 fn overlapping_groups_and_source_removals_are_local_to_a_simulation() -> Result<(), SnapshotMismatch>
 {
     let mut topology = Topology::new();
-    let [a, b] = ["a", "b"].map(|name| topology.zone(name));
-    let zones = topology.mask([a, b])?;
-    let web = rule(topology.group("ns", "web", None, &zones)?);
-    let team = rule(topology.group("ns", "team", None, &zones)?);
+    let [a, b] = ["a", "b"].map(|name| topology.domain(name));
+    let domains = topology.mask([a, b])?;
+    let web = rule(topology.group("ns", "web", None, &domains)?);
+    let team = rule(topology.group("ns", "team", None, &domains)?);
     let labels = BTreeMap::new();
     let only_web = topology.matching("ns", &labels, |key| *key == "web");
     let only_team = topology.matching("ns", &labels, |key| *key == "team");
@@ -107,19 +107,19 @@ fn overlapping_groups_and_source_removals_are_local_to_a_simulation() -> Result<
 
     let mut sim = topology.simulate();
     assert!(!sim.remove(a, &both)?);
-    assert!(sim.allowed(&zones, &[web, team], &both)?.is_empty());
+    assert!(sim.allowed(&domains, &[web, team], &both)?.is_empty());
     assert!(sim.remove(a, &only_web)?);
     assert_eq!(
-        sim.allowed(&zones, &[web, team], &both)?,
+        sim.allowed(&domains, &[web, team], &both)?,
         topology.mask([a])?
     );
     sim.record(a, &both)?;
-    assert_eq!(sim.allowed(&zones, &[web], &both)?, topology.mask([b])?);
-    assert_eq!(sim.allowed(&zones, &[team], &both)?, zones);
+    assert_eq!(sim.allowed(&domains, &[web], &both)?, topology.mask([b])?);
+    assert_eq!(sim.allowed(&domains, &[team], &both)?, domains);
     assert!(
         topology
             .simulate()
-            .allowed(&zones, &[web, team], &both)?
+            .allowed(&domains, &[web, team], &both)?
             .is_empty()
     );
     Ok(())
@@ -129,15 +129,15 @@ fn overlapping_groups_and_source_removals_are_local_to_a_simulation() -> Result<
 fn index_checks_only_matching_buckets_and_fallback_in_the_namespace() -> Result<(), SnapshotMismatch>
 {
     let mut topology = Topology::new();
-    let [a, b] = ["a", "b"].map(|name| topology.zone(name));
-    let zones = topology.mask([a, b])?;
+    let [a, b] = ["a", "b"].map(|name| topology.domain(name));
+    let domains = topology.mask([a, b])?;
     let hint = Some(("app", "web"));
-    let web = topology.group("ns", "web", hint, &zones)?;
-    assert_eq!(web, topology.group("ns", "web", hint, &zones)?);
-    topology.group("other", "web", hint, &zones)?;
-    topology.group("ns", "db", Some(("app", "db")), &zones)?;
-    let extra = topology.group("ns", "web-and-canary", hint, &zones)?;
-    let fallback = topology.group("ns", "not-batch", None, &zones)?;
+    let web = topology.group("ns", "web", hint, &domains)?;
+    assert_eq!(web, topology.group("ns", "web", hint, &domains)?);
+    topology.group("other", "web", hint, &domains)?;
+    topology.group("ns", "db", Some(("app", "db")), &domains)?;
+    let extra = topology.group("ns", "web-and-canary", hint, &domains)?;
+    let fallback = topology.group("ns", "not-batch", None, &domains)?;
 
     let labels = BTreeMap::from([("app".to_owned(), "web".to_owned())]);
     let mut checked = Vec::new();
@@ -151,11 +151,11 @@ fn index_checks_only_matching_buckets_and_fallback_in_the_namespace() -> Result<
     let sim = topology.simulate();
     for group in [web, fallback] {
         assert_eq!(
-            sim.allowed(&zones, &[rule(group)], &matches)?,
+            sim.allowed(&domains, &[rule(group)], &matches)?,
             topology.mask([b])?
         );
     }
-    assert_eq!(sim.allowed(&zones, &[rule(extra)], &matches)?, zones);
+    assert_eq!(sim.allowed(&domains, &[rule(extra)], &matches)?, domains);
     Ok(())
 }
 
@@ -163,7 +163,7 @@ fn index_checks_only_matching_buckets_and_fallback_in_the_namespace() -> Result<
 fn first_fail_retries_only_blocked_pods_and_stops_without_progress() -> Result<(), SnapshotMismatch>
 {
     let mut topology = Topology::<()>::new();
-    let [a, b] = ["a", "b"].map(|name| topology.zone(name));
+    let [a, b] = ["a", "b"].map(|name| topology.domain(name));
     let masks = [
         topology.mask([a, b])?,
         topology.mask([a])?,
@@ -182,13 +182,13 @@ fn first_fail_retries_only_blocked_pods_and_stops_without_progress() -> Result<(
 #[test]
 fn reusing_local_indices_from_another_snapshot_is_rejected() -> Result<(), SnapshotMismatch> {
     let mut old = Topology::new();
-    let a = old.zone("a");
+    let a = old.domain("a");
     let old_mask = old.mask([a])?;
     let old_rule = rule(old.group("ns", "web", None, &old_mask)?);
     let old_web = old.matching("ns", &BTreeMap::new(), |_| true);
 
     let mut current = Topology::new();
-    let b = current.zone("b");
+    let b = current.domain("b");
     let mask = current.mask([b])?;
     let web = rule(current.group("ns", "web", None, &mask)?);
     let matches = current.matching("ns", &BTreeMap::new(), |_| true);

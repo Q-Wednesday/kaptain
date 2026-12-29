@@ -17,9 +17,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 
-use super::ZoneMask;
+use super::DomainMask;
 
-type Bucket<K> = HashMap<(K, ZoneMask), usize>;
+type Bucket<K> = HashMap<(K, DomainMask), usize>;
 
 pub(super) struct Namespace<K> {
     by_label: HashMap<String, HashMap<String, Bucket<K>>>,

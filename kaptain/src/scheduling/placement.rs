@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, NodeSelector, Pod, PodSpec};
 use kaptain_api::v1alpha1::NodeInstance;
-use kaptain_topology::ZoneMask;
+use kaptain_topology::DomainMask;
 use kube::ResourceExt;
 
 pub(crate) use self::anti_affinity::AntiAffinity;
@@ -60,7 +60,7 @@ impl<'a> Demand<'a> {
     pub(super) fn prepare(
         spec: &'a PodSpec,
         volumes: Option<&'a [NodeSelector]>,
-        zones_resolved: bool,
+        spread_resolved: bool,
         scope: PodScope<'a>,
     ) -> Result<Self, ResourceError> {
         let mut constraints = PodConstraints::new(spec);
@@ -71,13 +71,16 @@ impl<'a> Demand<'a> {
             scope,
             requests: Requests::from_pod(spec)?,
             constraints,
-            unresolved: needs_workload_state(spec, volumes.is_some(), zones_resolved),
+            unresolved: needs_workload_state(spec, volumes.is_some(), spread_resolved),
             launch: None,
         })
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        self.constraints.heap_bytes() + self.requests.heap_bytes() + self.scope.heap_bytes()
+        self.constraints.heap_bytes()
+            + self.requests.heap_bytes()
+            + self.scope.heap_bytes()
+            + self.launch.as_deref().map_or(0, spread::Launch::heap_bytes)
     }
 
     // A registered node can satisfy a hostname selector, a new offering cannot.
@@ -91,21 +94,21 @@ impl<'a> Placement<'a> {
         &mut self,
         pod: &'a Pod,
         volumes: Option<&'a [NodeSelector]>,
-        zones_resolved: bool,
+        spread_resolved: bool,
         anti_affinity: &AntiAffinity,
     ) -> Option<Prepared<'a>> {
         let Some(spec) = pod.spec.as_ref().filter(|s| !uses_host_ports(s)) else {
             self.deferred += 1;
             return None;
         };
-        match Demand::prepare(spec, volumes, zones_resolved, anti_affinity.scope(pod)) {
+        match Demand::prepare(spec, volumes, spread_resolved, anti_affinity.scope(pod)) {
             Ok(demand) if !demand.unresolved => Some(Prepared {
                 pod,
                 spec,
                 volumes: volumes.unwrap_or_default(),
                 key: CursorKey {
                     demand,
-                    allowed: None,
+                    allowed: Vec::new(),
                 },
             }),
             Ok(_) => {
@@ -133,8 +136,8 @@ struct Prepared<'a> {
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct CursorKey<'a> {
     demand: Demand<'a>,
-    // A previously skipped zone can reopen after a different replica is placed.
-    allowed: Option<ZoneMask>,
+    // A previously skipped domain can reopen after a different replica is placed.
+    allowed: Vec<(usize, DomainMask)>,
 }
 
 struct CursorCache<'a> {
@@ -149,7 +152,14 @@ impl<'a> CursorCache<'a> {
             *position = index;
             return;
         }
-        let bytes = size_of::<(CursorKey<'_>, usize)>() + key.demand.heap_bytes();
+        let bytes = size_of::<(CursorKey<'_>, usize)>()
+            + key.demand.heap_bytes()
+            + size_of_val(key.allowed.as_slice())
+            + key
+                .allowed
+                .iter()
+                .map(|(_, mask)| mask.heap_bytes())
+                .sum::<usize>();
         if let Some(left) = self.budget.checked_sub(bytes) {
             self.budget = left;
             self.positions.insert(key.clone(), index);
@@ -182,7 +192,7 @@ impl PlacementBatch<'_> {
             let Some(item) = result.prepare(pod, volumes, false, targets.anti_affinity) else {
                 continue;
             };
-            if let Search::Unplaced = targets.place(&item, &mut result, |_, _| true).await {
+            if let Search::Unplaced = targets.place(&item, &mut result, |_| true).await {
                 result.unplaced.push((pod, item.key.demand));
             }
         }
@@ -222,7 +232,7 @@ impl<'h, 'a> Targets<'h, 'a> {
         &mut self,
         item: &Prepared<'a>,
         result: &mut Placement<'a>,
-        eligible: impl Fn(Target<'h>, &ZoneMask) -> bool,
+        eligible: impl Fn(usize) -> bool,
     ) -> Search<'h> {
         // CSI label aliases and node identity are not preserved in the static cache key.
         let key = &item.key;
@@ -238,11 +248,7 @@ impl<'h, 'a> Targets<'h, 'a> {
             if i > start && (i - start).is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
-            if key
-                .allowed
-                .as_ref()
-                .is_some_and(|mask| !eligible(target, mask))
-            {
+            if !eligible(i) {
                 continue;
             }
             let Some(free) = (match target {

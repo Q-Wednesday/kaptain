@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Keep dense zone and group indices local to the snapshot that issued them.
+//! Keep dense domain and group indices local to the snapshot that issued them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -41,7 +41,7 @@ impl SnapshotId {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct Zone {
+pub struct DomainId {
     pub(super) snapshot: SnapshotId,
     pub(super) index: usize,
 }
@@ -52,16 +52,20 @@ pub struct GroupId {
     pub(super) index: usize,
 }
 
-/// Bits identify zones, never offerings. Use [crate::Topology::names] to query a pool's index.
+/// Bits identify domains, never offerings. Use [crate::Topology::names] to query a pool's index.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct ZoneMask {
+pub struct DomainMask {
     pub(super) snapshot: SnapshotId,
     pub(super) bits: BitSet,
 }
 
-impl ZoneMask {
-    pub fn contains(&self, zone: Zone) -> bool {
-        self.snapshot == zone.snapshot && self.bits.contains(zone.index)
+impl DomainMask {
+    pub fn contains(&self, domain: DomainId) -> bool {
+        self.snapshot == domain.snapshot && self.bits.contains(domain.index)
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.bits.capacity() / u8::BITS as usize
     }
 
     pub fn len(&self) -> usize {
