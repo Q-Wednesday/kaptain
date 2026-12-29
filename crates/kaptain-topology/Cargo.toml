@@ -1,0 +1,16 @@
+[package]
+name = "kaptain-topology"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Incremental zone spread constraints for scheduling simulations"
+publish = false
+
+[dependencies]
+bit-set = "0.8"
+thiserror = "2.0"
+
+[lints]
+workspace = true
