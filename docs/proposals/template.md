@@ -1,16 +1,12 @@
----
-title: "Proposal title"
-authors:
-  - "@github-handle"
-creation-date: YYYY-MM-DD
----
-
 # Proposal title
 
+By @github-handle · YYYY-MM-DD
+
 <!--
-Copy this file to docs/proposals/<short-descriptive-name>.md. Match the
-title above to the heading. Replace the prompts and sample rows and remove
-the comments. Keep Compatibility and Test plan even for internal changes.
+Copy this file to docs/proposals/<short-descriptive-name>.md. Set the title,
+link each author to their GitHub profile, and enter the creation date.
+Replace the prompts and sample rows and remove the comments.
+Keep Compatibility and Test plan even for internal changes.
 -->
 
 ## Background and motivation
