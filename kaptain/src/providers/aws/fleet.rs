@@ -170,12 +170,9 @@ impl CloudInstance {
                 .availability_zone()
                 .or_else(|| overrides?.availability_zone())
                 .map(String::from),
-            subnet_id: instance
-                .subnet_id()
-                .or_else(|| overrides?.subnet_id())
-                .map(String::from),
             image_id: overrides.and_then(|v| v.image_id()).map(String::from),
-            security_group_ids: Vec::new(),
+            // DescribeInstances confirms the actual network settings before publication.
+            annotations: Default::default(),
             capacity_type,
             power_state: PowerState::Starting,
         })

@@ -39,7 +39,8 @@ fn subnet_membership_and_security_group_sets_use_resolved_ids() {
         Changed(SECURITY_GROUPS_CHANGED, _)
     ));
 
-    ni.status.as_mut().unwrap().security_group_ids = vec!["sg-b".into(), "sg-a".into()];
+    ni.annotations_mut()
+        .insert(SECURITY_GROUP_IDS.into(), "sg-b, sg-a,sg-b".into());
     assert_eq!(check(&ni, &template), Current);
     template.status.as_mut().unwrap().subnets.pop();
     assert!(matches!(check(&ni, &template), Changed(SUBNET_CHANGED, _)));
@@ -49,17 +50,18 @@ fn subnet_membership_and_security_group_sets_use_resolved_ids() {
 fn missing_instance_network_is_unknown_without_masking_confirmed_drift() {
     let mut ni = instance();
     let (_, template) = drift_fixture(&mut ni);
-    ni.status.as_mut().unwrap().security_group_ids.clear();
+    ni.annotations_mut().remove(SECURITY_GROUP_IDS);
     assert!(matches!(
         check(&ni, &template),
         Unknown("SecurityGroupsUnresolved", _)
     ));
-    ni.status.as_mut().unwrap().subnet_id = None;
+    ni.annotations_mut().remove(SUBNET_ID);
     assert!(matches!(
         check(&ni, &template),
         Unknown("SubnetUnresolved", _)
     ));
-    ni.status.as_mut().unwrap().security_group_ids = vec!["sg-other".into()];
+    ni.annotations_mut()
+        .insert(SECURITY_GROUP_IDS.into(), "sg-other".into());
     assert!(matches!(
         check(&ni, &template),
         Changed(SECURITY_GROUPS_CHANGED, _)

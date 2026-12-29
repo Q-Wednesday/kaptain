@@ -20,6 +20,7 @@ use kaptain_api::v1alpha1::aws_node_template::SecurityGroup;
 use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
 use kube::ResourceExt;
 
+use super::instance::{SECURITY_GROUP_IDS, SUBNET_ID};
 use super::*;
 use crate::providers::instance::{InstanceProvider, NODE_TEMPLATE_SNAPSHOT};
 
@@ -43,9 +44,10 @@ pub(crate) fn drift_fixture(ni: &mut NodeInstance) -> (AWSProvider, AWSNodeTempl
         condition.reason = kind.into();
         status.conditions.push(condition);
     }
-    let instance = ni.status.get_or_insert_default();
-    instance.subnet_id = Some("subnet-a".into());
-    instance.security_group_ids = vec!["sg-a".into()];
+    ni.annotations_mut()
+        .insert(SUBNET_ID.into(), "subnet-a".into());
+    ni.annotations_mut()
+        .insert(SECURITY_GROUP_IDS.into(), "sg-a".into());
     ni.annotations_mut().insert(
         NODE_TEMPLATE_SNAPSHOT.into(),
         AWSProvider::template_snapshot(&template),

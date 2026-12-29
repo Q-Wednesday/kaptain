@@ -21,6 +21,7 @@ use k8s_openapi::api::core::v1::{Node, Taint};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
+use kaptain_api::v1alpha1::node_instance::PowerState;
 use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
 use kaptain_api::v1alpha1::{NodeInstance, NodePool};
 use kube::client::Body;
@@ -47,6 +48,7 @@ use crate::controllers::conditions::{
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_REGISTERED, LABEL_ZONE};
 use crate::model::instance_type::CapacityType::{OnDemand, Spot};
 use crate::providers::aws::AWSProvider;
+use crate::providers::instance::CloudInstance;
 use crate::providers::instance::LaunchFailure::{Capacity, Throttled, Unknown};
 use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, RETRY_INTERVAL, SharedStore};
 
@@ -88,6 +90,25 @@ fn launched() -> NodeInstance {
     status.conditions[0].last_transition_time = Time(Timestamp::UNIX_EPOCH);
     ni.status = Some(status);
     ni
+}
+
+#[test]
+fn partial_launch_observations_preserve_confirmed_annotations() {
+    let mut ni = worker();
+    ni.annotations_mut()
+        .insert("example.com/groups".into(), "a,b".into());
+    let mut instance = CloudInstance {
+        id: "example".into(),
+        instance_type: None,
+        zone: None,
+        image_id: None,
+        annotations: [("example.com/subnet".into(), "subnet-a".into())].into(),
+        capacity_type: Spot,
+        power_state: PowerState::Starting,
+    };
+    status::apply_instance_metadata(&mut ni, &mut instance);
+    assert_eq!(ni.annotations()["example.com/groups"], "a,b");
+    assert_eq!(ni.annotations()["example.com/subnet"], "subnet-a");
 }
 
 #[test]

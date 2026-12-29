@@ -152,12 +152,14 @@ fn lookup_requires_both_ownership_tags_even_by_id() {
     let lookup =
         |instance| CloudInstance::from_ec2(instance, "demo", "ni-uid", Some("i-demo")).unwrap();
     let found = lookup(instance.clone());
-    assert_eq!(found.subnet_id.as_deref(), Some("subnet-a"));
-    assert_eq!(found.security_group_ids, ["sg-a", "sg-b"]);
+    assert_eq!(found.annotations[SUBNET_ID], "subnet-a");
+    assert_eq!(found.annotations[SECURITY_GROUP_IDS], "sg-a,sg-b");
 
     let mut partial = instance;
     partial.security_groups.as_mut().unwrap()[0].group_id = None;
-    assert!(lookup(partial).security_group_ids.is_empty());
+    let partial = lookup(partial);
+    assert!(!partial.annotations.contains_key(SECURITY_GROUP_IDS));
+    assert_eq!(partial.annotations[SUBNET_ID], "subnet-a");
 }
 
 #[tokio::test]

@@ -42,6 +42,8 @@ use crate::providers::instance::{
 };
 
 pub(super) const NODE_INSTANCE_TAG: &str = "kaptain.sh/nodeinstance-uid";
+pub(super) const SUBNET_ID: &str = "aws.kaptain.sh/subnet-id";
+pub(super) const SECURITY_GROUP_IDS: &str = "aws.kaptain.sh/security-group-ids";
 
 pub(super) fn user_data_digest(script: &str) -> String {
     let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(script));
@@ -165,12 +167,19 @@ impl InstanceProvider for AWSProvider {
         provider_id.rsplit_once('/').map(|(_, id)| id)
     }
 
-    async fn launched_resources(
+    async fn resolve_launch(
         &self,
         template: &AWSNodeTemplate,
-        machine: &str,
+        instance: &CloudInstance,
         cpu_baseline: Option<&str>,
     ) -> Result<InstanceResources, InstanceError> {
+        let machine = instance
+            .instance_type
+            .as_deref()
+            .ok_or(Invalid("missing EC2 instance type"))?;
+        if instance.image_id.as_deref().is_none_or(str::is_empty) {
+            return Err(Invalid("missing EC2 image ID"));
+        }
         let catalog = self
             .instance_types()
             .await
@@ -389,11 +398,18 @@ impl CloudInstance {
         let mut security_group_ids = instance
             .security_groups()
             .iter()
-            .map(|group| group.group_id.clone().filter(|id| !id.is_empty()))
+            .map(|group| group.group_id().filter(|id| !id.is_empty()))
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default();
-        security_group_ids.sort_unstable();
-        security_group_ids.dedup();
+        let mut annotations = BTreeMap::new();
+        if let Some(subnet) = instance.subnet_id().filter(|id| !id.is_empty()) {
+            annotations.insert(SUBNET_ID.into(), subnet.into());
+        }
+        if !security_group_ids.is_empty() {
+            security_group_ids.sort_unstable();
+            security_group_ids.dedup();
+            annotations.insert(SECURITY_GROUP_IDS.into(), security_group_ids.join(","));
+        }
         Ok(Self {
             id: id.into(),
             instance_type: instance.instance_type().map(|t| t.as_str().into()),
@@ -402,8 +418,7 @@ impl CloudInstance {
                 .and_then(|p| p.availability_zone())
                 .map(String::from),
             image_id: instance.image_id,
-            subnet_id: instance.subnet_id.filter(|id| !id.is_empty()),
-            security_group_ids,
+            annotations,
             capacity_type,
             power_state,
         })
