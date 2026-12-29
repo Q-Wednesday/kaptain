@@ -1,11 +1,6 @@
----
-title: Protecting Pods and Nodes from Voluntary Disruption
-authors:
-  - "@jwcesign"
-creation-date: 2026-12-29
----
-
 # Protecting Pods and Nodes from Voluntary Disruption
+
+By [@jwcesign](https://github.com/jwcesign) · 2026-12-29
 
 ## Background and motivation
 
