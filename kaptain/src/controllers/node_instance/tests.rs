@@ -807,6 +807,10 @@ fn launch_controller(
     let mut template = ServiceCIDR::default();
     template.metadata.name = Some("default".into());
     let controller = Controller {
+        cpu_normalization: super::cpu_normalization::Readiness::new(
+            &mut crate::runtime::Manager::default(),
+            &client,
+        ),
         api: Api::all(client.clone()),
         node_api: Api::all(client.clone()),
         pod_api: Api::all(client.clone()),

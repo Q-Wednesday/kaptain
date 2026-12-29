@@ -208,6 +208,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - name: AWS_EC2_METADATA_SERVICE_ENDPOINT
               value: http://kaptain-dev-imds.kaptain-system.svc:1338
             - name: RUST_LOG

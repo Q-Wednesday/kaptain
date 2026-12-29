@@ -14,6 +14,7 @@
 
 //! Drive a NodeInstance from an immutable request through node termination.
 
+mod cpu_normalization;
 mod drift;
 mod launch;
 mod metadata;
@@ -51,6 +52,7 @@ struct Controller<P: InstanceProvider> {
     attachment_api: Api<VolumeAttachment>,
     attachments: LiveList,
     registrations: Arc<Registrations>,
+    cpu_normalization: cpu_normalization::Readiness,
     events: Recorder,
     pools: SharedStore<NodePool>,
     templates: SharedStore<P::Template>,
@@ -88,6 +90,7 @@ pub(super) fn register<P: DriftProvider>(
     let node_api = Api::all(client.clone());
     let registrations = Arc::new(Registrations::new(manager.store(&node_api)));
     let controller = Controller {
+        cpu_normalization: cpu_normalization::Readiness::new(manager, &client),
         events: Recorder::new(client.clone(), FINALIZER.into()),
         pod_api: Api::all(client.clone()),
         attachment_api: Api::all(client.clone()),

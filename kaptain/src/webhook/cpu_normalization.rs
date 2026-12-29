@@ -21,7 +21,7 @@ use kube::ResourceExt;
 use kube::core::admission::{AdmissionRequest, AdmissionResponse, AdmissionReview, Operation};
 
 use crate::labels::LABEL_REGISTERED;
-use crate::model::resources::{RESOURCE_CPU, scale_cpu, units};
+use crate::model::resources::{RESOURCE_CPU, original_cpu, scale_cpu, units};
 
 pub(super) fn admit(review: AdmissionReview<Node>) -> AdmissionResponse {
     let Ok(req): Result<AdmissionRequest<Node>, _> = review.try_into() else {
@@ -72,12 +72,7 @@ fn patch(req: &AdmissionRequest<Node>) -> Result<Option<Patch>, &'static str> {
     // A heartbeat or reinvocation may carry the already scaled value. The first
     // update after registration has no saved CPU, even if old and new CPU match.
     let raw = previous
-        .map(|text| {
-            text.strip_suffix('m')
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|n| *n >= 0)
-                .ok_or("invalid original allocatable CPU")
-        })
+        .map(|text| original_cpu(text).ok_or("invalid original allocatable CPU"))
         .transpose()?
         .filter(|n| scale_cpu(*n, &ratio) == Some(incoming))
         .unwrap_or(incoming);

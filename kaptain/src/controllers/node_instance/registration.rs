@@ -29,7 +29,7 @@ use kube::runtime::controller::Action;
 
 use self::Registration::{InitializationTimedOut, Matched, Multiple, TimedOut, Waiting};
 use super::drift::DriftCheck;
-use super::{Controller, Error, FINALIZER, metadata, status};
+use super::{Controller, Error, FINALIZER, cpu_normalization, metadata, status};
 use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::conditions::{
     EPHEMERAL_TAINTS_EXIST, LAUNCHED, NODE_NOT_READY, READY, REGISTERED, RESOURCE_NOT_REGISTERED,
@@ -138,6 +138,14 @@ impl<P: DriftProvider> Controller<P> {
         }
         if ready {
             return self.save_ready(ni, status.clone(), &matches).await;
+        }
+        // Consume the report and release only the bootstrap taint in one versioned write.
+        // Recheck the observed Node before setting Initialized, even after a timeout.
+        if let [node] = matches.as_slice()
+            && let Some(updated) = self.cpu_normalization.release(ni, node)
+        {
+            replace_versioned(&self.node_api, &updated).await?;
+            return Ok(Action::requeue(CONFLICT_RETRY_INTERVAL));
         }
         let now = Time(Timestamp::now());
         let Some(step) = registration(ni, &matches, &now) else {
@@ -255,7 +263,7 @@ pub(super) fn registration_update(
     let mut updated = node.clone();
     updated.add_finalizer(FINALIZER);
     updated.labels_mut().extend(labels);
-    // Normalized nodes keep the bootstrap taint until node-side setup releases it.
+    // Only the CPU readiness check can release a normalized node.
     if ni.spec.cpu_normalization_baseline.is_some() {
         if let Some(ratio) = ni
             .status
@@ -322,6 +330,13 @@ pub(in crate::controllers) fn initialization_blocker(
         }
     }
     let allocatable = status.allocatable.as_ref();
+    if ni.spec.cpu_normalization_baseline.is_some() && !cpu_normalization::capacity_ready(ni, node)
+    {
+        return Some((
+            RESOURCE_NOT_REGISTERED,
+            "Waiting for normalized allocatable CPU".into(),
+        ));
+    }
     for (name, request) in &ni.spec.requests {
         if matches!(units(name, request), Ok(0)) {
             continue;

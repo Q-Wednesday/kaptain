@@ -59,6 +59,14 @@ pub(crate) fn scale_cpu(raw: i64, ratio: &CpuRatio) -> Option<i64> {
     (BigDecimal::from(raw) * ratio.as_decimal()).to_i64()
 }
 
+pub(crate) fn original_cpu(value: &str) -> Option<i64> {
+    value
+        .strip_suffix('m')?
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 0)
+}
+
 pub(crate) fn resource_list(values: Allocatable) -> ResourceList {
     values
         .into_iter()
