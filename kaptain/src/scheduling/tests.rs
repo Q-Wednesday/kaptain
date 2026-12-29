@@ -28,10 +28,13 @@ use crate::model::resources::{
     RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_NVIDIA_GPU, RESOURCE_PODS,
 };
 
-impl<'a> BatchMatches<'a> {
+impl<'a> BatchMatches<'_, 'a> {
     pub(crate) async fn match_pod(&mut self, spec: &'a PodSpec) -> PodMatches {
-        self.match_demand(spec, &Demand::from_pod(spec, None).unwrap())
-            .await
+        self.match_demand(
+            spec,
+            &Demand::prepare(spec, None, false, Default::default()).unwrap(),
+        )
+        .await
     }
 }
 

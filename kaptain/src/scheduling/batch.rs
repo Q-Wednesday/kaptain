@@ -31,8 +31,8 @@ use super::constraints::{MatchResult, PodConstraints};
 use super::{CHECKS_PER_YIELD, Demand, Eligibility, OfferingIndex, PoolView};
 use crate::model::resources::Requests;
 
-pub(crate) struct BatchMatches<'a> {
-    pub(super) pools: &'a [PoolView<'a>],
+pub(crate) struct BatchMatches<'p, 'a> {
+    pub(super) pools: &'p [PoolView<'p>],
     groups: HashMap<PodConstraints<'a>, Group<'a>>,
     fits: Vec<FitCache<'a>>,
     pub(super) stats: MatchStats,
@@ -75,8 +75,8 @@ pub(super) enum PoolMatch {
     },
 }
 
-impl<'a> BatchMatches<'a> {
-    pub(crate) fn new(pools: &'a [PoolView<'a>], budget: usize) -> Self {
+impl<'p, 'a> BatchMatches<'p, 'a> {
+    pub(crate) fn new(pools: &'p [PoolView<'p>], budget: usize) -> Self {
         Self {
             pools,
             groups: HashMap::new(),

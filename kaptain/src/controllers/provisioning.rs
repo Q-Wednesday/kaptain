@@ -41,6 +41,7 @@ use self::submission::Writer;
 use self::volume::VolumeStores;
 use super::disruption::Activity;
 use super::instance_type::CandidateResolver;
+use crate::model::instance_type::HourlyPrice;
 use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::{Manager, SharedStore};
 use crate::scheduling::{BatchMatches, Demand, Placement, Plan, PoolView};
@@ -94,14 +95,26 @@ pub(super) fn register<C: InstanceCatalog>(
     (scheduler(), scheduler())
 }
 
+#[derive(Default)]
+struct ScheduleResult<'a, 'r> {
+    capacity: Capacity,
+    placement: Placement<'a>,
+    plan: Plan<'a>,
+    pools: Vec<PoolView<'r>>,
+    template_count: usize,
+    source_price: Option<HourlyPrice>,
+}
+
 impl Provisioner {
-    async fn schedule<'a>(
+    async fn schedule<'a, 'r, C: InstanceCatalog>(
         &self,
         selection: &selection::Selection<'a>,
         workloads: &'a [volume::Workload<'a>],
         instances: &[Arc<NodeInstance>],
         requests: &mut PodRequests,
-    ) -> Option<(Capacity, Vec<Arc<DaemonSet>>, Placement<'a>)> {
+        resolver: &'r mut CandidateResolver<C>,
+        cheaper_sources: Option<&[&NodeInstance]>,
+    ) -> Option<ScheduleResult<'a, 'r>> {
         let nodes = self.nodes.ready().await.ok()?.state();
         let daemon_sets = self
             .daemon_sets
@@ -119,8 +132,47 @@ impl Provisioner {
                 .await?;
             self.activity.nominate(reserved);
         }
-        let placement = capacity.place(workloads, &nodes, instances).await;
-        Some((capacity, daemon_sets, placement))
+        let mut result = ScheduleResult {
+            capacity,
+            ..Default::default()
+        };
+        result.placement = result.capacity.place(workloads, &nodes, instances).await;
+        if result.placement.unplaced.is_empty() {
+            return Some(result);
+        }
+        let Some(resolved) = resolver
+            .resolve(
+                &self.pools,
+                &result.capacity.pools,
+                daemon_sets,
+                self.cpu_baseline.as_deref(),
+            )
+            .await
+        else {
+            if matches!(selection.mode, PlacementMode::Provision) {
+                self.activity.nominate(result.placement.ready_nodes);
+            }
+            return None;
+        };
+        result.pools = resolved.pools.values().map(|p| p.view()).collect();
+        result.template_count = resolved.template_count;
+        result.source_price = match selection.mode {
+            PlacementMode::Provision => None,
+            PlacementMode::Relocate { sources } => match cheaper_sources {
+                Some(machines) => resolved.total_price(machines),
+                None => relocation::source_instances(instances, sources)
+                    .and_then(|machines| resolved.total_price(&machines)),
+            },
+        };
+        let pods = std::mem::take(&mut result.placement.unplaced);
+        result.plan = if cheaper_sources.is_some() {
+            BatchMatches::new(&result.pools, MATCH_CACHE_BYTES)
+                .pack_cheaper(pods, &result.capacity.anti_affinity, result.source_price?)
+                .await?
+        } else {
+            plan_nodes(pods, &result.pools, &result.capacity).await
+        };
+        Some(result)
     }
 }
 
@@ -150,38 +202,27 @@ async fn run(
             continue;
         }
         let workloads = provisioner.volumes.resolve(&selection.pending).await;
-        let Some((capacity, daemon_sets, placement)) = provisioner
-            .schedule(&selection, &workloads, &instances, &mut requests)
+        let Some(result) = provisioner
+            .schedule(
+                &selection,
+                &workloads,
+                &instances,
+                &mut requests,
+                &mut candidates,
+                None,
+            )
             .await
         else {
             tracing::debug!("Deferring provisioning until scheduling caches are synchronized");
             continue;
         };
+        let placement = result.placement;
+        let capacity = result.capacity;
+        let plan = result.plan;
         provisioner.activity.nominate(placement.ready_nodes);
-        let unplaced = placement.unplaced.len();
-        let (templates, pools, offerings) = if unplaced == 0 {
-            (0, 0, 0)
-        } else {
-            let baseline = provisioner.cpu_baseline.as_deref();
-            let Some(resolved) = candidates
-                .resolve(&provisioner.pools, &capacity.pools, daemon_sets, baseline)
-                .await
-            else {
-                tracing::debug!("Deferring provisioning until candidate caches are ready");
-                continue;
-            };
-            let views: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
-            let plan = plan_nodes(placement.unplaced, &views, &capacity).await;
-            provisioner.submit(&plan.nodes, &views).await;
-            let mut pools = 0;
-            let mut offerings = 0;
-            for pool in resolved.pools.values() {
-                let count = pool.offerings().len();
-                pools += usize::from(count > 0);
-                offerings += count;
-            }
-            (resolved.template_count, pools, offerings)
-        };
+        if !plan.nodes.is_empty() {
+            provisioner.submit(&plan.nodes, &result.pools).await;
+        }
         tracing::debug!(
             pods = selection.pending.len(),
             nominated = selection.nominated,
@@ -189,14 +230,14 @@ async fn run(
             placed_in_flight = placement.in_flight,
             deferred = placement.deferred,
             invalid_requests = placement.invalid_requests,
-            unplaced,
+            unplaced = plan.nodes.iter().map(|node| node.pods.len()).sum::<usize>() + plan.deferred + plan.rejected,
             ready_nodes = capacity.nodes.len(),
             node_free = ?capacity::total_free(&capacity.nodes),
             in_flight = capacity.in_flight.len(),
             in_flight_free = ?capacity::total_free(&capacity.in_flight),
-            templates,
-            pools,
-            offerings,
+            templates = result.template_count,
+            pools = result.pools.iter().filter(|p| !p.indices.is_empty()).count(),
+            offerings = result.pools.iter().map(|p| p.offerings().len()).sum::<usize>(),
             "Provisioning batch ready"
         );
     }
@@ -204,7 +245,7 @@ async fn run(
 
 async fn plan_nodes<'a>(
     pods: Vec<(&'a Pod, Demand<'a>)>,
-    pools: &'a [PoolView<'a>],
+    pools: &[PoolView<'_>],
     capacity: &Capacity,
 ) -> Plan<'a> {
     let start = Instant::now();

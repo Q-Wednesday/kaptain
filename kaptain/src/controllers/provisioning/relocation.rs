@@ -23,14 +23,11 @@ use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
 use super::volume::VolumeStores;
-use super::{
-    Capacity, MATCH_CACHE_BYTES, PlacementMode, PodRequests, Provisioner, plan_nodes, selection,
-    submission,
-};
+use super::{Capacity, PlacementMode, PodRequests, Provisioner, selection, submission};
 use crate::controllers::instance_type::CandidateResolver;
 use crate::model::pod::bound;
 use crate::providers::catalog::InstanceCatalog;
-use crate::scheduling::{BatchMatches, PlannedNode, PoolView};
+use crate::scheduling::{PlannedNode, PoolView};
 
 pub(in crate::controllers) trait Simulator: Send + 'static {
     /// Return all required NodeInstances, an empty list if the Pods fit on Ready nodes,
@@ -94,66 +91,45 @@ impl<C: InstanceCatalog> Scheduler<C> {
         selection.pods = &pods;
         selection.pending = workloads.iter().collect();
         let workloads = provisioner.volumes.resolve(&selection.pending).await;
-        let (capacity, daemon_sets, placement) = provisioner
+        let result = provisioner
             .schedule(
                 &selection,
                 &workloads,
                 &instances,
                 &mut PodRequests::default(),
+                &mut self.resolver,
+                cheaper_sources,
             )
             .await?;
-        if placement.deferred != 0 || placement.invalid_requests != 0 {
+        let placement = result.placement;
+        let plan = result.plan;
+        if placement.deferred != 0
+            || placement.invalid_requests != 0
+            || plan.rejected != 0
+            || plan.deferred != 0
+        {
             return None;
         }
-        if placement.unplaced.is_empty() {
+        if plan.nodes.is_empty() {
             provisioner.activity.nominate(placement.ready_nodes);
             return Some(Vec::new());
         }
-        let resolved = self
-            .resolver
-            .resolve(
-                &provisioner.pools,
-                &capacity.pools,
-                daemon_sets,
-                provisioner.cpu_baseline.as_deref(),
-            )
-            .await?;
-        let pools: Vec<_> = resolved.pools.values().map(|pool| pool.view()).collect();
-        let (plan, source_price) = match cheaper_sources {
-            Some(source_instances) => {
-                let source_price = resolved.total_price(source_instances)?;
-                let mut batch = BatchMatches::new(&pools, MATCH_CACHE_BYTES);
-                let plan = batch
-                    .pack_cheaper(placement.unplaced, &capacity.anti_affinity, source_price)
-                    .await?;
-                (plan, Some(source_price))
-            }
-            None => {
-                let plan = plan_nodes(placement.unplaced, &pools, &capacity).await;
-                if plan.rejected != 0 || plan.deferred != 0 {
-                    return None;
-                }
-                let source_price = source_instances(&instances, sources)
-                    .and_then(|matched| resolved.total_price(&matched));
-                (plan, source_price)
-            }
-        };
         tracing::debug!(
             ?sources,
-            ?source_price,
+            source_price = ?result.source_price,
             replacements = plan.nodes.len(),
             "Simulated replacement nodes"
         );
         build_replacements(
             &plan.nodes,
-            &pools,
+            &result.pools,
             &instances,
             provisioner.cpu_baseline.as_ref(),
         )
     }
 }
 
-fn source_instances<'a>(
+pub(super) fn source_instances<'a>(
     instances: &'a [Arc<NodeInstance>],
     sources: &[&str],
 ) -> Option<Vec<&'a NodeInstance>> {

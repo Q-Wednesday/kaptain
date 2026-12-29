@@ -23,11 +23,10 @@ use k8s_openapi::api::core::v1::Pod;
 use kaptain_packing::{DEFAULT_BEAM_WIDTH, Quote, pack};
 
 use super::quota::{Options, Quota};
-use super::{Group, Plan, PlannedNode};
+use super::{Plan, PlannedNode};
 use crate::model::instance_type::HourlyPrice;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, Requests};
 use crate::scheduling::batch::offering_fit;
-use crate::scheduling::placement::PodScope;
 use crate::scheduling::{AntiAffinity, BatchMatches, Demand, Eligibility, PoolView};
 
 #[derive(Clone)]
@@ -60,7 +59,7 @@ impl PartialEq for Item {
 
 impl Eq for Item {}
 
-impl<'a> BatchMatches<'a> {
+impl<'a> BatchMatches<'_, 'a> {
     /// Plan one or two replacement nodes whose combined price stays strictly below `max_cost`.
     pub(crate) async fn pack_cheaper(
         &mut self,
@@ -112,13 +111,13 @@ impl<'a> BatchMatches<'a> {
         finalize(pools, &items, &pods, single, max_cost).await
     }
 
-    async fn prepare_cheaper_groups<'d>(
+    async fn prepare_cheaper_groups(
         &mut self,
-        pods: &'d [(&'a Pod, Demand<'a>)],
+        pods: &[(&'a Pod, Demand<'a>)],
         anti_affinity: &AntiAffinity,
         max_cost: HourlyPrice,
     ) -> Option<(Vec<NodeState<'a>>, Vec<Item>)> {
-        let mut by_key: HashMap<(&'d Demand<'a>, PodScope<'a>), Item> = HashMap::new();
+        let mut by_key: HashMap<&Demand<'a>, Item> = HashMap::new();
         let mut states = Vec::new();
         let mut items = Vec::with_capacity(pods.len());
 
@@ -126,16 +125,14 @@ impl<'a> BatchMatches<'a> {
             tokio::task::consume_budget().await;
             let spec = pod.spec.as_ref().filter(|spec| !demand.deferred(spec))?;
             let cacheable = !demand.constraints.needs_identity(spec);
-            let scope = anti_affinity.scope(pod);
-            if cacheable && let Some(&cached) = by_key.get(&(demand, scope.clone())) {
+            if cacheable && let Some(&cached) = by_key.get(demand) {
                 items.push(Item {
                     pod: pod_idx,
                     ..cached
                 });
                 continue;
             }
-            let matches = self.match_demand(spec, demand).await;
-            let matched = Group::new(self.pools, pod, matches, anti_affinity).await;
+            let matched = self.match_group(pod, spec, demand, anti_affinity).await;
             if matched.deferred {
                 return None;
             }
@@ -163,7 +160,7 @@ impl<'a> BatchMatches<'a> {
                 pools: choices,
             });
             if cacheable {
-                by_key.insert((demand, scope), item);
+                by_key.insert(demand, item);
             }
             items.push(item);
         }

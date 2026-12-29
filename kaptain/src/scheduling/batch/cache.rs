@@ -44,7 +44,7 @@ impl MatchStats {
     }
 }
 
-impl<'a> BatchMatches<'a> {
+impl<'a> BatchMatches<'_, 'a> {
     pub(super) async fn match_requests(
         &mut self,
         constraints: &PodConstraints<'a>,

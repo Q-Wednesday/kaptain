@@ -101,7 +101,7 @@ impl Eligibility {
 }
 
 fn needs_cluster_state(spec: &PodSpec) -> bool {
-    needs_hostname(spec) || needs_workload_state(spec, false)
+    needs_hostname(spec) || needs_workload_state(spec, false, false)
 }
 
 fn needs_hostname(spec: &PodSpec) -> bool {
@@ -121,7 +121,7 @@ pub(crate) fn required_anti_affinity(spec: &PodSpec) -> &[PodAffinityTerm] {
         .unwrap_or_default()
 }
 
-fn needs_workload_state(spec: &PodSpec, volumes_resolved: bool) -> bool {
+fn needs_workload_state(spec: &PodSpec, volumes_resolved: bool, zones_resolved: bool) -> bool {
     let affinity = spec.affinity.as_ref();
     let required = affinity
         .and_then(|a| a.pod_affinity.as_ref())
@@ -131,11 +131,10 @@ fn needs_workload_state(spec: &PodSpec, volumes_resolved: bool) -> bool {
         });
     required.is_some_and(|terms| !terms.is_empty())
         || !required_anti_affinity(spec).is_empty()
-        || spec
-            .topology_spread_constraints
-            .iter()
-            .flatten()
-            .any(|t| t.when_unsatisfiable == DO_NOT_SCHEDULE)
+        || spec.topology_spread_constraints.iter().flatten().any(|t| {
+            t.when_unsatisfiable == DO_NOT_SCHEDULE
+                && (!zones_resolved || t.topology_key != LABEL_ZONE)
+        })
         || spec.volumes.iter().flatten().any(|v| {
             v.ephemeral.is_some() || (!volumes_resolved && v.persistent_volume_claim.is_some())
         })
