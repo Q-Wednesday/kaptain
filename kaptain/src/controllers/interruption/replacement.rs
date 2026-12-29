@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::jiff::Timestamp;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_api::interruption::InterruptionNotice;
-use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 use kube::api::ListParams;
 use kube::runtime::controller::Action;

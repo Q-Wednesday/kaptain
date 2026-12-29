@@ -17,9 +17,9 @@ use std::sync::Arc;
 use http::{Method, StatusCode};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty, Retiring};
-use kaptain_api::v1alpha1::node_pool::PoolLifecycle;
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::core::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty, Retiring};
+use kaptain_api::core::v1alpha1::node_pool::PoolLifecycle;
 use serde_json::{Value, json};
 
 use super::super::protection::KEY as DO_NOT_DISRUPT;

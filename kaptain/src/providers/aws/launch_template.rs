@@ -35,10 +35,11 @@ use aws_sdk_ec2::types::{
 use aws_sdk_eks::operation::describe_cluster::DescribeClusterError;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use kaptain_api::v1alpha1::aws_node_template::{
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::node_template::{
     AMIFamily, AWSNodeTemplateStatus, BlockDeviceMapping,
 };
-use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::{Resource, ResourceExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};

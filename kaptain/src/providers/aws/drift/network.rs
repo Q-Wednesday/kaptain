@@ -16,8 +16,9 @@
 
 use std::collections::BTreeSet;
 
-use kaptain_api::v1alpha1::aws_node_template::{SecurityGroup, Subnet};
-use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::node_template::{SecurityGroup, Subnet};
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
 use crate::providers::aws::instance::{SECURITY_GROUP_IDS, SUBNET_ID};

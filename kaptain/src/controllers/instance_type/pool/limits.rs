@@ -17,7 +17,7 @@
 use bigdecimal::{BigDecimal, ToPrimitive};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_quantity::Quantity as ParsedQuantity;
-use kaptain_api::v1alpha1::node_pool::PoolLimits;
+use kaptain_api::core::v1alpha1::node_pool::PoolLimits;
 
 use super::PoolError;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, ResourceList, units};

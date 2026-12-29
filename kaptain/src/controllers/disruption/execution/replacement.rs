@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
 
 use super::super::budget::{self, Batch};

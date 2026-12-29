@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodePool;
+use kaptain_api::core::v1alpha1::NodePool;
 use kube::ResourceExt;
 
 use super::super::budget::Batch;

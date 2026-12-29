@@ -15,7 +15,7 @@
 use k8s_openapi::api::apps::v1::DaemonSetSpec;
 use k8s_openapi::api::core::v1::{PodSpec, PodTemplateSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kaptain_api::v1alpha1::node_pool::{PoolLimits, RequirementOperator};
+use kaptain_api::core::v1alpha1::node_pool::{PoolLimits, RequirementOperator};
 
 use super::*;
 use crate::labels::{ARCH_AMD64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_TYPE};

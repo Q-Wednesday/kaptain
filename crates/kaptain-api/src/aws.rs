@@ -12,13 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod aws_commitment;
-pub mod aws_node_template;
-pub mod common;
-pub mod node_instance;
-pub mod node_pool;
+//! AWS-specific Kubernetes resource definitions.
 
-pub use aws_commitment::{AWSCommitment, AWSCommitmentSpec};
-pub use aws_node_template::{AWSNodeTemplate, AWSNodeTemplateSpec};
-pub use node_instance::{NodeInstance, NodeInstanceSpec};
-pub use node_pool::{NodePool, NodePoolSpec};
+pub mod v1alpha1;

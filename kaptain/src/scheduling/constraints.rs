@@ -21,7 +21,7 @@ use bit_set::BitSet;
 use k8s_openapi::api::core::v1::{
     Node, NodeSelector, NodeSelectorTerm, PodSpec, Taint, TopologySpreadConstraint,
 };
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
 use super::{Eligibility, OfferingIndex, PoolView, needs_hostname};

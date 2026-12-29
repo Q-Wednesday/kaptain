@@ -16,7 +16,7 @@
 
 pub(super) mod aws;
 
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::Api;
 use kube::api::ListParams;
 

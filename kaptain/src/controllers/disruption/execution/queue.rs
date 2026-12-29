@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use kaptain_api::v1alpha1::NodePool;
+use kaptain_api::core::v1alpha1::NodePool;
 use kube::ResourceExt;
 
 use super::super::candidate::Selection;

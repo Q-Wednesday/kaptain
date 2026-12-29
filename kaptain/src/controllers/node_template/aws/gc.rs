@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
 use kube::ResourceExt;
 use kube::runtime::reflector::Store;
 

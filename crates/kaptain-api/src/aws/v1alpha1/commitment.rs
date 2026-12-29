@@ -17,7 +17,7 @@ use kube::{CustomResource, KubeSchema};
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
-use super::common::ResourceStatus;
+use crate::core::v1alpha1::common::ResourceStatus;
 
 /// Exactly one AWS commitment variant with a shared expiration time.
 #[derive(Clone, CustomResource, Debug, Deserialize, KubeSchema, Serialize)]

@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use http::{Method, StatusCode};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
-use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::client::Body;
 use serde_json::{Value, json};
 

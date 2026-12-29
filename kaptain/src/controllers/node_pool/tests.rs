@@ -14,7 +14,7 @@
 
 use futures_util::{FutureExt, StreamExt, stream};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
-use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
 use kube::runtime::{
     WatchStreamExt, reflector,
     watcher::{self, Event},

@@ -22,7 +22,8 @@ mod tests;
 
 use std::collections::HashMap;
 
-use kaptain_api::v1alpha1::{AWSNodeTemplate, NodeInstance};
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 use serde::Deserialize;
 use serde_json::value::RawValue;

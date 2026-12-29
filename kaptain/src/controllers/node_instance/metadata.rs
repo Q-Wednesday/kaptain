@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use futures_util::FutureExt;
 use k8s_openapi::api::core::v1::{Node, Taint};
-use kaptain_api::v1alpha1::node_pool::NodeProperties;
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::core::v1alpha1::node_pool::NodeProperties;
+use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
 use kube::runtime::reflector::ObjectRef;
 use serde::Deserialize;

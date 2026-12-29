@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use http::StatusCode;
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::api::PostParams;
 use kube::runtime::reflector::{ObjectRef, Store};
 use kube::{Api, ResourceExt};

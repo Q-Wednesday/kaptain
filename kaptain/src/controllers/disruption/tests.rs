@@ -16,9 +16,9 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 
 use http::{Method, StatusCode};
-use kaptain_api::v1alpha1::AWSNodeTemplate;
-use kaptain_api::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty, Retiring};
-use kaptain_api::v1alpha1::node_pool::{DisruptionReason, DisruptionRuleReason};
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
+use kaptain_api::core::v1alpha1::node_pool::DisruptionReason::{Drifted, Empty, Retiring};
+use kaptain_api::core::v1alpha1::node_pool::{DisruptionReason, DisruptionRuleReason};
 use kube::client::Body;
 use kube::runtime::reflector;
 use kube::runtime::watcher::Event;

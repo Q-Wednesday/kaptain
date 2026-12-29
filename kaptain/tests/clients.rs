@@ -18,7 +18,7 @@ use std::error::Error;
 use std::time::Duration;
 
 use kaptain::AWSProvider;
-use kaptain_api::v1alpha1::AWSNodeTemplate;
+use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
 
 #[tokio::test]
 #[ignore = "requires AWS credentials with EC2, public SSM parameter, and IAM read permissions"]

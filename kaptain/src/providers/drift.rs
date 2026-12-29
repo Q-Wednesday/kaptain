@@ -14,7 +14,7 @@
 
 //! Cloud-specific checks for a running NodeInstance.
 
-use kaptain_api::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::NodeInstance;
 
 use super::instance::InstanceProvider;
 

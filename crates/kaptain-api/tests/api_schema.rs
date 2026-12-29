@@ -21,9 +21,11 @@ use schemars::JsonSchema;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use kaptain_api::v1alpha1::{
-    AWSCommitment, AWSCommitmentSpec, AWSNodeTemplate, AWSNodeTemplateSpec, NodeInstance,
-    NodeInstanceSpec, NodePool, NodePoolSpec,
+use kaptain_api::aws::v1alpha1::{
+    AWSCommitment, AWSCommitmentSpec, AWSNodeTemplate, AWSNodeTemplateSpec,
+};
+use kaptain_api::core::v1alpha1::{
+    NodeInstance, NodeInstanceSpec, NodePool, NodePoolSpec,
     common::{Requirement, RequirementOperator, ResourceRef},
     node_instance::{NodeInstanceStatus, PowerState},
 };

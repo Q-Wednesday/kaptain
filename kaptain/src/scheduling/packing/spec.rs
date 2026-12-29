@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bit_set::BitSet;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kaptain_api::v1alpha1::NodeInstanceSpec;
-use kaptain_api::v1alpha1::node_pool::{Requirement, RequirementOperator};
+use kaptain_api::core::v1alpha1::NodeInstanceSpec;
+use kaptain_api::core::v1alpha1::node_pool::{Requirement, RequirementOperator};
 
 use super::{Options, PlannedNode};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_ZONE};

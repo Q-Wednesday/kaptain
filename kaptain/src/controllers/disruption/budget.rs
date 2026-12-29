@@ -21,8 +21,8 @@ use chrono_tz::Tz;
 use croner::Cron;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::NodePool;
-use kaptain_api::v1alpha1::node_pool::{DisruptionReason, DisruptionRecord, DisruptionRule};
+use kaptain_api::core::v1alpha1::NodePool;
+use kaptain_api::core::v1alpha1::node_pool::{DisruptionReason, DisruptionRecord, DisruptionRule};
 use kube::ResourceExt;
 use thiserror::Error;
 

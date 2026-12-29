@@ -16,8 +16,8 @@
 
 use std::sync::Arc;
 
-use kaptain_api::v1alpha1::NodePool;
-use kaptain_api::v1alpha1::node_pool::DisruptionReason;
+use kaptain_api::core::v1alpha1::NodePool;
+use kaptain_api::core::v1alpha1::node_pool::DisruptionReason;
 
 use super::super::candidate::ByPool;
 use super::super::planner::{Plan, Plans};

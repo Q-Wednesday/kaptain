@@ -17,8 +17,8 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 
-use kaptain_api::v1alpha1::NodeInstance;
-use kaptain_api::v1alpha1::node_instance::PowerState;
+use kaptain_api::core::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::node_instance::PowerState;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 

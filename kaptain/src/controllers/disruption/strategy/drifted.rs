@@ -15,7 +15,7 @@
 //! Identify drifted instances and recheck drift against the current template.
 
 use k8s_openapi::api::core::v1::Node;
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::{Api, Resource};
 
 use crate::controllers::conditions::{READY, STATUS_TRUE, condition_status, has_condition};

@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 
 use k8s_openapi::api::core::v1::Node;
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::api::PostParams;
 use kube::{Api, ResourceExt};
 use serde::Serialize;

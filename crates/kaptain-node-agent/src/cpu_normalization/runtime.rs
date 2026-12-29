@@ -22,8 +22,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Node;
+use kaptain_api::core::v1alpha1::common::LABEL_REGISTERED;
 use kaptain_api::cpu::{CPU_NORMALIZATION_RATIO, CpuRatio};
-use kaptain_api::v1alpha1::common::LABEL_REGISTERED;
 use kube::{Api, ResourceExt};
 use prost::Message;
 use tokio::net::UnixStream;

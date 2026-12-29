@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
-use kaptain_api::v1alpha1::NodePool;
+use kaptain_api::core::v1alpha1::NodePool;
 use kube::runtime::reflector;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;

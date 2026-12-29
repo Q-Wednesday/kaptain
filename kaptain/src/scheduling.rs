@@ -22,7 +22,7 @@ mod packing;
 mod placement;
 
 use k8s_openapi::api::core::v1::{PodAffinityTerm, PodSpec, TopologySpreadConstraint};
-use kaptain_api::v1alpha1::NodePool;
+use kaptain_api::core::v1alpha1::NodePool;
 use tokio::sync::OnceCell;
 
 pub(crate) use self::batch::BatchMatches;

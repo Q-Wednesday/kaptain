@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use aws_sdk_ec2::error::SdkError;
 use aws_sdk_ec2::operation::describe_security_groups::DescribeSecurityGroupsError;
 use aws_sdk_ec2::types::Filter;
-use kaptain_api::v1alpha1::aws_node_template::{SecurityGroup, SecurityGroupSelectorTerm};
+use kaptain_api::aws::v1alpha1::node_template::{SecurityGroup, SecurityGroupSelectorTerm};
 use thiserror::Error;
 
 use super::{AWSProvider, add_tag_filters, filter, sdk_error_message};

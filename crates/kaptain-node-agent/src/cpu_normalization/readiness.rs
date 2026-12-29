@@ -18,11 +18,11 @@ use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::jiff::Timestamp;
+use kaptain_api::core::v1alpha1::common::{LABEL_REGISTERED, NO_EXECUTE, TAINT_UNREGISTERED};
 use kaptain_api::cpu::{
     CPU_NORMALIZATION_RATIO, CPU_NORMALIZATION_READY, CPU_NORMALIZATION_READY_TTL_SECONDS,
     CpuNormalizationReadiness,
 };
-use kaptain_api::v1alpha1::common::{LABEL_REGISTERED, NO_EXECUTE, TAINT_UNREGISTERED};
 use kube::api::PostParams;
 use kube::{Api, ResourceExt};
 use tokio::sync::oneshot;

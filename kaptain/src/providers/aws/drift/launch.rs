@@ -14,8 +14,8 @@
 
 //! Compare launch-only settings with the current template.
 
-use kaptain_api::v1alpha1::AWSNodeTemplateSpec;
-use kaptain_api::v1alpha1::aws_node_template::{
+use kaptain_api::aws::v1alpha1::AWSNodeTemplateSpec;
+use kaptain_api::aws::v1alpha1::node_template::{
     BlockDeviceMapping, KubeletConfiguration, VolumeType,
 };
 

@@ -15,8 +15,8 @@
 //! Lifetime of a Pod reservation shared by provisioning and instance reconciliation.
 
 use k8s_openapi::jiff::Timestamp;
-use kaptain_api::v1alpha1::node_instance::PowerState;
-use kaptain_api::v1alpha1::{NodeInstance, NodePool};
+use kaptain_api::core::v1alpha1::node_instance::PowerState;
+use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
 use kube::runtime::reflector::Store;
 
