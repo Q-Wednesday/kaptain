@@ -17,9 +17,27 @@
 use std::str::FromStr;
 
 use bigdecimal::BigDecimal;
+use serde::{Deserialize, Serialize};
 
 pub const CPU_NORMALIZATION_RATIO: &str = "kaptain.sh/cpu-normalization-ratio";
 pub const ORIGINAL_CPU: &str = "kaptain.sh/original-allocatable-cpu";
+pub const CPU_NORMALIZATION_READY: &str = "kaptain.sh/cpu-normalization-ready";
+pub const CPU_NORMALIZATION_READY_TTL_SECONDS: u64 = 30;
+
+/// Short-lived Node annotation for the first release of the bootstrap taint.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CpuNormalizationReadiness {
+    #[serde(rename = "nodeUID")]
+    pub node_uid: String,
+    pub pod_name: String,
+    #[serde(rename = "podUID")]
+    pub pod_uid: String,
+    pub baseline: String,
+    pub ratio: String,
+    /// Unix seconds at the last report from the synchronized NRI session.
+    pub reported_at: i64,
+}
 
 const MAX_RATIO_BYTES: usize = 64;
 

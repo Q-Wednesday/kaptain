@@ -139,3 +139,48 @@ async fn session_routes_only_container_events_and_replies_on_the_callers_stream(
     .await
     .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn readiness_waits_for_the_final_sync_reply_and_never_blocks_events() {
+    for finish in [false, true] {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let ready = std::cell::Cell::new(false);
+        let agent = serve_with_sync(
+            socket,
+            |_, _| Ok(vec![1]),
+            |stopped| async {
+                ready.set(true);
+                stopped.await.unwrap();
+            },
+        );
+        let runtime = async {
+            read_rpc(&mut peer, 2, 1, 1).await;
+            fragment(&mut peer, 2, &[0, 0, 0, 0, 0, 0, 0, 1, 2, 0]).await;
+            fragment(&mut peer, 1, &call(1, "Configure", &[])).await;
+            read_rpc(&mut peer, 1, 1, 2).await;
+            assert!(!ready.get());
+            fragment(&mut peer, 1, &call(3, "Synchronize", &[24, 1])).await;
+            read_rpc(&mut peer, 1, 3, 2).await;
+            assert!(!ready.get());
+            if !finish {
+                tokio::time::advance(HANDSHAKE).await;
+                return;
+            }
+            fragment(&mut peer, 1, &call(5, "Synchronize", &[])).await;
+            read_rpc(&mut peer, 1, 5, 2).await;
+            assert!(ready.get());
+            fragment(&mut peer, 1, &call(7, "CreateContainer", &[])).await;
+            let response = read_rpc(&mut peer, 1, 7, 2).await;
+            assert_eq!(Response::decode(&*response).unwrap().payload, [1]);
+            fragment(&mut peer, 1, &call(9, "Shutdown", &[])).await;
+            read_rpc(&mut peer, 1, 9, 2).await;
+        };
+        let (result, ()) = tokio::join!(agent, runtime);
+        if finish {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+            assert!(!ready.get());
+        }
+    }
+}

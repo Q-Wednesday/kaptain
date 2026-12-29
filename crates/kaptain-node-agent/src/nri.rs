@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use prost::Message;
 use tokio::net::UnixStream;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use self::transport::{Connection, Incoming};
@@ -55,7 +56,55 @@ pub async fn serve(
     socket: UnixStream,
     handle: impl Fn(ContainerEvent, &[u8]) -> Result<Vec<u8>, &'static str>,
 ) -> io::Result<()> {
+    serve_with_sync(socket, handle, |_| async {}).await
+}
+
+/// Poll the supplied future only after acknowledging the last snapshot chunk.
+pub(crate) async fn serve_with_sync<F: Future<Output = ()>>(
+    socket: UnixStream,
+    handle: impl Fn(ContainerEvent, &[u8]) -> Result<Vec<u8>, &'static str>,
+    synchronized: impl FnOnce(oneshot::Receiver<()>) -> F,
+) -> io::Result<()> {
     let mut conn = subscribe(socket).await?;
+    timeout(HANDSHAKE, synchronize(&mut conn)).await??;
+    let requests = dispatch(conn, handle);
+    let (stop, stopped) = oneshot::channel();
+    let task = synchronized(stopped);
+    tokio::pin!(requests, task);
+    tokio::select! {
+        biased;
+        result = &mut requests => {
+            // Cancelling a PUT does not cancel its commit on the API server.
+            // Let the reporter finish its outstanding write before withdrawal.
+            let _ = stop.send(());
+            task.await;
+            result
+        }
+        () = &mut task => requests.await,
+    }
+}
+
+async fn synchronize(conn: &mut Connection) -> io::Result<()> {
+    loop {
+        let Incoming::Call(id, req) = conn.next().await? else {
+            return Err(io::Error::other("unexpected NRI registration response"));
+        };
+        if req.service != PLUGIN_SERVICE || req.method != METHOD_SYNCHRONIZE {
+            return Err(io::Error::other("expected NRI synchronization"));
+        }
+        let sync = SynchronizeRequest::decode(req.payload)?;
+        let reply = SynchronizeResponse { more: sync.more };
+        conn.reply(id, Ok(reply.encode_to_vec())).await?;
+        if !sync.more {
+            return Ok(());
+        }
+    }
+}
+
+async fn dispatch(
+    mut conn: Connection,
+    handle: impl Fn(ContainerEvent, &[u8]) -> Result<Vec<u8>, &'static str>,
+) -> io::Result<()> {
     loop {
         let Incoming::Call(id, request) = conn.next().await? else {
             return Err(io::Error::other("duplicate NRI registration response"));
@@ -68,10 +117,6 @@ pub async fn serve(
         let result = match request.method.as_str() {
             METHOD_CREATE_CONTAINER => handle(ContainerEvent::Create, payload),
             METHOD_UPDATE_CONTAINER => handle(ContainerEvent::Update, payload),
-            // Acknowledge each snapshot chunk without replaying container events.
-            METHOD_SYNCHRONIZE => SynchronizeRequest::decode(payload)
-                .map(|sync| SynchronizeResponse { more: sync.more }.encode_to_vec())
-                .map_err(|_| "invalid NRI sync"),
             METHOD_SHUTDOWN => return conn.reply(id, Ok(Vec::new())).await,
             _ => Err("unexpected NRI method"),
         };

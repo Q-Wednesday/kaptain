@@ -131,7 +131,13 @@ async fn only_connects_for_the_registered_local_node_with_a_valid_ratio() {
             }),
             "default",
         ));
-        let result = session(&nodes, "worker", Path::new("/dev/null/nri.sock")).await;
+        let result = session(
+            &nodes,
+            "worker",
+            Path::new("/dev/null/nri.sock"),
+            "m5.large",
+        )
+        .await;
         if connect {
             assert!(result.unwrap_err().is::<io::Error>());
         } else if value == Some("0") {

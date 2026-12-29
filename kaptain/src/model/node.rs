@@ -17,14 +17,13 @@
 use k8s_openapi::api::core::v1::{Node, Taint};
 pub(crate) use kaptain_api::cpu::CPU_NORMALIZATION_RATIO;
 use kaptain_api::interruption::INTERRUPTION_ANNOTATION;
-pub(crate) use kaptain_api::v1alpha1::common::{NO_EXECUTE, NO_SCHEDULE};
+pub(crate) use kaptain_api::v1alpha1::common::{NO_EXECUTE, NO_SCHEDULE, TAINT_UNREGISTERED};
 use kube::ResourceExt;
 
 pub(crate) const TAINT_NOT_READY: &str = "node.kubernetes.io/not-ready";
 pub(crate) const TAINT_UNREACHABLE: &str = "node.kubernetes.io/unreachable";
 pub(crate) const TAINT_UNINITIALIZED: &str = "node.cloudprovider.kubernetes.io/uninitialized";
 pub(crate) const TAINT_UNSCHEDULABLE: &str = "node.kubernetes.io/unschedulable";
-pub(crate) const TAINT_UNREGISTERED: &str = "kaptain.sh/unregistered";
 const TAINT_DISRUPTING: &str = "kaptain.sh/disrupting";
 const TAINT_RETIRING: &str = "kaptain.sh/retiring";
 

@@ -57,7 +57,15 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error>> {
 
     let nodes: Api<Node> = Api::all(kube::Client::try_default().await?);
     #[cfg(unix)]
-    let cpu = cpu_normalization::run(&nodes, &node_name, &args.nri_socket);
+    let cpu = cpu_normalization::run_with_readiness(
+        &nodes,
+        &node_name,
+        &args.nri_socket,
+        config
+            .cpu_normalization_baseline
+            .as_deref()
+            .unwrap_or_default(),
+    );
     #[cfg(not(unix))]
     let cpu = std::future::pending::<()>();
     tokio::select! {
