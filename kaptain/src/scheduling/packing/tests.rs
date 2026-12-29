@@ -80,7 +80,10 @@ fn pod(cpu: i64, extra: &str) -> Pod {
 }
 
 fn demand(pod: &Pod) -> (&Pod, Demand<'_>) {
-    (pod, Demand::from_pod(pod.spec.as_ref().unwrap()).unwrap())
+    (
+        pod,
+        Demand::from_pod(pod.spec.as_ref().unwrap(), None).unwrap(),
+    )
 }
 
 fn daemon(selector: &str) -> DaemonSet {

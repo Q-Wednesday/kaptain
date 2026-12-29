@@ -28,9 +28,7 @@ use crate::model::instance_type::HourlyPrice;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, Requests};
 use crate::scheduling::batch::offering_fit;
 use crate::scheduling::placement::PodScope;
-use crate::scheduling::{
-    AntiAffinity, BatchMatches, Demand, Eligibility, PoolView, needs_cluster_state,
-};
+use crate::scheduling::{AntiAffinity, BatchMatches, Demand, Eligibility, PoolView};
 
 #[derive(Clone)]
 struct PoolChoice {
@@ -126,7 +124,7 @@ impl<'a> BatchMatches<'a> {
 
         for (pod_idx, (pod, demand)) in pods.iter().enumerate() {
             tokio::task::consume_budget().await;
-            let spec = pod.spec.as_ref().filter(|s| !needs_cluster_state(s))?;
+            let spec = pod.spec.as_ref().filter(|spec| !demand.deferred(spec))?;
             let cacheable = !demand.constraints.needs_identity(spec);
             let scope = anti_affinity.scope(pod);
             if cacheable && let Some(&cached) = by_key.get(&(demand, scope.clone())) {

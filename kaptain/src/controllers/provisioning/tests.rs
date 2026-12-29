@@ -32,6 +32,7 @@ use tokio::sync::{Mutex, OnceCell, mpsc};
 use tokio::time::{Instant, interval};
 
 use super::submission::{Pending, acknowledge, build, current_nominations};
+use super::volume::VolumeStores;
 use super::{
     Activity, CandidateResolver, InstanceCatalog, Provisioner, ReplacementWriter, Scheduler,
     Simulator, Writer, batcher, capacity, pod, selection,
@@ -69,6 +70,7 @@ pub(in crate::controllers) fn test_simulator<C: InstanceCatalog>(
             instances,
             activity,
             daemon_sets: synced([]),
+            volumes: VolumeStores::default(),
             writer: Mutex::new(Writer::new(api)),
         }),
     }
@@ -473,6 +475,7 @@ async fn submission_retries_stale_preparation_and_rechecks_quota_between_windows
         cpu_baseline: Some("m5.large".into()),
         pods,
         daemon_sets: watched([]).0,
+        volumes: VolumeStores::default(),
         pools: SharedStore::track(pool_store).0,
         instances,
         nodes,
@@ -535,6 +538,7 @@ fn test_provisioner(
         instances: synced([]),
         pools,
         daemon_sets: synced([]),
+        volumes: VolumeStores::default(),
         activity: Activity::default(),
         writer: Mutex::new(Writer::new(Api::all(Client::new(service, "default")))),
     }

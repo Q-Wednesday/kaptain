@@ -19,14 +19,14 @@ mod anti_affinity;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::{Node, Pod, PodSpec};
+use k8s_openapi::api::core::v1::{Node, NodeSelector, Pod, PodSpec};
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
 pub(crate) use self::anti_affinity::AntiAffinity;
 pub(super) use self::anti_affinity::PodScope;
-use super::constraints::PodConstraints;
-use super::{CHECKS_PER_YIELD, Eligibility, needs_workload_state};
+use super::constraints::{PodConstraints, matches_volumes};
+use super::{CHECKS_PER_YIELD, Eligibility, needs_hostname, needs_workload_state};
 use crate::model::resources::{Allocatable, Requests, ResourceError};
 
 #[derive(Default)]
@@ -47,30 +47,48 @@ enum Target<'a> {
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct Demand<'a> {
     pub(super) constraints: PodConstraints<'a>,
+    unresolved: bool,
     pub(super) requests: Requests<'a>,
 }
 
 impl<'a> Demand<'a> {
-    pub(super) fn from_pod(spec: &'a PodSpec) -> Result<Self, ResourceError> {
+    pub(super) fn from_pod(
+        spec: &'a PodSpec,
+        volumes: Option<&'a [NodeSelector]>,
+    ) -> Result<Self, ResourceError> {
+        let mut constraints = PodConstraints::new(spec);
+        if let Some(selectors) = volumes {
+            constraints.require_volumes(selectors);
+        }
         Ok(Self {
             requests: Requests::from_pod(spec)?,
-            constraints: PodConstraints::new(spec),
+            constraints,
+            unresolved: needs_workload_state(spec, volumes.is_some()),
         })
+    }
+
+    // A registered node can satisfy a hostname selector, a new offering cannot.
+    pub(super) fn deferred(&self, spec: &PodSpec) -> bool {
+        self.unresolved || needs_hostname(spec)
     }
 }
 
 impl<'a> Placement<'a> {
-    fn prepare(&mut self, pod: &'a Pod) -> Option<(&'a PodSpec, Demand<'a>)> {
-        let Some(spec) = pod
-            .spec
-            .as_ref()
-            .filter(|s| !needs_workload_state(s) && !uses_host_ports(s))
-        else {
+    fn prepare(
+        &mut self,
+        pod: &'a Pod,
+        volumes: Option<&'a [NodeSelector]>,
+    ) -> Option<(&'a PodSpec, Demand<'a>)> {
+        let Some(spec) = pod.spec.as_ref().filter(|s| !uses_host_ports(s)) else {
             self.deferred += 1;
             return None;
         };
-        match Demand::from_pod(spec) {
-            Ok(demand) => Some((spec, demand)),
+        match Demand::from_pod(spec, volumes) {
+            Ok(demand) if !demand.unresolved => Some((spec, demand)),
+            Ok(_) => {
+                self.deferred += 1;
+                None
+            }
             Err(error) => {
                 self.invalid_requests += 1;
                 if self.invalid_requests == 1 {
@@ -109,7 +127,7 @@ impl<'a> CursorCache<'a> {
 
 /// The capacity snapshot has already excluded unhealthy or unavailable machines.
 pub(crate) async fn place<'a>(
-    pods: &[&'a Pod],
+    pods: impl ExactSizeIterator<Item = (&'a Pod, Option<&'a [NodeSelector]>)>,
     nodes: &[Arc<Node>],
     instances: &[Arc<NodeInstance>],
     ready: &mut HashMap<String, Allocatable>,
@@ -118,7 +136,7 @@ pub(crate) async fn place<'a>(
     budget: usize,
 ) -> Placement<'a> {
     let mut result = Placement::default();
-    if pods.is_empty() {
+    if pods.len() == 0 {
         return result;
     }
     let targets = ordered_targets(nodes, instances, ready, in_flight);
@@ -126,12 +144,15 @@ pub(crate) async fn place<'a>(
         positions: HashMap::new(),
         budget,
     };
-    for &pod in pods {
+    for (pod, volumes) in pods {
         tokio::task::consume_budget().await;
-        let Some((spec, demand)) = result.prepare(pod) else {
+        let Some((spec, demand)) = result.prepare(pod, volumes) else {
             continue;
         };
-        let reusable = !demand.constraints.needs_identity(spec);
+        let volumes = volumes.unwrap_or_default();
+        // Ready nodes must match the original CSI labels. The offering cache
+        // folds driver aliases into the zone label, so its key is insufficient here.
+        let reusable = volumes.is_empty() && !demand.constraints.needs_identity(spec);
         let key = (demand, anti_affinity.scope(pod));
         let start = if reusable {
             cursors.positions.get(&key).copied().unwrap_or(0)
@@ -149,7 +170,7 @@ pub(crate) async fn place<'a>(
                 Target::InFlight(_) => in_flight.get_mut(name),
             };
             let Some(free) = free else { continue };
-            match host.place(pod, spec, &key.0, free, anti_affinity) {
+            match host.place(pod, spec, volumes, &key.0, free, anti_affinity) {
                 Eligibility::Rejected => continue,
                 Eligibility::Deferred => uncertain = true,
                 Eligibility::Matched => {
@@ -207,6 +228,7 @@ impl Target<'_> {
         &self,
         pod: &Pod,
         spec: &PodSpec,
+        volumes: &[NodeSelector],
         demand: &Demand<'_>,
         free: &mut Allocatable,
         anti_affinity: &AntiAffinity,
@@ -215,7 +237,10 @@ impl Target<'_> {
             return Eligibility::Rejected;
         }
         let state = match self {
-            Self::Ready(node) if demand.constraints.matches_node(spec, node) => {
+            Self::Ready(node)
+                if demand.constraints.matches_node(spec, node)
+                    && matches_volumes(volumes, node) =>
+            {
                 anti_affinity.check(pod, node.labels(), false)
             }
             Self::InFlight(instance) if demand.constraints.matches_instance(spec, instance) => {

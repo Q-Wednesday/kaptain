@@ -32,6 +32,7 @@ pub(super) use self::quota::{
     PLANNED_CAPACITY, ReservationCache, charge, pool_usage, same_node_usage,
 };
 use super::selection::{PlacementMode, Selection};
+use super::volume::Workload;
 use super::{MATCH_CACHE_BYTES, pod};
 use crate::controllers::conditions::{FAILED, READY, has_condition, ready_status};
 use crate::controllers::instance_type::PoolResources;
@@ -150,12 +151,12 @@ impl Capacity {
 
     pub(super) async fn place<'a>(
         &mut self,
-        pods: &[&'a Pod],
+        workloads: &'a [Workload<'a>],
         nodes: &[Arc<Node>],
         instances: &[Arc<NodeInstance>],
     ) -> Placement<'a> {
         place(
-            pods,
+            workloads.iter().map(|w| (w.pod, w.selectors.as_deref())),
             nodes,
             instances,
             &mut self.nodes,

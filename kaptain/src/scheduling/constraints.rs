@@ -15,20 +15,24 @@
 //! Normalize static constraints once for both cache lookup and candidate matching.
 
 use std::borrow::Cow;
+use std::convert::identity;
 
 use bit_set::BitSet;
-use k8s_openapi::api::core::v1::{Node, NodeSelectorTerm, PodSpec, Taint};
+use k8s_openapi::api::core::v1::{Node, NodeSelector, NodeSelectorTerm, PodSpec, Taint};
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
 use super::{Eligibility, OfferingIndex, PoolView, needs_hostname};
-use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_ZONE};
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_REGION, LABEL_ZONE};
 use crate::model::node::{
     NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREACHABLE, TAINT_UNSCHEDULABLE,
 };
 use crate::model::requirements::{self, EXISTS, IN, NOT_IN, matches_selector};
 
 const NODE_NAME_FIELD: &str = "metadata.name";
+const EBS_ZONE: &str = "topology.ebs.csi.aws.com/zone";
+const LEGACY_ZONE: &str = "failure-domain.beta.kubernetes.io/zone";
+const LEGACY_REGION: &str = "failure-domain.beta.kubernetes.io/region";
 const EQUAL: &str = "Equal";
 
 const TAINT_DISK_PRESSURE: &str = "node.kubernetes.io/disk-pressure";
@@ -44,7 +48,8 @@ pub(super) enum MatchResult {
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(super) struct PodConstraints<'a> {
     selector: Vec<(&'a str, &'a str)>,
-    required: Option<Vec<Term<'a>>>,
+    // AND across Pod and volume selectors, OR within each selector.
+    required: Vec<Vec<Term<'a>>>,
     tolerations: Vec<Toleration<'a>>,
 }
 
@@ -73,7 +78,9 @@ impl<'a> PodConstraints<'a> {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let required = required_terms(spec)
-            .map(|terms| sorted_unique(terms.iter().filter_map(Term::from_selector)));
+            .into_iter()
+            .map(|terms| selector_terms(terms, identity))
+            .collect();
         let tolerations = sorted_unique(spec.tolerations.iter().flatten().filter_map(|t| {
             let effect = t.effect.as_deref().unwrap_or_default();
             if !matches!(effect, "" | NO_SCHEDULE | NO_EXECUTE) {
@@ -94,6 +101,13 @@ impl<'a> PodConstraints<'a> {
             selector,
             required,
             tolerations,
+        }
+    }
+
+    pub(super) fn require_volumes(&mut self, selectors: &'a [NodeSelector]) {
+        for selector in selectors {
+            self.required
+                .push(selector_terms(&selector.node_selector_terms, volume_label));
         }
     }
 
@@ -125,15 +139,18 @@ impl<'a> PodConstraints<'a> {
     }
 
     pub(super) fn unrestricted(&self) -> bool {
-        self.selector.is_empty() && self.required.is_none()
+        self.selector.is_empty() && self.required.is_empty()
     }
 
     // A single conjunction applies independently to each dimension. OR branches
     // can bind a zone to a machine label even if every current offering matches.
     pub(super) fn couples_zones(&self) -> bool {
-        self.required.as_ref().is_some_and(|terms| {
+        self.required.iter().any(|terms| {
             terms.iter().any(|term| term.deferred)
-                || (terms.len() > 1 && couples_type_and_zone(self.affinity_keys()))
+                || (terms.len() > 1
+                    && couples_type_and_zone(
+                        terms.iter().flat_map(|t| t.expressions.iter().map(|e| e.0)),
+                    ))
         })
     }
 
@@ -182,7 +199,7 @@ impl<'a> PodConstraints<'a> {
         remaining
             .selector
             .retain(|(key, _)| view.pool_label(key).is_none());
-        if let Some(terms) = &mut remaining.required {
+        for terms in &mut remaining.required {
             terms.retain_mut(|term| term.restrict_pool(view));
             if terms.is_empty() {
                 return None;
@@ -192,20 +209,22 @@ impl<'a> PodConstraints<'a> {
                 .iter()
                 .any(|t| !t.deferred && t.expressions.is_empty())
             {
-                remaining.required = None;
+                terms.clear();
             }
         }
+        remaining.required.retain(|terms| !terms.is_empty());
         Some(Cow::Owned(remaining))
     }
 
     /// An exact type in a mandatory conjunction can drive the entire scan. A single
     /// alternative in an OR cannot restrict the other branches.
     pub(super) fn shortest_list<'b>(&self, index: &'b OfferingIndex) -> Option<&'b [usize]> {
-        let expressions = match self.required.as_deref() {
-            Some([term]) => term.expressions.as_slice(),
-            _ => &[],
-        };
-        let equalities = expressions.iter().filter_map(|(key, op, values)| {
+        let expressions = self
+            .required
+            .iter()
+            .filter(|terms| terms.len() == 1)
+            .flat_map(|terms| &terms[0].expressions);
+        let equalities = expressions.filter_map(|(key, op, values)| {
             let (IN, [value]) = (*op, values.as_slice()) else {
                 return None;
             };
@@ -230,7 +249,7 @@ impl<'a> PodConstraints<'a> {
                 return MatchResult::Exact(base);
             }
         }
-        if let Some(terms) = &self.required {
+        for terms in &self.required {
             let mut union = BitSet::with_capacity(count);
             for term in terms {
                 let mut branch = base.clone();
@@ -247,6 +266,9 @@ impl<'a> PodConstraints<'a> {
                 }
             }
             base = union;
+            if base.is_empty() {
+                break;
+            }
         }
         if exact {
             MatchResult::Exact(base)
@@ -301,7 +323,7 @@ impl<'a> PodConstraints<'a> {
         self.selector
             .iter()
             .all(|&(key, value)| guaranteed(key, IN, &[value]))
-            && self.required.as_ref().is_none_or(|terms| {
+            && self.required.iter().all(|terms| {
                 terms.iter().any(|term| {
                     !term.deferred
                         && term
@@ -338,25 +360,28 @@ impl<'a> PodConstraints<'a> {
         {
             return Eligibility::Rejected;
         }
-        let Some(terms) = &self.required else {
-            return Eligibility::Matched;
-        };
-        let mut best = Eligibility::Rejected;
-        for term in terms {
-            if !term
-                .expressions
-                .iter()
-                .all(|(key, op, values)| requirements::matches(op, values, label(key)))
-            {
-                continue;
+        let mut state = Eligibility::Matched;
+        for terms in &self.required {
+            let mut best = Eligibility::Rejected;
+            for term in terms {
+                if term
+                    .expressions
+                    .iter()
+                    .all(|(key, op, values)| requirements::matches(op, values, label(key)))
+                {
+                    if !term.deferred {
+                        best = Eligibility::Matched;
+                        break;
+                    }
+                    best = Eligibility::Deferred;
+                }
             }
-            if term.deferred {
-                best = Eligibility::Deferred;
-            } else {
-                return Eligibility::Matched;
+            if best == Eligibility::Rejected {
+                return best;
             }
+            state = state.min(best);
         }
-        best
+        state
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
@@ -364,7 +389,8 @@ impl<'a> PodConstraints<'a> {
             items.capacity() * size_of::<T>()
         }
         let mut total = bytes(&self.selector) + bytes(&self.tolerations);
-        if let Some(terms) = &self.required {
+        total += bytes(&self.required);
+        for terms in &self.required {
             total += bytes(terms);
             for term in terms {
                 total += bytes(&term.expressions);
@@ -389,6 +415,35 @@ fn required_terms(spec: &PodSpec) -> Option<&[NodeSelectorTerm]> {
         .required_during_scheduling_ignored_during_execution
         .as_ref()?;
     Some(&required.node_selector_terms)
+}
+
+// New nodes use catalog labels. Ready nodes must match the original volume labels.
+fn volume_label(key: &str) -> &str {
+    match key {
+        EBS_ZONE | LEGACY_ZONE => LABEL_ZONE,
+        LEGACY_REGION => LABEL_REGION,
+        other => other,
+    }
+}
+
+fn selector_terms<'a>(
+    terms: &'a [NodeSelectorTerm],
+    label_key: impl Fn(&'a str) -> &'a str,
+) -> Vec<Term<'a>> {
+    sorted_unique(
+        terms
+            .iter()
+            .filter_map(|term| Term::from_selector(term, &label_key)),
+    )
+}
+
+pub(super) fn matches_volumes(selectors: &[NodeSelector], node: &Node) -> bool {
+    selectors.iter().all(|selector| {
+        selector
+            .node_selector_terms
+            .iter()
+            .any(|term| matches_term(term, node))
+    })
 }
 
 fn matches_term(term: &NodeSelectorTerm, node: &Node) -> bool {
@@ -417,7 +472,10 @@ impl<'a> Term<'a> {
         viable
     }
 
-    fn from_selector(term: &'a NodeSelectorTerm) -> Option<Self> {
+    fn from_selector(
+        term: &'a NodeSelectorTerm,
+        label_key: impl Fn(&'a str) -> &'a str,
+    ) -> Option<Self> {
         // Keep unknowns on their own OR branch. Their actual values are rechecked per pod.
         let mut deferred = term
             .match_fields
@@ -433,7 +491,7 @@ impl<'a> Term<'a> {
                 IN | NOT_IN => sorted_unique(values),
                 _ => values.collect(),
             };
-            Some((r.key.as_str(), r.operator.as_str(), values))
+            Some((label_key(&r.key), r.operator.as_str(), values))
         }));
         // An empty term cannot match. A term containing only unknowns is still viable.
         (deferred || !expressions.is_empty()).then_some(Self {

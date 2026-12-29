@@ -24,6 +24,7 @@ use kube::runtime::watcher::Event;
 
 use super::super::selection;
 use super::super::tests::{in_flight, job, unschedulable, worker};
+use super::super::volume::VolumeStores;
 use super::*;
 use crate::controllers::conditions::{STATUS_TRUE, set_ready};
 use crate::controllers::tests::synced;
@@ -376,7 +377,8 @@ spec:
     let selection = selection::select(&pods, &[], &pools, vec![], now);
     let mut capacity =
         Capacity::snapshot(&nodes, &[], &selection, &[], &mut PodRequests::default()).await;
-    let result = capacity.place(&[&web, &other, &api], &nodes, &[]).await;
+    let workloads = VolumeStores::default().resolve(&[&web, &other, &api]).await;
+    let result = capacity.place(&workloads, &nodes, &[]).await;
     assert_eq!(
         (result.ready, result.deferred, result.unplaced.len()),
         (1, 1, 1)
@@ -445,14 +447,24 @@ async fn relocation_requires_room_for_every_draining_workload() {
     moving.spec.as_mut().unwrap().node_name = Some("draining".into());
     let pods = [Arc::new(moving)];
     assert!(!capacity.nodes.contains_key("source"));
-    assert!(capacity.reserve_draining(&nodes, &pods).await.is_some());
+    assert!(
+        capacity
+            .reserve_draining(&nodes, &pods, &VolumeStores::default())
+            .await
+            .is_some()
+    );
     assert_eq!(capacity.nodes["registered"][RESOURCE_CPU], 1300);
     capacity
         .nodes
         .get_mut("registered")
         .unwrap()
         .insert(RESOURCE_CPU.into(), 100);
-    assert!(capacity.reserve_draining(&nodes, &pods).await.is_none());
+    assert!(
+        capacity
+            .reserve_draining(&nodes, &pods, &VolumeStores::default())
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]

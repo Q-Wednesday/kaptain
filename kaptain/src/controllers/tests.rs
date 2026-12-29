@@ -115,7 +115,10 @@ async fn shared_controllers_watch_the_selected_template_kind() {
         "/apis/kaptain.sh/v1alpha1/nodepools",
         "/apis/kaptain.sh/v1alpha1/nodeinstances",
         "/apis/apps/v1/daemonsets",
+        "/apis/storage.k8s.io/v1/storageclasses",
         "/api/v1/nodes",
+        "/api/v1/persistentvolumeclaims",
+        "/api/v1/persistentvolumes",
         "/api/v1/pods",
     ]);
     tokio::select! {
