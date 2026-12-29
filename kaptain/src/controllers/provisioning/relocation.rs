@@ -22,6 +22,7 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
+use super::volume::VolumeStores;
 use super::{
     Capacity, MATCH_CACHE_BYTES, PlacementMode, PodRequests, Provisioner, plan_nodes, selection,
     submission,
@@ -92,8 +93,14 @@ impl<C: InstanceCatalog> Scheduler<C> {
         selection.mode = PlacementMode::Relocate { sources };
         selection.pods = &pods;
         selection.pending = workloads.iter().collect();
+        let workloads = provisioner.volumes.resolve(&selection.pending).await;
         let (capacity, daemon_sets, placement) = provisioner
-            .schedule(&selection, &instances, &mut PodRequests::default())
+            .schedule(
+                &selection,
+                &workloads,
+                &instances,
+                &mut PodRequests::default(),
+            )
             .await?;
         if placement.deferred != 0 || placement.invalid_requests != 0 {
             return None;
@@ -232,6 +239,7 @@ impl Capacity {
         &mut self,
         nodes: &[Arc<Node>],
         pods: &[Arc<Pod>],
+        volumes: &VolumeStores,
     ) -> Option<HashSet<String>> {
         if self.draining.is_empty() {
             return Some(HashSet::new());
@@ -251,7 +259,8 @@ impl Capacity {
             })
             .collect();
         let pods: Vec<_> = moving.iter().collect();
-        let placed = self.place(&pods, nodes, &[]).await;
+        let workloads = volumes.resolve(&pods).await;
+        let placed = self.place(&workloads, nodes, &[]).await;
         (placed.ready == pods.len()).then_some(placed.ready_nodes)
     }
 }

@@ -91,8 +91,8 @@ impl<'a> PoolView<'a> {
 }
 
 impl Eligibility {
-    fn for_pod(self, spec: &PodSpec) -> Self {
-        if self == Self::Matched && needs_cluster_state(spec) {
+    fn for_pod(self, deferred: bool) -> Self {
+        if self == Self::Matched && deferred {
             Self::Deferred
         } else {
             self
@@ -101,7 +101,7 @@ impl Eligibility {
 }
 
 fn needs_cluster_state(spec: &PodSpec) -> bool {
-    needs_hostname(spec) || needs_workload_state(spec)
+    needs_hostname(spec) || needs_workload_state(spec, false)
 }
 
 fn needs_hostname(spec: &PodSpec) -> bool {
@@ -121,7 +121,7 @@ pub(crate) fn required_anti_affinity(spec: &PodSpec) -> &[PodAffinityTerm] {
         .unwrap_or_default()
 }
 
-fn needs_workload_state(spec: &PodSpec) -> bool {
+fn needs_workload_state(spec: &PodSpec, volumes_resolved: bool) -> bool {
     let affinity = spec.affinity.as_ref();
     let required = affinity
         .and_then(|a| a.pod_affinity.as_ref())
@@ -136,11 +136,9 @@ fn needs_workload_state(spec: &PodSpec) -> bool {
             .iter()
             .flatten()
             .any(|t| t.when_unsatisfiable == DO_NOT_SCHEDULE)
-        || spec
-            .volumes
-            .iter()
-            .flatten()
-            .any(|v| v.persistent_volume_claim.is_some() || v.ephemeral.is_some())
+        || spec.volumes.iter().flatten().any(|v| {
+            v.ephemeral.is_some() || (!volumes_resolved && v.persistent_volume_claim.is_some())
+        })
         || spec
             .resource_claims
             .as_ref()

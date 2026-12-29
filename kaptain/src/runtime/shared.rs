@@ -17,7 +17,7 @@
 use std::sync::{Arc, LazyLock};
 
 use async_stream::stream;
-use futures_util::{Stream, StreamExt};
+use futures_util::{FutureExt, Stream, StreamExt};
 use http::StatusCode;
 use kube::Resource;
 use kube::runtime::reflector::{ObjectRef, Store};
@@ -116,6 +116,11 @@ impl<K: Resource<DynamicType = ()> + Clone + 'static> SharedStore<K> {
 
     pub(crate) async fn get(&self, key: &ObjectRef<K>) -> Result<Option<Arc<K>>, CacheUnavailable> {
         Ok(self.ready().await?.get(key))
+    }
+
+    /// For callers that can retry both missing objects and unsynchronized caches later.
+    pub(crate) fn get_if_ready(&self, key: &ObjectRef<K>) -> Option<Arc<K>> {
+        self.ready().now_or_never()?.ok()?.get(key)
     }
 
     /// Notify dependents on watch failure, recovery, or completion of a relist.

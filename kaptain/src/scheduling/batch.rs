@@ -117,7 +117,7 @@ impl<'a> BatchMatches<'a> {
         let mut result = self
             .match_requests(&demand.constraints, &demand.requests)
             .await;
-        result.eligibility = result.eligibility.for_pod(spec);
+        result.eligibility = result.eligibility.for_pod(demand.deferred(spec));
         result
     }
 }

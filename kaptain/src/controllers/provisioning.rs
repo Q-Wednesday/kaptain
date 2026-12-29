@@ -20,6 +20,7 @@ mod pod;
 mod relocation;
 mod selection;
 mod submission;
+mod volume;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -37,6 +38,7 @@ use self::relocation::Scheduler;
 pub(super) use self::relocation::{ReplacementWriter, Simulator};
 use self::selection::PlacementMode;
 use self::submission::Writer;
+use self::volume::VolumeStores;
 use super::disruption::Activity;
 use super::instance_type::CandidateResolver;
 use crate::providers::catalog::InstanceCatalog;
@@ -49,6 +51,7 @@ const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 struct Provisioner {
     cpu_baseline: Option<String>,
     pods: SharedStore<Pod>,
+    volumes: VolumeStores,
     nodes: SharedStore<Node>,
     daemon_sets: SharedStore<DaemonSet>,
     pools: SharedStore<NodePool>,
@@ -74,6 +77,7 @@ pub(super) fn register<C: InstanceCatalog>(
     let provisioner = Arc::new(Provisioner {
         cpu_baseline,
         pods: pod::register(manager, kube_client.clone(), tx),
+        volumes: VolumeStores::register(manager, &kube_client),
         nodes: manager.store(&Api::all(kube_client.clone())),
         daemon_sets: manager.store(&Api::all(kube_client.clone())),
         pools: manager.store(&Api::all(kube_client)),
@@ -94,6 +98,7 @@ impl Provisioner {
     async fn schedule<'a>(
         &self,
         selection: &selection::Selection<'a>,
+        workloads: &'a [volume::Workload<'a>],
         instances: &[Arc<NodeInstance>],
         requests: &mut PodRequests,
     ) -> Option<(Capacity, Vec<Arc<DaemonSet>>, Placement<'a>)> {
@@ -109,10 +114,12 @@ impl Provisioner {
         if let PlacementMode::Relocate { .. } = selection.mode {
             // Include retirements whose DELETE event has not reached the watch yet.
             capacity.draining.extend(self.activity.draining());
-            let reserved = capacity.reserve_draining(&nodes, selection.pods).await?;
+            let reserved = capacity
+                .reserve_draining(&nodes, selection.pods, &self.volumes)
+                .await?;
             self.activity.nominate(reserved);
         }
-        let placement = capacity.place(&selection.pending, &nodes, instances).await;
+        let placement = capacity.place(workloads, &nodes, instances).await;
         Some((capacity, daemon_sets, placement))
     }
 }
@@ -142,8 +149,9 @@ async fn run(
         if selection.pending.is_empty() && selection.nominated == 0 {
             continue;
         }
+        let workloads = provisioner.volumes.resolve(&selection.pending).await;
         let Some((capacity, daemon_sets, placement)) = provisioner
-            .schedule(&selection, &instances, &mut requests)
+            .schedule(&selection, &workloads, &instances, &mut requests)
             .await
         else {
             tracing::debug!("Deferring provisioning until scheduling caches are synchronized");

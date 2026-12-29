@@ -67,7 +67,7 @@ async fn normalized_targets_accept_request_only_pods_up_to_available_cpu() {
     );
     let extra = pod("extra", 1, "");
     let result = place(
-        &[&job, &job, &extra],
+        [&job, &job, &extra].into_iter().map(|pod| (pod, None)),
         &[node],
         &[Arc::new(ni)],
         &mut HashMap::from([("worker".into(), free(600, 2))]),
@@ -94,7 +94,7 @@ async fn replicas_consume_only_remaining_capacity_in_a_stable_order() {
         let mut ready = HashMap::from([("y".into(), free(600, 2)), ("z".into(), free(1500, 1))]);
         let mut launching = HashMap::from([("launching".into(), free(1000, 3))]);
         let result = place(
-            &pending,
+            pending.iter().map(|&pod| (pod, None)),
             &nodes,
             &instances,
             &mut ready,
@@ -134,7 +134,9 @@ async fn placement_prefers_ready_nodes_and_never_assumes_a_possible_zone() {
         &format!("{toleration}\nnodeSelector: {{kaptain.sh/nodepool: batch}}"),
     );
     let result = place(
-        &[&any, &blocked, &zonal, &batch],
+        [&any, &blocked, &zonal, &batch]
+            .into_iter()
+            .map(|pod| (pod, None)),
         &nodes,
         &instances,
         &mut ready,
@@ -174,7 +176,7 @@ affinity:
         "volumes: [{name: data, persistentVolumeClaim: {claimName: data}}]",
     );
     let result = place(
-        &[&other, &pvc, &local],
+        [&other, &pvc, &local].into_iter().map(|pod| (pod, None)),
         &nodes,
         &[],
         &mut ready,
@@ -223,7 +225,9 @@ affinity:
     let family = constrained(7, 16, "t3, t4");
     let invalid = pod("bad", -1, "");
     let result = place(
-        &[&invalid, &lower, &upper, &family, &fits],
+        [&invalid, &lower, &upper, &family, &fits]
+            .into_iter()
+            .map(|pod| (pod, None)),
         &[],
         &[Arc::new(ni)],
         &mut HashMap::new(),

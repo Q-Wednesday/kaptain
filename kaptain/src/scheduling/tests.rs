@@ -30,7 +30,7 @@ use crate::model::resources::{
 
 impl<'a> BatchMatches<'a> {
     pub(crate) async fn match_pod(&mut self, spec: &'a PodSpec) -> PodMatches {
-        self.match_demand(spec, &Demand::from_pod(spec).unwrap())
+        self.match_demand(spec, &Demand::from_pod(spec, None).unwrap())
             .await
     }
 }
@@ -97,7 +97,14 @@ fn scan(spec: &str, node: &str) -> Vec<(usize, Eligibility)> {
         return Vec::new();
     };
     (0..machines.len())
-        .map(|id| (id, constraints.evaluate(pool, id).for_pod(&spec)))
+        .map(|id| {
+            (
+                id,
+                constraints
+                    .evaluate(pool, id)
+                    .for_pod(needs_cluster_state(&spec)),
+            )
+        })
         .filter(|(_, state)| *state != Eligibility::Rejected)
         .collect()
 }
