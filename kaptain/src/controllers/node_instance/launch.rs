@@ -133,11 +133,11 @@ pub(super) fn retry_choice(
         .iter()
         .any(|r| r.key != LABEL_CAPACITY_TYPE);
     let (capacity, preferred) = match (reason, current) {
-        (LaunchFailure::TemplateNotFound | LaunchFailure::Throttled, _) => (current, true),
+        (LaunchFailure::Retry, _) => (current, true),
         (LaunchFailure::Capacity, _) if has_placement_preference => (current, false),
         (LaunchFailure::Capacity, CapacityType::Spot) => (CapacityType::OnDemand, false),
         (LaunchFailure::Capacity, CapacityType::OnDemand) => (CapacityType::Spot, false),
-        _ => return None,
+        (LaunchFailure::Rejected | LaunchFailure::Unknown, _) => return None,
     };
     allows(ni, capacity, preferred).then_some(Choice {
         capacity,

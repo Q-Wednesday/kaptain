@@ -23,35 +23,44 @@ use thiserror::Error;
 
 use super::super::launch_template::LaunchTemplateError;
 use super::super::{error_code, sdk_error_message};
-use crate::providers::instance::LaunchFailure;
 
-impl LaunchFailure {
+// Keep missing templates distinct from throttling until all Fleet overrides are classified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::providers::aws) enum FleetFailure {
+    Capacity,
+    TemplateNotFound,
+    Throttled,
+    Rejected,
+    Unknown,
+}
+
+impl FleetFailure {
     pub(in crate::providers::aws) fn from_code(code: Option<&str>) -> Self {
         match code.unwrap_or_default() {
             error_code::INSUFFICIENT_INSTANCE_CAPACITY | error_code::UNFULFILLABLE_CAPACITY => {
                 Self::Capacity
             }
-            error_code::INSUFFICIENT_FREE_ADDRESSES_IN_SUBNET => Self::SubnetFull,
             error_code::TEMPLATE_ID_NOT_FOUND
             | error_code::TEMPLATE_VERSION_NOT_FOUND
             | error_code::TEMPLATE_NAME_NOT_FOUND => Self::TemplateNotFound,
-            error_code::UNAUTHORIZED_OPERATION
-            | error_code::AUTH_FAILURE
-            | error_code::ACCESS_DENIED
-            | error_code::ACCESS_DENIED_EXCEPTION
-            | error_code::SERVICE_LINKED_ROLE_CREATION_NOT_PERMITTED => Self::AccessDenied,
             error_code::REQUEST_LIMIT_EXCEEDED
             | error_code::THROTTLING
             | error_code::THROTTLING_EXCEPTION => Self::Throttled,
-            error_code::MAX_SPOT_INSTANCE_COUNT_EXCEEDED
+            error_code::INSUFFICIENT_FREE_ADDRESSES_IN_SUBNET
+            | error_code::UNAUTHORIZED_OPERATION
+            | error_code::AUTH_FAILURE
+            | error_code::ACCESS_DENIED
+            | error_code::ACCESS_DENIED_EXCEPTION
+            | error_code::SERVICE_LINKED_ROLE_CREATION_NOT_PERMITTED
+            | error_code::MAX_SPOT_INSTANCE_COUNT_EXCEEDED
             | error_code::VCPU_LIMIT_EXCEEDED
             | error_code::INSTANCE_LIMIT_EXCEEDED
-            | error_code::MAX_FLEET_COUNT_EXCEEDED => Self::QuotaExceeded,
-            error_code::INVALID_PARAMETER
+            | error_code::MAX_FLEET_COUNT_EXCEEDED
+            | error_code::INVALID_PARAMETER
             | error_code::INVALID_PARAMETER_VALUE
             | error_code::INVALID_PARAMETER_COMBINATION
             | error_code::SUBNET_NOT_FOUND
-            | error_code::UNSUPPORTED => Self::InvalidRequest,
+            | error_code::UNSUPPORTED => Self::Rejected,
             // Includes timeouts, server errors and a token reused with different parameters.
             _ => Self::Unknown,
         }
@@ -99,14 +108,14 @@ pub(crate) enum InstanceError {
 }
 
 impl InstanceError {
-    pub(crate) fn failure(&self) -> Option<LaunchFailure> {
+    pub(super) fn failure(&self) -> Option<FleetFailure> {
         match self {
             Self::Prepare(LaunchTemplateError::InsufficientCapacity) => {
-                Some(LaunchFailure::Capacity)
+                Some(FleetFailure::Capacity)
             }
-            Self::Create(error) => Some(LaunchFailure::from_code(error.code())),
-            Self::Rejected(errors) => Some(LaunchFailure::for_overrides(errors)),
-            Self::Unknown | Self::Recovery { .. } => Some(LaunchFailure::Unknown),
+            Self::Create(error) => Some(FleetFailure::from_code(error.code())),
+            Self::Rejected(errors) => Some(FleetFailure::for_overrides(errors)),
+            Self::Unknown | Self::Recovery { .. } => Some(FleetFailure::Unknown),
             _ => None,
         }
     }
