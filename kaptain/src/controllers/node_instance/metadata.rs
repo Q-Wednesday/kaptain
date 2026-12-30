@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 
 use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::node_pool::controller_owner;
-use crate::labels::is_custom_node_key;
+use crate::labels::{is_custom_node_label, is_custom_taint_key};
 use crate::runtime::SharedStore;
 
 pub(super) fn resolve_pool(
@@ -57,14 +57,14 @@ fn diff_labels(
 ) -> BTreeSet<String> {
     let mut changed = BTreeSet::new();
     previous.retain(|key, _| {
-        if !is_custom_node_key(key) || desired.contains_key(key) {
+        if !is_custom_node_label(key) || desired.contains_key(key) {
             return true;
         }
         changed.insert(key.clone());
         false
     });
     for (key, value) in desired {
-        if !is_custom_node_key(key) || previous.get(key) == Some(value) {
+        if !is_custom_node_label(key) || previous.get(key) == Some(value) {
             continue;
         }
         previous.insert(key.clone(), value.clone());
@@ -78,7 +78,7 @@ fn taint_key(taint: &Taint) -> (&str, &str) {
 }
 
 fn managed_taints(taints: &[Taint]) -> impl Iterator<Item = &Taint> {
-    taints.iter().filter(|t| is_custom_node_key(&t.key))
+    taints.iter().filter(|t| is_custom_taint_key(&t.key))
 }
 
 fn diff_taints(previous: &mut Vec<Taint>, desired: &[Taint], live: &[Taint]) -> Option<Vec<Taint>> {

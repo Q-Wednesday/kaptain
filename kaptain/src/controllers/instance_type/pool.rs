@@ -25,7 +25,7 @@ use thiserror::Error;
 use tokio::sync::OnceCell;
 
 pub(crate) use self::limits::PoolResources;
-use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_NODE_POOL, LABEL_ZONE, is_kaptain_label};
 use crate::model::instance_type::{CapacityType, InstanceType};
 use crate::model::requirements::satisfies;
 use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, PoolBudget, PoolView};
@@ -156,9 +156,7 @@ fn filter(
     let spec = &pool.spec;
     let labels = spec.node.as_ref().map(|node| &node.labels);
     // Admission does not revalidate pools stored before a CRD upgrade.
-    if let Some(key) =
-        labels.and_then(|labels| labels.keys().find(|k| k.starts_with(KAPTAIN_LABEL_PREFIX)))
-    {
+    if let Some(key) = labels.and_then(|labels| labels.keys().find(|k| is_kaptain_label(k))) {
         return Err(PoolError::ReservedLabel(key.clone()));
     }
     let (offering_rules, type_rules): (Vec<_>, Vec<_>) = spec

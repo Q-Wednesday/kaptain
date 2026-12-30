@@ -19,10 +19,7 @@ use k8s_openapi::api::core::v1::Node;
 use super::batch::{PodMatches, PoolMatch};
 use super::constraints::PodConstraints;
 use super::*;
-use crate::labels::{
-    ARCH_AMD64, ARCH_ARM64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY,
-    LABEL_INSTANCE_TYPE,
-};
+use crate::labels::{ARCH_AMD64, ARCH_ARM64, LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_TYPE};
 use crate::model::instance_type::{Capacity, CapacityType};
 use crate::model::resources::{
     RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_NVIDIA_GPU, RESOURCE_PODS,
@@ -380,10 +377,15 @@ async fn indexed_ids_agree_with_direct_matching_across_word_boundaries() {
     for (i, ty) in types.iter_mut().enumerate() {
         ty.labels
             .insert(LABEL_INSTANCE_TYPE.into(), format!("type-{i}"));
-        if !i.is_multiple_of(3) {
-            let family = if i.is_multiple_of(2) { "t3" } else { "t3a" };
-            ty.labels
-                .insert(LABEL_INSTANCE_FAMILY.into(), family.into());
+        if i.is_multiple_of(3) {
+            ty.labels.remove(LABEL_ARCH);
+        } else if i.is_multiple_of(2) {
+            ty.labels.insert(LABEL_ARCH.into(), ARCH_ARM64.into());
+        } else {
+            ty.labels.insert(
+                "example.kaptain.sh/instance-family".into(),
+                "general".into(),
+            );
         }
     }
     let pairs: Vec<_> = (0..types.len()).rev().map(|i| (i, 0)).collect();
@@ -399,17 +401,18 @@ async fn indexed_ids_agree_with_direct_matching_across_word_boundaries() {
     let pools = [view];
     for (expressions, checks) in [
         (
-            "{key: kaptain.sh/instance-family, operator: In, values: [t3]}",
+            "{key: kubernetes.io/arch, operator: In, values: [amd64]}",
             0,
         ),
         (
-            "{key: kaptain.sh/instance-family, operator: NotIn, values: [t3, t3a]}",
+            "{key: kubernetes.io/arch, operator: NotIn, values: [amd64, arm64]}",
             0,
         ),
-        ("{key: kaptain.sh/instance-family, operator: Exists}", 0),
+        ("{key: kubernetes.io/arch, operator: Exists}", 0),
+        ("{key: kubernetes.io/arch, operator: DoesNotExist}", 0),
         (
-            "{key: kaptain.sh/instance-family, operator: DoesNotExist}",
-            0,
+            "{key: example.kaptain.sh/instance-family, operator: In, values: [general]}",
+            130,
         ),
         (
             "{key: node.kubernetes.io/instance-type, operator: In, values: [type-0, type-65, type-66, type-129]}",
@@ -424,7 +427,7 @@ async fn indexed_ids_agree_with_direct_matching_across_word_boundaries() {
             0,
         ),
         (
-            "{key: kaptain.sh/instance-family, operator: In, values: [t3]}, {key: kaptain.sh/instance-cpu, operator: Gt, values: ['1']}",
+            "{key: kubernetes.io/arch, operator: In, values: [amd64]}, {key: kaptain.sh/instance-cpu, operator: Gt, values: ['1']}",
             43,
         ),
     ] {

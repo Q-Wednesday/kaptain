@@ -29,11 +29,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{AWSProvider, InstanceTypeCatalog};
-use crate::labels::{
-    LABEL_INSTANCE_CATEGORY, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY, LABEL_INSTANCE_GENERATION,
-    LABEL_INSTANCE_GPU_COUNT, LABEL_INSTANCE_GPU_MANUFACTURER, LABEL_INSTANCE_MEMORY,
-    LABEL_INSTANCE_SIZE, LABEL_INSTANCE_TYPE,
-};
+use crate::labels::LABEL_INSTANCE_TYPE;
 use crate::providers::drift::{DriftProvider, DriftStatus};
 use crate::providers::instance::NODE_TEMPLATE_SNAPSHOT;
 
@@ -52,17 +48,7 @@ fn field<'a, T: Deserialize<'a> + Default>(
 
 impl DriftProvider for AWSProvider {
     fn is_machine_label(key: &str) -> bool {
-        matches!(
-            key,
-            LABEL_INSTANCE_CPU
-                | LABEL_INSTANCE_MEMORY
-                | LABEL_INSTANCE_GPU_COUNT
-                | LABEL_INSTANCE_GPU_MANUFACTURER
-                | LABEL_INSTANCE_FAMILY
-                | LABEL_INSTANCE_SIZE
-                | LABEL_INSTANCE_CATEGORY
-                | LABEL_INSTANCE_GENERATION
-        )
+        InstanceTypeCatalog::is_machine_label(key)
     }
 
     async fn template_drift(

@@ -226,16 +226,13 @@ fn invalid_limits_and_reserved_labels_are_reported() {
         })
     ));
     pool.spec.limits = None;
-    pool.spec
-        .node
-        .as_mut()
-        .unwrap()
-        .labels
-        .insert(LABEL_CAPACITY_TYPE.into(), "spot".into());
-    assert!(matches!(
-        filter(&pool, &[], PoolBudget::default()),
-        Err(PoolError::ReservedLabel(_))
-    ));
+    for key in [LABEL_CAPACITY_TYPE, "example.kaptain.sh/instance-family"] {
+        pool.spec.node.as_mut().unwrap().labels = [(key.into(), "value".into())].into();
+        assert!(matches!(
+            filter(&pool, &[], PoolBudget::default()),
+            Err(PoolError::ReservedLabel(label)) if label == key
+        ));
+    }
 }
 
 #[tokio::test]

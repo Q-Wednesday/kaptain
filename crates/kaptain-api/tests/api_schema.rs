@@ -300,10 +300,16 @@ fn reserved_instance_zone_and_count_follow_scope() {
 fn pool_reserves_kaptain_labels_only_on_provisioned_nodes() {
     let crd = NodePool::crd();
     let mut pool = sample::<NodePool>(POOL);
-    pool["spec"]["node"]["labels"] = json!({"kaptain.sh.example/team": "platform"});
+    let family = "example.kaptain.sh/instance-family";
+    pool["spec"]["requirements"] =
+        json!([{"key": family, "operator": "In", "values": ["general"]}]);
+    pool["spec"]["node"]["labels"] =
+        json!({"kaptain.sh.example/team": "platform", "notkaptain.sh/team": "dev"});
     assert!(accepts::<NodePoolSpec>(&crd, &pool));
-    pool["spec"]["node"]["labels"]["kaptain.sh/custom"] = json!("value");
-    assert!(!accepts::<NodePoolSpec>(&crd, &pool));
+    for key in ["kaptain.sh/custom", family] {
+        pool["spec"]["node"]["labels"] = json!({(key): "value"});
+        assert!(!accepts::<NodePoolSpec>(&crd, &pool), "{key}");
+    }
 }
 
 #[test]
