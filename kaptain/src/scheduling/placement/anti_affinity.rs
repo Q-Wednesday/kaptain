@@ -48,7 +48,7 @@ impl PodScope<'_> {
 }
 
 pub(super) struct Rule {
-    selector: Result<Selector, ParseExpressionError>,
+    selector: Option<Selector>,
     namespaces: Vec<String>,
     // Explicit names still apply when namespace labels are unavailable.
     unresolved: bool,
@@ -61,9 +61,7 @@ impl AntiAffinity {
         hosts: &PodHosts<'_>,
         nomination: Option<&NodeInstance>,
     ) {
-        let Some(spec) = &owner.spec else {
-            return;
-        };
+        let Some(spec) = &owner.spec else { return };
         let terms = required_anti_affinity(spec);
         if terms.is_empty() {
             return;
@@ -73,31 +71,27 @@ impl AntiAffinity {
         };
         for term in terms {
             let Some(labels) = &term.label_selector else {
-                continue; // A null labelSelector selects no pods.
+                continue;
             };
-            if let Some(labels) = &labels.match_labels {
-                self.label_keys.extend(labels.keys().cloned());
+            let rules = match host.label(&term.topology_key) {
+                Some(value) => {
+                    let domains = self.domains.entry(term.topology_key.clone()).or_default();
+                    domains.entry(value.into_owned()).or_default()
+                }
+                None if matches!(host, Target::InFlight(..)) => &mut self.unresolved,
+                None => continue,
+            };
+            if let Some(map) = &labels.match_labels {
+                self.label_keys.extend(map.keys().cloned());
             }
             for expr in labels.match_expressions.iter().flatten() {
                 self.label_keys.insert(expr.key.clone());
             }
-            for key in term
-                .match_label_keys
-                .iter()
-                .chain(&term.mismatch_label_keys)
-                .flatten()
-            {
-                if owner.labels().contains_key(key) {
-                    self.label_keys.insert(key.clone());
-                }
+            for keys in [&term.match_label_keys, &term.mismatch_label_keys] {
+                self.label_keys
+                    .extend(label_values(owner, keys.as_deref()).map(|(k, _)| k.clone()));
             }
-            let rule = Rule::new(owner, term, labels);
-            if let Some(value) = host.label(&term.topology_key) {
-                let domains = self.domains.entry(term.topology_key.clone()).or_default();
-                domains.entry(value.into_owned()).or_default().push(rule);
-            } else if matches!(host, Target::InFlight(..)) {
-                self.unresolved.push(rule);
-            }
+            rules.push(Rule::new(owner, term, labels));
         }
     }
 
@@ -136,50 +130,51 @@ impl AntiAffinity {
         label: impl Fn(&str) -> Option<V>,
         launching: bool,
     ) -> Eligibility {
+        let uncertain = |rule: &Rule| rule.check(pod) != Eligibility::Matched;
         let mut state = Eligibility::Matched;
-        if self
-            .unresolved
-            .iter()
-            .any(|r| r.check(pod) != Eligibility::Matched)
-        {
-            state = Eligibility::Deferred;
-        }
         for (key, domains) in &self.domains {
             if let Some(value) = label(key) {
                 for rule in domains.get(value.as_ref()).into_iter().flatten() {
                     state = state.min(rule.check(pod));
+                    if state == Eligibility::Rejected {
+                        return state;
+                    }
                 }
-            } else if launching
-                && domains
-                    .values()
-                    .flatten()
-                    .any(|r| r.check(pod) != Eligibility::Matched)
-            {
-                // The provider has not confirmed the instance's topology yet.
-                state = state.min(Eligibility::Deferred);
+            } else if launching && domains.values().flatten().any(uncertain) {
+                // A launch may still acquire a conflicting label.
+                state = Eligibility::Deferred;
             }
+        }
+        if self.unresolved.iter().any(uncertain) {
+            return Eligibility::Deferred;
         }
         state
     }
 }
 
+// Only keys present on the rule owner participate in matching and the cache key.
+pub(super) fn label_values<'a>(
+    owner: &'a Pod,
+    keys: Option<&'a [String]>,
+) -> impl Iterator<Item = (&'a String, &'a String)> {
+    keys.into_iter()
+        .flatten()
+        .filter_map(|key| owner.labels().get_key_value(key))
+}
+
 pub(super) fn selector(
     owner: &Pod,
     labels: &LabelSelector,
-    match_keys: &[String],
-    mismatch_keys: &[String],
+    match_keys: Option<&[String]>,
+    mismatch_keys: Option<&[String]>,
 ) -> Result<Selector, ParseExpressionError> {
     let mut selector = Selector::try_from(labels.clone())?;
-    for key in match_keys {
-        if let Some(value) = owner.labels().get(key) {
-            selector.extend(Expression::Equal(key.clone(), value.clone()));
-        }
-    }
-    for key in mismatch_keys {
-        if let Some(value) = owner.labels().get(key) {
-            selector.extend(Expression::NotEqual(key.clone(), value.clone()));
-        }
-    }
+    selector.extend(
+        label_values(owner, match_keys).map(|(k, v)| Expression::Equal(k.clone(), v.clone())),
+    );
+    selector.extend(
+        label_values(owner, mismatch_keys).map(|(k, v)| Expression::NotEqual(k.clone(), v.clone())),
+    );
     Ok(selector)
 }
 
@@ -188,9 +183,10 @@ impl Rule {
         let selector = selector(
             owner,
             labels,
-            term.match_label_keys.as_deref().unwrap_or_default(),
-            term.mismatch_label_keys.as_deref().unwrap_or_default(),
-        );
+            term.match_label_keys.as_deref(),
+            term.mismatch_label_keys.as_deref(),
+        )
+        .ok();
         let mut namespaces = term.namespaces.clone().unwrap_or_default();
         if namespaces.is_empty() && term.namespace_selector.is_none() {
             namespaces.extend(owner.namespace());
@@ -211,14 +207,12 @@ impl Rule {
     }
 
     pub(super) fn resolve(self) -> Option<(Selector, Vec<String>)> {
-        if self.unresolved || self.namespaces.is_empty() {
-            return None;
-        }
-        Some((self.selector.ok()?, self.namespaces))
+        (!self.unresolved && !self.namespaces.is_empty())
+            .then_some((self.selector?, self.namespaces))
     }
 
     fn check(&self, pod: &Pod) -> Eligibility {
-        let Ok(selector) = &self.selector else {
+        let Some(selector) = &self.selector else {
             return Eligibility::Deferred;
         };
         if !selector.matches(pod.labels()) {

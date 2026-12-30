@@ -284,19 +284,6 @@ impl<K: Eq + Hash> Topology<K> {
         Ok(())
     }
 
-    /// Keep the selector index and domain IDs when replaying a batch.
-    pub fn clear_counts(&mut self) {
-        for group in &mut self.groups {
-            group.counts.fill(0);
-            group.occupied.clear();
-        }
-    }
-
-    pub fn eligible_count(&self, group: GroupId) -> Result<usize, SnapshotMismatch> {
-        self.snapshot.check(group.snapshot)?;
-        Ok(self.groups[group.index].domains.len())
-    }
-
     /// Count one resident or committed placement in this snapshot.
     pub fn record(&mut self, domain: DomainId, matches: &Matches) -> Result<(), SnapshotMismatch> {
         self.snapshot.check(domain.snapshot)?;
@@ -338,6 +325,7 @@ impl<K: Eq + Hash> Topology<K> {
             snapshot: self.snapshot,
             groups: &self.groups,
             changed: HashMap::new(),
+            assume_empty: false,
         }
     }
 }
@@ -347,6 +335,7 @@ pub struct Simulation<'a> {
     snapshot: SnapshotId,
     groups: &'a [Group],
     changed: HashMap<usize, Vec<usize>>,
+    assume_empty: bool,
 }
 
 /// First-fail scheduling state for callers that must yield between attempts.
@@ -396,6 +385,13 @@ impl FirstFail {
 }
 
 impl Simulation<'_> {
+    /// A later placement can introduce an empty domain. Use zero as the
+    /// spread minimum without adding a fictitious candidate to the mask.
+    pub fn with_empty_domain(mut self) -> Self {
+        self.assume_empty = true;
+        self
+    }
+
     fn counts(&self, id: usize) -> &[usize] {
         self.changed.get(&id).unwrap_or(&self.groups[id].counts)
     }
@@ -476,7 +472,7 @@ impl Simulation<'_> {
             let domains = &self.groups[rule.group.index].domains;
             allowed.bits.intersect_with(&domains.bits);
             let counts = self.counts(rule.group.index);
-            let minimum = if domains.len() < rule.min_domains {
+            let minimum = if self.assume_empty || domains.len() < rule.min_domains {
                 0
             } else {
                 domains

@@ -83,8 +83,6 @@ fn exclusions_distinguish_rule_owners_from_selected_pods() -> Result<(), Snapsho
     assert!(sim.is_empty_in(owners, b)?);
     topology.record(b, &owner)?;
     assert!(topology.empty_domains(&[web, owners])?.unwrap().is_empty());
-    topology.clear_counts();
-    assert_eq!(topology.empty_domains(&[web, owners])?, Some(domains));
     Ok(())
 }
 
