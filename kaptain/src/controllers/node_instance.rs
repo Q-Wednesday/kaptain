@@ -36,7 +36,7 @@ use kube::{Api, Client, ResourceExt};
 use thiserror::Error;
 
 pub(super) use self::drift::still_drifted;
-use self::launch::Launch;
+use self::launch::{Launch, Pending};
 use self::nodes::{LiveList, Registrations};
 pub(super) use self::registration::initialization_blocker;
 use super::conditions::{RELEASED, has_condition};
@@ -188,11 +188,7 @@ impl<P: InstanceProvider> Controller<P> {
     }
 
     // Keep resourceVersion: only the winner can submit the recorded attempt.
-    async fn record(
-        &self,
-        mut ni: NodeInstance,
-        launch: &Launch<P::Identity>,
-    ) -> Result<NodeInstance, Error> {
+    async fn record(&self, mut ni: NodeInstance, launch: &Launch) -> Result<NodeInstance, Error> {
         ni.annotations_mut()
             .insert(ATTEMPT.into(), serde_json::to_string(launch)?);
         Ok(self
@@ -205,18 +201,7 @@ impl<P: InstanceProvider> Controller<P> {
         self.registrations.remove(ni);
         let (id, observed) = match cleanup_target::<P>(ni)? {
             Cleanup::Released => return Ok(Action::await_change()),
-            Cleanup::Pending => {
-                // One empty lookup cannot disprove a launch.
-                let instance = self
-                    .provider
-                    .get_instance(uid(ni)?, None)
-                    .await
-                    .map_err(Error::instance)?
-                    .ok_or(Error::Terminating)?;
-                self.record(ni.clone(), &Launch::Terminating { id: instance.id })
-                    .await?;
-                return Err(Error::Terminating);
-            }
+            Cleanup::Pending(pending) => return self.reconcile_pending(ni, pending).await,
             Cleanup::Instance { id, observed } => (id, observed),
         };
         let node = self.drain_node(ni).await?;
@@ -246,7 +231,7 @@ impl<P: InstanceProvider> Controller<P> {
 
 enum Cleanup {
     Released,
-    Pending,
+    Pending(Pending),
     Instance { id: String, observed: bool },
 }
 
@@ -261,9 +246,9 @@ fn cleanup_target<P: InstanceProvider>(ni: &NodeInstance) -> Result<Cleanup, Err
             observed: true,
         });
     }
-    Ok(match Launch::<P::Identity>::read(ni)? {
+    Ok(match Launch::read(ni)? {
         None | Some(Launch::Rejected { .. } | Launch::Retry { .. }) => Cleanup::Released,
-        Some(Launch::Pending { .. }) => Cleanup::Pending,
+        Some(Launch::Pending(pending)) => Cleanup::Pending(pending),
         Some(Launch::Created { id }) => Cleanup::Instance {
             id,
             observed: false,

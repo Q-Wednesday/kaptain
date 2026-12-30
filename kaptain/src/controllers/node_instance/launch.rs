@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Persist the attempt before submitting a launch request. A replay can only reuse that attempt.
+//! Record a pending launch before submission and recover by NodeInstance UID after a restart.
 
 use std::borrow::Cow;
 
@@ -20,7 +20,6 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 use kube::runtime::controller::Action;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::{ATTEMPT, Controller, Error, status, uid};
@@ -30,39 +29,35 @@ use crate::labels::LABEL_CAPACITY_TYPE;
 use crate::model::instance_type::CapacityType;
 use crate::model::requirements::satisfies;
 use crate::providers::drift::DriftProvider;
-use crate::providers::instance::{LaunchAttempt, LaunchFailure, NODE_TEMPLATE_SNAPSHOT};
+use crate::providers::instance::{InstanceProvider, LaunchFailure, NODE_TEMPLATE_SNAPSHOT};
 use crate::runtime::RETRY_INTERVAL;
 
-// A stale attempt can still be recovered by tags, but never resubmitted indefinitely.
-const REPLAY_WINDOW_SECONDS: i64 = 5 * 60;
+// Continue looking up older launches by UID, but only resubmit once in this window.
+const RESUBMIT_WINDOW_SECONDS: i64 = 5 * 60;
 // Avoid immediately reprovisioning the same pods when an entire request was rejected.
 const REJECTION_DELAY_SECONDS: i64 = 3 * 60;
 const NOMINATION_EXPIRED: &str = "NodeInstance nomination expired before launch";
 
-enum Submission<'a, T> {
-    Initial(CapacityType),
-    Retry(Choice),
-    Replay {
-        attempt: &'a LaunchAttempt<T>,
-        preferred: bool,
-    },
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Choice {
     pub(super) capacity: CapacityType,
     pub(super) preferred: bool,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Pending {
+    // A lost response during fallback must not switch back to the original choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry: Option<Choice>,
+    started: i64,
+    replayed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
-pub(super) enum Launch<T> {
-    Pending {
-        attempt: LaunchAttempt<T>,
-        preferred: bool,
-        started: i64,
-        replayed: bool,
-    },
+pub(super) enum Launch {
+    Pending(Pending),
     Created {
         id: String,
     },
@@ -81,14 +76,7 @@ pub(super) enum Launch<T> {
     },
 }
 
-impl<T: DeserializeOwned> Launch<T> {
-    fn attempt(ni: &NodeInstance) -> Result<LaunchAttempt<T>, Error> {
-        match Self::read(ni)? {
-            Some(Self::Pending { attempt, .. }) => Ok(attempt),
-            _ => Err(Error::Invalid("missing recorded launch attempt")),
-        }
-    }
-
+impl Launch {
     pub(super) fn read(ni: &NodeInstance) -> Result<Option<Self>, Error> {
         Ok(ni
             .annotations()
@@ -145,12 +133,6 @@ pub(super) fn retry_choice(
     })
 }
 
-pub(super) fn can_replay(started: i64, now: i64, replayed: bool) -> bool {
-    !replayed
-        && (RETRY_INTERVAL.as_secs() as i64..REPLAY_WINDOW_SECONDS)
-            .contains(&now.saturating_sub(started))
-}
-
 impl<P: DriftProvider> Controller<P> {
     pub(super) async fn apply(&self, ni: &NodeInstance) -> Result<Action, Error> {
         if has_condition(ni, RELEASED) {
@@ -162,68 +144,22 @@ impl<P: DriftProvider> Controller<P> {
         if has_condition(ni, LAUNCHED) {
             return self.reconcile_node(ni).await;
         }
-        match self.advance(ni).await {
+        match self.reconcile_launch(ni).await {
             Err(error @ Error::Kubernetes(_)) => Err(error),
             Err(e) => self.waiting(ni, &e.to_string()).await,
             ok => ok,
         }
     }
 
-    async fn advance(&self, ni: &NodeInstance) -> Result<Action, Error> {
+    async fn reconcile_launch(&self, ni: &NodeInstance) -> Result<Action, Error> {
         let now = Timestamp::now().as_second();
-        let launch = Launch::<P::Identity>::read(ni)?;
-        // No launch request is outstanding before the first attempt or after a
-        // confirmed rejection. Neither may block a pod indefinitely during planning.
-        if matches!(launch, None | Some(Launch::Retry { .. })) {
-            if ni.status.as_ref().is_some_and(|s| s.provider_id.is_some()) {
-                return Err(Error::Invalid(
-                    "providerID already exists without a launch record",
-                ));
-            }
-            if now >= nomination::deadline(ni) {
-                return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
-            }
-        }
-        match launch {
-            None => {
-                let capacity = [CapacityType::Spot, CapacityType::OnDemand]
-                    .into_iter()
-                    .find(|&c| allows(ni, c, true))
-                    .ok_or(Error::Invalid("no allowed capacity type"))?;
-                self.submit(ni, Submission::Initial(capacity)).await
-            }
-            Some(Launch::Pending {
-                attempt,
-                preferred,
-                started,
-                replayed,
-            }) => {
-                if let Some(found) = self
-                    .provider
-                    .get_instance(uid(ni)?, None)
-                    .await
-                    .map_err(Error::instance)?
-                {
-                    return self.created(ni.clone(), found).await;
-                }
-                if can_replay(started, now, replayed) {
-                    self.submit(
-                        ni,
-                        Submission::Replay {
-                            attempt: &attempt,
-                            preferred,
-                        },
-                    )
-                    .await
-                } else {
-                    self.waiting(ni, "Waiting for the provider to confirm the launch")
-                        .await
-                }
-            }
+        match Launch::read(ni)? {
+            None => self.submit(ni, None, false).await,
+            Some(Launch::Pending(pending)) => self.reconcile_pending(ni, pending).await,
             Some(Launch::Terminating { .. }) => Ok(Action::await_change()),
             Some(Launch::Created { id }) => self.publish(ni, &id).await,
             Some(Launch::Retry { choice, after, .. }) if now >= after => {
-                self.submit(ni, Submission::Retry(choice)).await
+                self.submit(ni, Some(choice), false).await
             }
             Some(Launch::Rejected { message, after }) if now >= after => {
                 self.rejected(ni, message).await
@@ -233,21 +169,38 @@ impl<P: DriftProvider> Controller<P> {
             }
         }
     }
+}
 
+impl<P: InstanceProvider> Controller<P> {
     async fn submit(
         &self,
         ni: &NodeInstance,
-        submission: Submission<'_, P::Identity>,
+        retry: Option<Choice>,
+        replayed: bool,
     ) -> Result<Action, Error> {
-        let (capacity, preferred, number, replay) = match submission {
-            Submission::Initial(capacity) => (capacity, true, 1, None),
-            Submission::Retry(choice) => (choice.capacity, choice.preferred, 2, None),
-            Submission::Replay { attempt, preferred } => (
-                attempt.capacity_type,
-                preferred,
-                attempt.number,
-                Some(attempt),
-            ),
+        if ni.status.as_ref().is_some_and(|s| s.provider_id.is_some()) {
+            return Err(Error::Invalid(
+                "providerID already exists without a launch record",
+            ));
+        }
+        if !replayed && Timestamp::now().as_second() >= nomination::deadline(ni) {
+            return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
+        }
+        let Choice {
+            capacity,
+            preferred,
+        } = match retry {
+            Some(choice) => choice,
+            None => {
+                let capacity = [CapacityType::Spot, CapacityType::OnDemand]
+                    .into_iter()
+                    .find(|&c| allows(ni, c, true))
+                    .ok_or(Error::Invalid("no allowed capacity type"))?;
+                Choice {
+                    capacity,
+                    preferred: true,
+                }
+            }
         };
         let template = self.template(ni).await?;
         let mut request = Cow::Borrowed(ni);
@@ -255,55 +208,43 @@ impl<P: DriftProvider> Controller<P> {
             let spec = &mut request.to_mut().spec;
             spec.requirements.append(&mut spec.preferred_requirements);
         }
-        let identity = replay.map(|attempt| &attempt.identity);
         let plan = match self
             .provider
-            .plan_instance(&request, &template, capacity, number, identity)
+            .plan_instance(&request, &template, capacity)
             .await
         {
             Ok(plan) => plan,
-            // A new plan may run out of capacity before a cloud request is sent.
-            Err(error) if replay.is_none() => {
+            // A planning error cannot rule out the earlier launch.
+            Err(error) if replayed => return Err(Error::instance(error)),
+            Err(error) => {
                 return self
-                    .launch_failed(ni.clone(), capacity, number, false, error)
+                    .launch_failed(ni.clone(), capacity, retry.is_some(), error)
                     .await;
             }
-            Err(error) => return Err(Error::instance(error)),
         };
-        if replay.is_some_and(|attempt| attempt != &plan.attempt) {
-            return Err(Error::Invalid(
-                "launch parameters differ from the recorded attempt",
-            ));
-        }
-        let replayed = replay.is_some();
-        // Planning can outlast the nomination. Replays still own their original reservation.
+        // Planning may outlast the nomination. Pending launches still own their reservation.
         let started = Timestamp::now().as_second();
         if !replayed && started >= nomination::deadline(ni) {
             return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
         }
-        let pending = Launch::Pending {
-            attempt: plan.attempt.clone(),
-            preferred,
+        let mut submitted = ni.clone();
+        submitted.annotations_mut().insert(
+            NODE_TEMPLATE_SNAPSHOT.into(),
+            P::template_snapshot(&template),
+        );
+        let pending = Launch::Pending(Pending {
+            retry,
             started,
             replayed,
-        };
-        // A replay must keep the original inputs even if the template has since changed.
-        let mut submitted = ni.clone();
-        if !replayed {
-            submitted.annotations_mut().insert(
-                NODE_TEMPLATE_SNAPSHOT.into(),
-                P::template_snapshot(&template),
-            );
-        }
+        });
         let saved = self.record(submitted, &pending).await?;
         if saved.metadata.deletion_timestamp.is_some() {
             return Ok(Action::await_change());
         }
-        let attempt = Launch::attempt(&saved)?;
-        match self.provider.create_instance(plan, &attempt).await {
+        match self.provider.create_instance(plan).await {
             Ok(instance) => self.created(saved, instance).await,
             Err(error) => {
-                self.launch_failed(saved, capacity, number, replayed, error)
+                self.launch_failed(saved, capacity, retry.is_some(), error)
                     .await
             }
         }
@@ -313,18 +254,17 @@ impl<P: DriftProvider> Controller<P> {
         &self,
         mut ni: NodeInstance,
         capacity: CapacityType,
-        number: u32,
-        replayed: bool,
+        retry: bool,
         error: P::Error,
     ) -> Result<Action, Error> {
         let message = error.to_string();
-        let reason = P::launch_failure(&error, replayed);
+        let reason = P::launch_failure(&error);
         if reason == LaunchFailure::Unknown {
             return self.waiting(&ni, &message).await;
         }
         let now = Timestamp::now().as_second();
         let outcome = match retry_choice(&ni, capacity, reason) {
-            Some(choice) if number == 1 => Launch::Retry {
+            Some(choice) if !retry => Launch::Retry {
                 choice,
                 message,
                 after: now + RETRY_INTERVAL.as_secs() as i64,
@@ -337,5 +277,45 @@ impl<P: DriftProvider> Controller<P> {
         ni.annotations_mut().remove(NODE_TEMPLATE_SNAPSHOT);
         self.record(ni, &outcome).await?;
         Ok(Action::await_change())
+    }
+
+    // A crash can leave Pending on either side of the cloud request.
+    // Always look up the instance before deciding whether to submit again.
+    pub(super) async fn reconcile_pending(
+        &self,
+        ni: &NodeInstance,
+        pending: Pending,
+    ) -> Result<Action, Error> {
+        let deleting = ni.metadata.deletion_timestamp.is_some();
+        if let Some(instance) = self
+            .provider
+            .get_instance(uid(ni)?, None)
+            .await
+            .map_err(Error::instance)?
+        {
+            if deleting {
+                self.record(ni.clone(), &Launch::Terminating { id: instance.id })
+                    .await?;
+                return Err(Error::Terminating);
+            }
+            return self.created(ni.clone(), instance).await;
+        }
+
+        if deleting {
+            return Err(Error::Terminating);
+        }
+        if pending.can_resubmit(Timestamp::now().as_second()) {
+            return self.submit(ni, pending.retry, true).await;
+        }
+        self.waiting(ni, "Waiting for the provider to confirm the launch")
+            .await
+    }
+}
+
+impl Pending {
+    pub(super) fn can_resubmit(&self, now: i64) -> bool {
+        !self.replayed
+            && (RETRY_INTERVAL.as_secs() as i64..RESUBMIT_WINDOW_SECONDS)
+                .contains(&now.saturating_sub(self.started))
     }
 }

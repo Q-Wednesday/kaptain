@@ -37,7 +37,7 @@ async fn stale_ip_counts_expire_without_dropping_other_templates() {
     }];
     availability.update([("subnet-a".into(), Some(0))]);
     availability.update([("subnet-b".into(), Some(10))]);
-    assert_eq!(availability.select(&subnets, None)["a"], None);
+    assert_eq!(availability.select(&subnets)["a"], None);
     tokio::time::advance(SUBNET_IP_TTL).await;
-    assert_eq!(availability.select(&subnets, None)["a"], Some("subnet-a"));
+    assert_eq!(availability.select(&subnets)["a"], Some("subnet-a"));
 }

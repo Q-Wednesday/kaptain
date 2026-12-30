@@ -30,18 +30,14 @@ use crate::model::instance_type::CapacityType;
 use crate::providers::instance::CloudInstance;
 
 impl PreparedTemplates {
-    pub(super) fn into_fleet(
-        self,
-        capacity: CapacityType,
-        client_token: &str,
-    ) -> CreateFleetInputBuilder {
+    pub(super) fn into_fleet(self) -> CreateFleetInputBuilder {
+        let capacity = self.capacity;
         let target = TargetCapacitySpecificationRequest::builder()
             .total_target_capacity(1)
             .default_target_capacity_type(DefaultTargetCapacityType::from(capacity.as_str()))
             .build();
         let request = CreateFleetInput::builder()
             .r#type(FleetType::Instant)
-            .client_token(client_token)
             .target_capacity_specification(target)
             .set_launch_template_configs(Some(self.configs))
             .tag_specifications(tag_specification(ResourceType::Instance, &self.tags))

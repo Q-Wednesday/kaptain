@@ -19,7 +19,7 @@ mod ec2;
 mod mime;
 mod plan;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use aws_config::SdkConfig;
@@ -50,7 +50,6 @@ use self::LaunchTemplateError::Invalid;
 use self::al2023::Cluster;
 use self::ec2::ImageRoot;
 use super::disk::DiskError;
-use super::instance::FleetIdentity;
 use super::{AWSProvider, sdk_error_message};
 use crate::model::instance_type::CapacityType;
 use crate::model::resources::ResourceError;
@@ -144,9 +143,8 @@ impl LaunchSettings {
     }
 }
 
-pub(super) struct PreparedTemplates {
-    pub(super) subnet_ids: BTreeSet<String>,
-    pub(super) excluded_overrides: Vec<usize>,
+pub(crate) struct PreparedTemplates {
+    pub(super) capacity: CapacityType,
     pub(super) configs: Vec<TemplateConfig>,
     pub(super) tags: BTreeMap<String, String>,
 }
@@ -183,7 +181,6 @@ impl AWSProvider {
         instance: &NodeInstance,
         template: &AWSNodeTemplate,
         capacity: CapacityType,
-        replay: Option<&FleetIdentity>,
     ) -> Result<PreparedTemplates, LaunchTemplateError> {
         let status = ready_status(instance, template)?;
         let catalog = self
@@ -196,14 +193,10 @@ impl AWSProvider {
             .get_or_try_init(|| templates.describe_cluster())
             .await?;
         let settings = LaunchSettings::new(template, status, cluster)?;
-        let subnets = catalog
-            .subnets
-            .select(&status.subnets, replay.map(|r| &r.subnet_ids));
-        let (plans, subnet_ids) =
-            plan::build(&catalog, instance, template, subnets, cluster, capacity)?;
+        let subnets = catalog.subnets.select(&status.subnets);
+        let plans = plan::build(&catalog, instance, template, subnets, cluster, capacity)?;
         let mut groups = Vec::with_capacity(plans.len());
-        let mut excluded_overrides = Vec::new();
-        let mut position = 0;
+        let mut insufficient_capacity = false;
         for mut plan in plans {
             let data = plan.template;
             let root = self.image_root(&data.image_id).await?;
@@ -215,25 +208,16 @@ impl AWSProvider {
                 );
                 continue;
             }
-            // The plan order is deterministic and the final Fleet digest still guards replay.
             plan.overrides.retain(|offer| {
-                let index = position;
-                position += 1;
-                let skip = match replay {
-                    Some(recorded) => recorded.excluded_overrides.binary_search(&index).is_ok(),
-                    None => offer
-                        .instance_type()
-                        .zip(offer.availability_zone())
-                        .is_some_and(|(machine, zone)| {
-                            catalog.is_unavailable(machine.as_str(), zone, capacity)
-                        }),
-                };
-                if skip {
-                    excluded_overrides.push(index);
-                }
-                !skip
+                offer
+                    .instance_type()
+                    .zip(offer.availability_zone())
+                    .is_none_or(|(machine, zone)| {
+                        !catalog.is_unavailable(machine.as_str(), zone, capacity)
+                    })
             });
             if plan.overrides.is_empty() {
+                insufficient_capacity = true;
                 continue;
             }
             let key = settings.cache_key(&data);
@@ -250,7 +234,7 @@ impl AWSProvider {
             );
         }
         if groups.is_empty() {
-            if !excluded_overrides.is_empty() {
+            if insufficient_capacity {
                 return Err(LaunchTemplateError::InsufficientCapacity);
             }
             return Err(Invalid(
@@ -258,8 +242,7 @@ impl AWSProvider {
             ));
         }
         Ok(PreparedTemplates {
-            subnet_ids,
-            excluded_overrides,
+            capacity,
             configs: groups,
             tags: settings.tags,
         })

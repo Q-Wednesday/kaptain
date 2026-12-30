@@ -34,7 +34,7 @@ use kube::runtime::watcher::Event;
 use kube::{Api, Client, ResourceExt};
 use serde_json::{Value, json};
 
-use super::launch::{can_replay, retry_choice};
+use super::launch::{Launch, retry_choice};
 use super::metadata::node_update;
 use super::registration::{Registration, registration, registration_update};
 use super::termination::{evict_pods, wait_for_volumes};
@@ -631,11 +631,24 @@ fn only_confirmed_shortages_relax_preferences_or_switch_capacity() {
 }
 
 #[test]
-fn a_lost_response_allows_only_one_bounded_replay() {
-    assert!(!can_replay(0, 1, false));
-    assert!(can_replay(0, 60, false));
-    assert!(!can_replay(0, 60, true));
-    assert!(!can_replay(0, 300, false));
+fn pending_launch_allows_one_retry_between_thirty_seconds_and_five_minutes() {
+    let pending = |replayed: bool| {
+        let mut ni = worker();
+        ni.annotations_mut().insert(
+            ATTEMPT.into(),
+            json!({"state": "pending", "started": 1000, "replayed": replayed}).to_string(),
+        );
+        let Some(Launch::Pending(pending)) = Launch::read(&ni).unwrap() else {
+            panic!("expected a pending launch");
+        };
+        pending
+    };
+    let initial = pending(false);
+    assert!(!initial.can_resubmit(1029));
+    assert!(initial.can_resubmit(1030));
+    assert!(initial.can_resubmit(1299));
+    assert!(!initial.can_resubmit(1300));
+    assert!(!pending(true).can_resubmit(1030));
 }
 
 #[tokio::test]

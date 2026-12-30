@@ -117,7 +117,6 @@ impl AWSProvider {
         settings: &LaunchSettings,
         data: TemplateData,
     ) -> Result<TemplateVersion, LaunchTemplateError> {
-        // A cold cache must resolve the same immutable version for Fleet replay.
         let name = format!("kaptain-v1-{}", URL_SAFE_NO_PAD.encode(key));
         let existing = self
             .ec2
