@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Hard spread constraints for one topology key in a scheduling snapshot.
+//! Hard topology constraints for one topology key in a scheduling snapshot.
 //!
 //! Register the groups needed by the batch, count existing pods once, then
 //! start an independent simulation for each placement or migration attempt.
@@ -62,6 +62,9 @@ use self::index::Namespace;
 use self::snapshot::SnapshotId;
 pub use self::snapshot::{DomainId, DomainMask, GroupId, SnapshotMismatch};
 
+/// A selector registered here also matches pods outside its owner's namespace.
+pub const ALL_NAMESPACES: &str = "*";
+
 /// All groups that count a pod, including groups whose rules the pod does not declare.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Matches {
@@ -73,6 +76,22 @@ impl Matches {
     /// A pod without rules still affects every group that selects it.
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = GroupId> + '_ {
+        self.groups.iter().map(|&index| GroupId {
+            snapshot: self.snapshot,
+            index,
+        })
+    }
+
+    /// Include an explicit membership, such as the owners of an anti-affinity rule.
+    pub fn insert(&mut self, group: GroupId) -> Result<(), SnapshotMismatch> {
+        self.snapshot.check(group.snapshot)?;
+        if !self.groups.contains(&group.index) {
+            self.groups.push(group.index);
+        }
+        Ok(())
     }
 
     fn in_domain<'a>(
@@ -98,6 +117,17 @@ pub struct Constraint {
 struct Group {
     domains: DomainMask,
     counts: Vec<usize>,
+    occupied: BitSet,
+}
+
+impl Group {
+    fn new(domains: &DomainMask, count: usize) -> Self {
+        Self {
+            domains: domains.clone(),
+            counts: vec![0; count],
+            occupied: BitSet::new(),
+        }
+    }
 }
 
 /// Shared counts for equivalent selectors and node inclusion scopes.
@@ -189,12 +219,20 @@ impl<K: Eq + Hash> Topology<K> {
             .bucket(required);
         let index = *bucket.entry((key, domains.clone())).or_insert_with(|| {
             let id = self.groups.len();
-            self.groups.push(Group {
-                domains: domains.clone(),
-                counts: vec![0; self.names.len()],
-            });
+            self.groups.push(Group::new(domains, self.names.len()));
             id
         });
+        Ok(GroupId {
+            snapshot: self.snapshot,
+            index,
+        })
+    }
+
+    /// Allocate a group populated explicitly through [Matches::insert].
+    pub fn unindexed_group(&mut self, domains: &DomainMask) -> Result<GroupId, SnapshotMismatch> {
+        self.snapshot.check(domains.snapshot)?;
+        let index = self.groups.len();
+        self.groups.push(Group::new(domains, self.names.len()));
         Ok(GroupId {
             snapshot: self.snapshot,
             index,
@@ -207,12 +245,17 @@ impl<K: Eq + Hash> Topology<K> {
         &self,
         namespace: &str,
         labels: &BTreeMap<String, String>,
-        matches: impl FnMut(&K) -> bool,
+        mut matches: impl FnMut(&K) -> bool,
     ) -> Matches {
-        let groups = self
+        let mut groups = self
             .namespaces
             .get(namespace)
-            .map_or_else(Vec::new, |index| index.matching(labels, matches));
+            .map_or_else(Vec::new, |index| index.matching(labels, &mut matches));
+        if namespace != ALL_NAMESPACES
+            && let Some(all) = self.namespaces.get(ALL_NAMESPACES)
+        {
+            groups.extend(all.matching(labels, matches));
+        }
         Matches {
             snapshot: self.snapshot,
             groups,
@@ -245,6 +288,7 @@ impl<K: Eq + Hash> Topology<K> {
     pub fn clear_counts(&mut self) {
         for group in &mut self.groups {
             group.counts.fill(0);
+            group.occupied.clear();
         }
     }
 
@@ -261,9 +305,32 @@ impl<K: Eq + Hash> Topology<K> {
             let group = &mut self.groups[id];
             if group.domains.contains(domain) {
                 group.counts[domain.index] += 1;
+                group.occupied.insert(domain.index);
             }
         }
         Ok(())
+    }
+
+    /// Intersect the empty domains of all excluded groups, using one bitmap.
+    /// No exclusions leave the candidate set unrestricted.
+    pub fn empty_domains(
+        &self,
+        groups: &[GroupId],
+    ) -> Result<Option<DomainMask>, SnapshotMismatch> {
+        let Some((&first, rest)) = groups.split_first() else {
+            return Ok(None);
+        };
+        self.snapshot.check(first.snapshot)?;
+        let group = &self.groups[first.index];
+        let mut mask = group.domains.clone();
+        mask.bits.difference_with(&group.occupied);
+        for &id in rest {
+            self.snapshot.check(id.snapshot)?;
+            let group = &self.groups[id.index];
+            mask.bits.intersect_with(&group.domains.bits);
+            mask.bits.difference_with(&group.occupied);
+        }
+        Ok(Some(mask))
     }
 
     pub fn simulate(&self) -> Simulation<'_> {
@@ -365,6 +432,14 @@ impl Simulation<'_> {
             self.snapshot.check(mask.snapshot)?;
         }
         Ok(FirstFail::by_count(candidates, DomainMask::len))
+    }
+
+    /// Check a single proposed destination, including tentative placements.
+    pub fn is_empty_in(&self, group: GroupId, domain: DomainId) -> Result<bool, SnapshotMismatch> {
+        self.snapshot.check(group.snapshot)?;
+        self.snapshot.check(domain.snapshot)?;
+        Ok(self.groups[group.index].domains.contains(domain)
+            && self.counts(group.index)[domain.index] == 0)
     }
 
     /// Filter this key independently. The caller checks all keys on the same host.
