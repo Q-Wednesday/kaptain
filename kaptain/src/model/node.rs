@@ -14,7 +14,11 @@
 
 //! Node identity and taints shared by scheduling, bootstrap and registration.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use k8s_openapi::api::core::v1::{Node, Taint};
+use kaptain_api::core::v1alpha1::NodeInstance;
 pub(crate) use kaptain_api::core::v1alpha1::common::{NO_EXECUTE, NO_SCHEDULE, TAINT_UNREGISTERED};
 pub(crate) use kaptain_api::cpu::CPU_NORMALIZATION_RATIO;
 use kaptain_api::interruption::INTERRUPTION_ANNOTATION;
@@ -100,4 +104,54 @@ pub(crate) fn provider_id(node: &Node) -> Option<&str> {
         .provider_id
         .as_deref()
         .filter(|id| !id.is_empty())
+}
+
+/// A Node can register before its NodeInstance has a status.nodeName.
+pub(crate) struct NodeIndex<'a> {
+    by_name: HashMap<&'a str, &'a Node>,
+    by_provider: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> NodeIndex<'a> {
+    pub(crate) fn new(nodes: &'a [Arc<Node>]) -> Self {
+        let mut by_name = HashMap::new();
+        let mut by_provider = HashMap::new();
+        for node in nodes {
+            if let Some(name) = node.metadata.name.as_deref() {
+                by_name.insert(name, node.as_ref());
+                if let Some(id) = provider_id(node) {
+                    by_provider.insert(id, name);
+                }
+            }
+        }
+        Self {
+            by_name,
+            by_provider,
+        }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&'a Node> {
+        self.by_name.get(name).copied()
+    }
+
+    fn registered_name(&self, instance: &'a NodeInstance) -> Option<&'a str> {
+        let status = instance.status.as_ref()?;
+        status
+            .provider_id
+            .as_deref()
+            .and_then(|id| self.by_provider.get(id).copied())
+            .or(status.node_name.as_deref())
+    }
+
+    pub(crate) fn registered(&self, instance: &'a NodeInstance) -> Option<&'a Node> {
+        self.get(self.registered_name(instance)?)
+    }
+
+    pub(crate) fn take(&mut self, instance: &'a NodeInstance) -> Option<&'a Node> {
+        self.by_name.remove(self.registered_name(instance)?)
+    }
+
+    pub(crate) fn remaining(self) -> impl Iterator<Item = &'a Node> {
+        self.by_name.into_values()
+    }
 }

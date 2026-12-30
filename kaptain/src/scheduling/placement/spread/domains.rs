@@ -19,7 +19,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bit_set::BitSet;
-use k8s_openapi::api::core::v1::{Node, Pod, PodSpec, TopologySpreadConstraint};
+use k8s_openapi::api::core::v1::{Pod, PodSpec, TopologySpreadConstraint};
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_api::core::v1alpha1::node_pool::RequirementOperator;
 use kaptain_topology::{
@@ -30,6 +30,7 @@ use kube::core::{Expression, ParseExpressionError, Selector, SelectorExt};
 
 use super::Target;
 use crate::model::Eligibility;
+use crate::model::node::NodeIndex;
 use crate::model::pod::{completed, node_name};
 use crate::model::requirements::{DOES_NOT_EXIST, IN};
 use crate::scheduling::constraints::PodConstraints;
@@ -55,6 +56,16 @@ pub(super) enum Host<'a> {
 }
 
 impl<'a> Host<'a> {
+    // A nominated pod and its placement target must see the same registered node.
+    pub(super) fn existing(target: Target<'a>, nodes: &NodeIndex<'a>) -> Self {
+        match target {
+            Target::InFlight(ni) if let Some(node) = nodes.registered(ni) => {
+                Self::Existing(Target::Ready(node))
+            }
+            _ => Self::Existing(target),
+        }
+    }
+
     fn label(self, key: &str) -> Option<&'a str> {
         match self {
             Self::Existing(Target::Ready(node)) => node.labels().get(key).map(String::as_str),
@@ -305,15 +316,16 @@ impl<'a> Domains<'a> {
     }
 
     /// Resolve label strings once per batch. Target and offering order stays fixed.
-    pub(super) async fn index_hosts(
+    pub(super) async fn index_hosts<'h>(
         &mut self,
-        targets: &[(&str, Target<'_>)],
+        nodes: &NodeIndex<'h>,
+        targets: &[(&str, Target<'h>)],
         pools: &[PoolView<'_>],
     ) {
         for key in &mut self.keys {
             for &(_, target) in targets {
                 tokio::task::consume_budget().await;
-                key.targets.push(key.domain(Host::Existing(target)));
+                key.targets.push(key.domain(Host::existing(target, nodes)));
             }
             for &pool in pools {
                 let mut values = Vec::with_capacity(pool.indices.len());
@@ -396,26 +408,15 @@ impl<'a> Domains<'a> {
         Ok(())
     }
 
-    pub(super) async fn count<'p>(
+    pub(super) async fn count<'h, 'p>(
         &mut self,
         pods: impl Iterator<Item = (&'p Pod, Option<&'p str>)>,
-        nodes: &[Arc<Node>],
-        instances: &[Arc<NodeInstance>],
+        nodes: &NodeIndex<'h>,
+        instances: &'h [Arc<NodeInstance>],
     ) -> Result<(), SnapshotMismatch> {
-        let nodes: HashMap<_, _> = nodes
-            .iter()
-            .filter_map(|n| Some((n.metadata.name.as_deref()?, Target::Ready(n))))
-            .collect();
         let nominations: HashMap<_, _> = instances
             .iter()
-            .filter_map(|ni| {
-                let name = ni.metadata.name.as_deref()?;
-                let node = ni
-                    .status
-                    .as_ref()
-                    .and_then(|s| nodes.get(s.node_name.as_deref()?));
-                Some((name, node.copied().unwrap_or(Target::InFlight(ni))))
-            })
+            .filter_map(|ni| Some((ni.metadata.name.as_deref()?, Target::InFlight(ni))))
             .collect();
         for (pod, nomination) in pods {
             tokio::task::consume_budget().await;
@@ -423,10 +424,10 @@ impl<'a> Domains<'a> {
                 continue;
             }
             let host = match node_name(pod) {
-                Some(name) => nodes.get(name),
-                None => nomination.and_then(|name| nominations.get(name)),
+                Some(name) => nodes.get(name).map(Target::Ready),
+                None => nomination.and_then(|name| nominations.get(name)).copied(),
             };
-            if let Some(host) = host.copied().map(Host::Existing) {
+            if let Some(host) = host.map(|t| Host::existing(t, nodes)) {
                 for key in &mut self.keys {
                     if let Some(domain) = key.domain(host) {
                         let matches = key.select(pod, |scope| host.included(scope));

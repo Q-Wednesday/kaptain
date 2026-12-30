@@ -22,6 +22,7 @@ use kaptain_topology::{Constraint, DomainId, FirstFail, Simulation, SnapshotMism
 use super::domains::{Domains, Host, Selection};
 use crate::model::Eligibility;
 use crate::model::instance_type::HourlyPrice;
+use crate::model::node::NodeIndex;
 use crate::scheduling::packing::Packer;
 use crate::scheduling::placement::{Placement, Prepared, Search, Target, Targets};
 use crate::scheduling::{BatchMatches, CHECKS_PER_YIELD, Plan};
@@ -39,6 +40,7 @@ struct Pending<'a> {
 }
 
 pub(super) struct Assignment<'h, 'p, 'a> {
+    pub(super) hosts: NodeIndex<'h>,
     pub(super) targets: Targets<'h, 'a>,
     pub(super) batch: BatchMatches<'p, 'a>,
     pub(super) packer: Packer<'a>,
@@ -161,7 +163,8 @@ impl<'a> Assignment<'_, '_, 'a> {
             .await
         {
             Search::Placed(target) => {
-                domains.record(item.pod, Host::Existing(target), selections, simulations)?;
+                let host = Host::existing(target, &self.hosts);
+                domains.record(item.pod, host, selections, simulations)?;
                 return Ok(true);
             }
             Search::Deferred => return Ok(true),
