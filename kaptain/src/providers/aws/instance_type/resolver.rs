@@ -32,6 +32,7 @@ pub(crate) struct ResolvedTemplate {
     specs: Weak<InstanceTypes>,
     prices: Weak<pricing::SpotPrices>,
     shortage_revision: u64,
+    available_zones: Vec<String>,
     pub(crate) types: Arc<[InstanceType]>,
 }
 
@@ -123,6 +124,18 @@ impl InstanceTypeCatalog {
         let specs = Arc::downgrade(&self.types);
         let prices = Arc::downgrade(&self.spot);
         let shortage_revision = self.unavailable.revision();
+        // IP counts can cross zero without changing the template's resourceVersion.
+        let subnets = template
+            .status
+            .as_ref()
+            .map(|s| s.subnets.as_slice())
+            .unwrap_or_default();
+        let zones: BTreeSet<_> = self
+            .subnets
+            .select(subnets, None)
+            .into_iter()
+            .filter_map(|(zone, id)| id.map(|_| zone))
+            .collect();
         if let Some(entry) = cached
             && version.is_some()
             && entry.version == *version
@@ -130,10 +143,16 @@ impl InstanceTypeCatalog {
             && entry.specs.ptr_eq(&specs)
             && entry.prices.ptr_eq(&prices)
             && entry.shortage_revision == shortage_revision
+            && entry
+                .available_zones
+                .iter()
+                .map(String::as_str)
+                .eq(zones.iter().copied())
         {
             return Ok(entry);
         }
-        let mut machines = self.candidates(template, self.types.iter(), |machine, _, _| machine)?;
+        let mut machines =
+            self.candidates(template, &zones, self.types.iter(), |machine, _, _| machine)?;
         machines.retain_mut(|machine| {
             machine.offerings.retain(|offer| {
                 !self.is_unavailable(&machine.name, &offer.zone, offer.capacity_type)
@@ -146,6 +165,7 @@ impl InstanceTypeCatalog {
             specs,
             prices,
             shortage_revision,
+            available_zones: zones.into_iter().map(str::to_owned).collect(),
             types: machines.into(),
         };
         let types = &entry.types;
@@ -172,7 +192,14 @@ impl InstanceTypeCatalog {
         let types = names
             .iter()
             .filter_map(|name| self.types.get_key_value(name));
-        self.candidates(template, types, |machine, image, sizes| {
+        // Launch checks the selected or recorded subnets separately from EC2 availability.
+        let zones = template
+            .status
+            .iter()
+            .flat_map(|s| &s.subnets)
+            .map(|s| s.zone.as_str())
+            .collect();
+        self.candidates(template, &zones, types, |machine, image, sizes| {
             (machine, image, sizes.clone())
         })
     }
@@ -180,6 +207,7 @@ impl InstanceTypeCatalog {
     fn candidates<'a, 't, T>(
         &self,
         template: &'t AWSNodeTemplate,
+        zones: &BTreeSet<&str>,
         types: impl Iterator<Item = (&'a String, &'a InstanceSpec)>,
         select: impl Fn(InstanceType, &'t str, &DiskSizes) -> T,
     ) -> Result<Vec<T>, DiskError> {
@@ -191,7 +219,6 @@ impl InstanceTypeCatalog {
         let Some(status) = &template.status else {
             return Ok(Vec::new());
         };
-        let zones: BTreeSet<_> = status.subnets.iter().map(|s| s.zone.as_str()).collect();
         if zones.is_empty() || status.amis.is_empty() {
             return Ok(Vec::new());
         }
@@ -208,7 +235,7 @@ impl InstanceTypeCatalog {
             };
             for arch in &spec.architectures {
                 if let Some((machine, image)) =
-                    self.resolve_type(template, &zones, name, spec, arch, sizes.kubelet_gib)
+                    self.resolve_type(template, zones, name, spec, arch, sizes.kubelet_gib)
                 {
                     candidates.push(select(machine, image, &sizes));
                 }

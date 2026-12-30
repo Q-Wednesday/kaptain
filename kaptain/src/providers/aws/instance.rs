@@ -16,7 +16,7 @@
 
 mod error;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::operation::create_fleet::builders::CreateFleetInputBuilder;
@@ -65,7 +65,8 @@ pub(crate) struct FleetIdentity {
     digest: String,
     // Older attempts used every override. Keep only skipped positions in the annotation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    excluded_overrides: Vec<usize>,
+    pub(super) excluded_overrides: Vec<usize>,
+    pub(super) subnet_ids: BTreeSet<String>,
 }
 
 impl PreparedTemplates {
@@ -122,6 +123,7 @@ impl PreparedTemplates {
                 templates,
                 digest: URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)),
                 excluded_overrides: self.excluded_overrides.clone(),
+                subnet_ids: self.subnet_ids.clone(),
             },
         })
     }
@@ -231,12 +233,7 @@ impl InstanceProvider for AWSProvider {
             .filter(|v| !v.is_empty())
             .ok_or(Invalid("missing NodePool label"))?;
         let mut prepared = self
-            .ensure_launch_templates(
-                instance,
-                template,
-                capacity,
-                replay.map(|r| r.excluded_overrides.as_slice()),
-            )
+            .ensure_launch_templates(instance, template, capacity, replay)
             .await?;
         if prepared.tags.get(CLUSTER_TAG).map(String::as_str) != self.cluster_name() {
             return Err(Invalid("launch template belongs to another cluster"));

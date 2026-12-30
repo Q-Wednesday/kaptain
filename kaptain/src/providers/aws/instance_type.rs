@@ -37,6 +37,7 @@ use thiserror::Error;
 pub(crate) use resolver::ResolvedTemplate;
 
 use self::DiscoveryError::InvalidResponse;
+use super::subnet::SubnetAvailability;
 use super::{AWSProvider, filter, sdk_error_message};
 use crate::config::default_vm_memory_overhead_bps;
 use crate::labels::{ARCH_AMD64, ARCH_ARM64};
@@ -71,6 +72,7 @@ pub(crate) struct InstanceTypeCatalog {
     types: Arc<InstanceTypes>,
     spot: Arc<pricing::SpotPrices>,
     unavailable: UnavailableOfferings,
+    pub(super) subnets: SubnetAvailability,
 }
 
 struct InstanceSpec {
@@ -275,6 +277,7 @@ impl InstanceTypeCatalog {
             types: Arc::default(),
             spot: Arc::default(),
             unavailable: UnavailableOfferings::default(),
+            subnets: SubnetAvailability::default(),
         }
     }
 

@@ -263,6 +263,34 @@ fn cached_candidates_follow_spot_prices_and_template_status() {
     assert!(missing.types.is_empty());
 }
 
+#[test]
+fn cached_candidates_follow_subnet_exhaustion_and_recovery() {
+    let mut catalog = launch_catalog();
+    let mut template = template(&["us-east-1a", "us-east-1b"]);
+    template.metadata.resource_version = Some("1".into());
+    let mut refresh = |count, cached| {
+        catalog
+            .subnets
+            .update([("subnet-us-east-1a".into(), Some(count))]);
+        catalog.resolve(&template, cached).unwrap()
+    };
+    let original = refresh(10, None);
+    let all = original.types.clone();
+    let unchanged = refresh(1, Some(original));
+    assert!(Arc::ptr_eq(&all, &unchanged.types));
+
+    let filtered = refresh(0, Some(unchanged));
+    assert!(!filtered.types.is_empty());
+    assert!(
+        filtered
+            .types
+            .iter()
+            .flat_map(|m| &m.offerings)
+            .all(|o| o.zone == "us-east-1b")
+    );
+    assert_eq!(refresh(1, Some(filtered)).types, all);
+}
+
 #[tokio::test]
 async fn failed_refresh_keeps_the_last_snapshot_until_recovery() {
     let provider = provider();

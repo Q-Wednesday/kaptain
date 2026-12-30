@@ -14,17 +14,82 @@
 
 //! Resolve subnet selectors through the shared EC2 client.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 use aws_sdk_ec2::error::SdkError;
 use aws_sdk_ec2::operation::describe_subnets::DescribeSubnetsError;
 use aws_sdk_ec2::types::Filter;
 use kaptain_api::aws::v1alpha1::node_template::{Subnet, SubnetSelectorTerm};
 use thiserror::Error;
+use tokio::time::Instant;
 
 use super::{AWSProvider, add_tag_filters, filter, sdk_error_message};
 
 const SUBNET_PAGE_SIZE: i32 = 500;
+// Discovery normally refreshes every minute. Drop observations for subnets no longer selected.
+const SUBNET_IP_TTL: Duration = Duration::from_mins(5);
+
+#[derive(Clone, Default)]
+pub(super) struct SubnetAvailability {
+    counts: Arc<BTreeMap<String, (i32, Instant)>>,
+}
+
+// A zone with no free addresses stays distinguishable from one excluded by placement rules.
+pub(super) type SubnetsByZone<'a> = BTreeMap<&'a str, Option<&'a str>>;
+
+impl SubnetAvailability {
+    pub(super) fn update(&mut self, counts: impl IntoIterator<Item = (String, Option<i32>)>) {
+        let now = Instant::now();
+        let entries = Arc::make_mut(&mut self.counts);
+        entries.retain(|_, (_, expires)| *expires > now);
+        for (id, count) in counts {
+            if let Some(count) = count {
+                entries.insert(id, (count, now + SUBNET_IP_TTL));
+            } else {
+                entries.remove(&id);
+            }
+        }
+    }
+
+    pub(super) fn select<'a>(
+        &self,
+        subnets: &'a [Subnet],
+        replay: Option<&BTreeSet<String>>,
+    ) -> SubnetsByZone<'a> {
+        // Replay the original Fleet request even if IP counts have changed.
+        if let Some(ids) = replay {
+            return subnets
+                .iter()
+                .filter(|s| ids.contains(&s.id))
+                .map(|s| (s.zone.as_str(), Some(s.id.as_str())))
+                .collect();
+        }
+
+        let now = Instant::now();
+        let count = |id: &str| {
+            self.counts
+                .get(id)
+                .filter(|(_, expires)| *expires > now)
+                .map(|(count, _)| *count)
+        };
+        let mut selected = SubnetsByZone::new();
+        for subnet in subnets.iter().filter(|s| !s.id.is_empty()) {
+            let id = subnet.id.as_str();
+            let best = selected.entry(&subnet.zone).or_default();
+            let free = count(id);
+            // Known free capacity wins over an unknown count. Break ties by lowest ID.
+            if free != Some(0)
+                && best.is_none_or(|old| (free, Reverse(id)) > (count(old), Reverse(old)))
+            {
+                *best = Some(id);
+            }
+        }
+        selected
+    }
+}
 
 /// Invalid selectors, EC2 request failures, or incomplete subnet metadata.
 #[derive(Debug, Error)]
@@ -81,10 +146,19 @@ impl AWSProvider {
                     .ok_or(SubnetResolutionError::InvalidResponse(
                         "an Availability Zone",
                     ))?;
-                subnets.insert(id.clone(), Subnet { id, zone });
+                subnets.insert(id, (zone, subnet.available_ip_address_count));
             }
         }
-        Ok(subnets.into_values().collect())
+        // Volatile IP counts should not trigger template status writes or catalog rebuilds.
+        self.instance_types
+            .write()
+            .await
+            .subnets
+            .update(subnets.iter().map(|(id, (_, count))| (id.clone(), *count)));
+        Ok(subnets
+            .into_iter()
+            .map(|(id, (zone, _))| Subnet { id, zone })
+            .collect())
     }
 }
 

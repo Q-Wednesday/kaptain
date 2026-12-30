@@ -14,10 +14,9 @@
 
 //! Match NodeInstance requirements and group EC2 offerings by launch template.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
-use kaptain_api::aws::v1alpha1::node_template::{AWSNodeTemplateStatus, Subnet};
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_api::core::v1alpha1::node_pool::{Requirement, RequirementOperator};
 use kube::ResourceExt;
@@ -30,6 +29,7 @@ use crate::model::requirements::satisfies;
 use crate::model::resources::{RESOURCE_PODS, Requests};
 use crate::providers::aws::disk::DiskSizes;
 use crate::providers::aws::instance_type::InstanceTypeCatalog;
+use crate::providers::aws::subnet::SubnetsByZone;
 
 const NO_OFFERINGS: LaunchTemplateError = Invalid("no EC2 offerings satisfy the NodeInstance");
 
@@ -45,11 +45,11 @@ pub(super) fn build(
     catalog: &InstanceTypeCatalog,
     instance: &NodeInstance,
     template: &AWSNodeTemplate,
-    status: &AWSNodeTemplateStatus,
+    subnets: SubnetsByZone<'_>,
     cluster: &Cluster,
     capacity: CapacityType,
-) -> Result<Vec<Plan>, LaunchTemplateError> {
-    let requirements = resolve_requirements(instance, &status.subnets, capacity)?;
+) -> Result<(Vec<Plan>, BTreeSet<String>), LaunchTemplateError> {
+    let requirements = resolve_requirements(instance, subnets, capacity)?;
     let catalog = catalog
         .clone()
         .with_cpu_baseline(instance.spec.cpu_normalization_baseline.as_deref())?;
@@ -71,7 +71,14 @@ pub(super) fn build(
             overrides,
         });
     }
-    Ok(plans)
+    // Preserve subnet choices before capacity exclusions so replay keeps override positions.
+    let subnet_ids = requirements
+        .subnets
+        .into_values()
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    Ok((plans, subnet_ids))
 }
 
 struct LaunchRequirements<'a> {
@@ -79,17 +86,16 @@ struct LaunchRequirements<'a> {
     rules: Vec<&'a Requirement>,
     labels: &'a BTreeMap<String, String>,
     requests: Requests<'a>,
-    subnets: BTreeMap<&'a str, &'a str>,
+    subnets: SubnetsByZone<'a>,
     capacity: CapacityType,
 }
 
 fn resolve_requirements<'a>(
     instance: &'a NodeInstance,
-    subnets: &'a [Subnet],
+    mut subnets: SubnetsByZone<'a>,
     capacity: CapacityType,
 ) -> Result<LaunchRequirements<'a>, LaunchTemplateError> {
     let labels = instance.labels();
-    let mut subnets = select_subnets(subnets);
     if let Some(zone) = labels.get(LABEL_ZONE) {
         subnets.retain(|z, _| *z == zone);
     }
@@ -129,18 +135,6 @@ fn resolve_requirements<'a>(
     })
 }
 
-// Status has no free IP counts. Pick the lowest subnet ID in each zone.
-fn select_subnets(subnets: &[Subnet]) -> BTreeMap<&str, &str> {
-    let mut selected = BTreeMap::new();
-    for subnet in subnets.iter().filter(|s| !s.id.is_empty()) {
-        let id = selected
-            .entry(subnet.zone.as_str())
-            .or_insert(subnet.id.as_str());
-        *id = (*id).min(subnet.id.as_str());
-    }
-    selected
-}
-
 impl LaunchRequirements<'_> {
     fn matches(&self, machine: &InstanceType) -> bool {
         self.requests.fits_free(&machine.allocatable)
@@ -166,6 +160,7 @@ fn group_offerings<'a>(
     requirements: &LaunchRequirements<'_>,
 ) -> Result<Groups<'a>, LaunchTemplateError> {
     let mut groups = Groups::new();
+    let mut no_match = NO_OFFERINGS;
     for (machine, image_id, disks) in catalog.launch_candidates(template, requirements.names)? {
         if !requirements.matches(&machine) {
             continue;
@@ -180,21 +175,26 @@ fn group_offerings<'a>(
             if offer.capacity_type != requirements.capacity {
                 continue;
             }
-            let Some(subnet) = requirements.subnets.get(offer.zone.as_str()) else {
-                continue;
+            let subnet = match requirements.subnets.get(offer.zone.as_str()) {
+                Some(Some(id)) => *id,
+                Some(None) => {
+                    no_match = LaunchTemplateError::SubnetExhausted;
+                    continue;
+                }
+                None => continue,
             };
             overrides.push(
                 Override::builder()
                     .instance_type(machine.name.as_str().into())
                     .availability_zone(offer.zone)
-                    .subnet_id(*subnet)
+                    .subnet_id(subnet)
                     .build(),
             );
         }
     }
     groups.retain(|_, overrides| !overrides.is_empty());
     if groups.is_empty() {
-        return Err(NO_OFFERINGS);
+        return Err(no_match);
     }
     Ok(groups)
 }
