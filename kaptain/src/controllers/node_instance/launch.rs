@@ -57,10 +57,7 @@ pub(super) enum Launch {
         started: Instant,
         replayed: bool,
     },
-    Instance {
-        id: String,
-        observed: bool,
-    },
+    Instance(String),
     Backoff {
         // No remaining choice means the NI will be released when the delay expires.
         retry: Option<Choice>,
@@ -167,7 +164,7 @@ impl<P: InstanceProvider> Controller<P> {
             }) => {
                 return self.rejected(ni, message.clone()).await;
             }
-            Some(Launch::Instance { id, .. }) => return self.confirm(ni, id).await,
+            Some(Launch::Instance(id)) => return self.confirm(ni, id).await,
             _ => {}
         }
 
@@ -193,7 +190,7 @@ impl<P: InstanceProvider> Controller<P> {
         }
     }
 
-    async fn lookup(
+    pub(super) async fn lookup(
         &self,
         ni: &NodeInstance,
         id: Option<&str>,
@@ -205,13 +202,8 @@ impl<P: InstanceProvider> Controller<P> {
             .await
             .map_err(Error::instance)?;
         if let Some(found) = &instance {
-            self.launches().insert(
-                uid.into(),
-                Launch::Instance {
-                    id: found.id.clone(),
-                    observed: true,
-                },
-            );
+            self.launches()
+                .insert(uid.into(), Launch::Instance(found.id.clone()));
         }
         Ok(instance)
     }
@@ -277,13 +269,8 @@ impl<P: InstanceProvider> Controller<P> {
                     let started = Instant::now();
                     match self.provider.create_instance(plan).await {
                         Ok(instance) => {
-                            self.launches().insert(
-                                uid(ni)?.into(),
-                                Launch::Instance {
-                                    id: instance.id.clone(),
-                                    observed: false,
-                                },
-                            );
+                            self.launches()
+                                .insert(uid(ni)?.into(), Launch::Instance(instance.id.clone()));
                             return self.confirm(ni, &instance.id).await;
                         }
                         Err(error) => (error, Some(started)),
