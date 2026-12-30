@@ -64,6 +64,31 @@ fn placement_filters_offerings_by_domain_without_poisoning_static_candidates()
 }
 
 #[test]
+fn exclusions_distinguish_rule_owners_from_selected_pods() -> Result<(), SnapshotMismatch> {
+    let mut topology = Topology::new();
+    let [a, b] = ["a", "b"].map(|name| topology.domain(name));
+    let domains = topology.mask([a, b])?;
+    let web = topology.group(ALL_NAMESPACES, "web", None, &domains)?;
+    let owners = topology.unindexed_group(&domains)?;
+    let labels = BTreeMap::new();
+    let selected = topology.matching("other", &labels, |_| true);
+    let mut owner = topology.matching("default", &labels, |_| false);
+    owner.insert(owners)?;
+    topology.record(a, &selected)?;
+    let mut sim = topology.simulate();
+    sim.record(b, &owner)?;
+    assert_eq!(topology.empty_domains(&[web])?, Some(topology.mask([b])?));
+    assert!(!sim.is_empty_in(owners, b)?);
+    assert!(sim.remove(b, &owner)?);
+    assert!(sim.is_empty_in(owners, b)?);
+    topology.record(b, &owner)?;
+    assert!(topology.empty_domains(&[web, owners])?.unwrap().is_empty());
+    topology.clear_counts();
+    assert_eq!(topology.empty_domains(&[web, owners])?, Some(domains));
+    Ok(())
+}
+
+#[test]
 fn shared_counts_respect_each_rules_limits_and_self_match() -> Result<(), SnapshotMismatch> {
     let mut topology = Topology::new();
     let [a, b] = ["a", "b"].map(|name| topology.domain(name));
