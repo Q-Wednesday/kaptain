@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{Node, Taint};
+use k8s_openapi::api::networking::v1::ServiceCIDR;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use k8s_openapi::jiff::Timestamp;
@@ -34,22 +36,23 @@ use kube::runtime::watcher::Event;
 use kube::{Api, Client, ResourceExt};
 use serde_json::{Value, json};
 
-use super::launch::{Launch, retry_choice};
+use super::launch::retry_choice;
 use super::metadata::node_update;
 use super::registration::{Registration, registration, registration_update};
 use super::termination::{evict_pods, wait_for_volumes};
-use super::{ATTEMPT, Cleanup, Error, FINALIZER, LiveList, Registrations, cleanup_target, status};
+use super::{Controller, Error, FINALIZER, LiveList, Registrations, status};
 use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::conditions::{
     FAILED, INITIALIZATION_TIMEOUT, INITIALIZED, LAUNCHED, NODE_NOT_READY, READY, REGISTERED,
-    REGISTRATION_TIMEOUT, RESOURCE_NOT_REGISTERED, STARTUP_TAINTS_EXIST, STATUS_FALSE, STATUS_TRUE,
-    current_condition, has_condition,
+    REGISTRATION_TIMEOUT, RELEASED, RESOURCE_NOT_REGISTERED, STARTUP_TAINTS_EXIST, STATUS_FALSE,
+    STATUS_TRUE, current_condition, has_condition,
 };
+use crate::controllers::tests::synced;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_REGISTERED, LABEL_ZONE};
 use crate::model::instance_type::CapacityType::{OnDemand, Spot};
-use crate::providers::aws::AWSProvider;
-use crate::providers::instance::CloudInstance;
+use crate::model::instance_type::{self, CapacityType, InstanceResources};
 use crate::providers::instance::LaunchFailure::{Capacity, Rejected, Retry, Unknown};
+use crate::providers::instance::{CloudInstance, InstanceProvider, LaunchFailure, Termination};
 use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, RETRY_INTERVAL, SharedStore};
 
 #[test]
@@ -126,8 +129,10 @@ fn registration_deadline_survives_reconciliation_and_keeps_ec2_cleanup() {
     assert_eq!(condition.reason, REGISTRATION_TIMEOUT);
     assert_eq!(condition.status, STATUS_FALSE);
     ni.status = Some(updated);
-    assert!(
-        matches!(cleanup_target::<AWSProvider>(&ni).unwrap(), Cleanup::Instance { id, observed: true } if id == "i-test")
+    assert!(!has_condition(&ni, RELEASED));
+    assert_eq!(
+        ni.status.unwrap().provider_id.as_deref(),
+        Some("aws:///us-east-1a/i-test")
     );
 }
 
@@ -630,51 +635,16 @@ fn only_confirmed_shortages_relax_preferences_or_switch_capacity() {
     assert!(retry_choice(&ni, Spot, Capacity).is_none());
 }
 
-#[test]
-fn pending_launch_allows_one_retry_between_thirty_seconds_and_five_minutes() {
-    let pending = |replayed: bool| {
-        let mut ni = worker();
-        ni.annotations_mut().insert(
-            ATTEMPT.into(),
-            json!({"state": "pending", "started": 1000, "replayed": replayed}).to_string(),
-        );
-        let Some(Launch::Pending(pending)) = Launch::read(&ni).unwrap() else {
-            panic!("expected a pending launch");
-        };
-        pending
-    };
-    let initial = pending(false);
-    assert!(!initial.can_resubmit(1029));
-    assert!(initial.can_resubmit(1030));
-    assert!(initial.can_resubmit(1299));
-    assert!(!initial.can_resubmit(1300));
-    assert!(!pending(true).can_resubmit(1030));
-}
-
 #[tokio::test]
 async fn released_launch_reports_failure_and_deletes_only_the_failed_instance() {
     let mut ni = worker();
-    ni.annotations_mut().insert(
-        ATTEMPT.into(),
-        r#"{"state":"created","id":"i-test"}"#.into(),
-    );
-    assert!(matches!(
-        cleanup_target::<AWSProvider>(&ni).unwrap(),
-        Cleanup::Instance {
-            observed: false,
-            ..
-        }
-    ));
     ni.status = Some(status::launch_status(
         &ni,
         STATUS_FALSE,
         "terminated".into(),
     ));
     assert!(has_condition(&ni, FAILED));
-    assert!(matches!(
-        cleanup_target::<AWSProvider>(&ni).unwrap(),
-        Cleanup::Released
-    ));
+    assert!(has_condition(&ni, RELEASED));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let service = tower::service_fn(move |request: http::Request<Body>| {
@@ -704,4 +674,235 @@ async fn released_launch_reports_failure_and_deletes_only_the_failed_instance() 
         rx.try_recv().unwrap()["preconditions"],
         json!({"uid":"worker-uid","resourceVersion":"7"})
     );
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0:?}")]
+struct Failure(LaunchFailure);
+
+struct Fleet {
+    spot: LaunchFailure,
+    on_demand: Result<(), LaunchFailure>,
+    visible: Mutex<Result<bool, LaunchFailure>>,
+    calls: Mutex<Vec<&'static str>>,
+}
+
+fn instance() -> CloudInstance {
+    CloudInstance {
+        id: "i-test".into(),
+        instance_type: Some("worker".into()),
+        zone: Some("zone-a".into()),
+        image_id: None,
+        annotations: BTreeMap::new(),
+        capacity_type: OnDemand,
+        power_state: PowerState::Running,
+    }
+}
+
+impl InstanceProvider for Fleet {
+    type Template = ServiceCIDR;
+    type Request = CapacityType;
+    type Error = Failure;
+
+    fn template_snapshot(_: &ServiceCIDR) -> String {
+        "{}".into()
+    }
+
+    async fn plan_instance(
+        &self,
+        _: &NodeInstance,
+        _: &ServiceCIDR,
+        capacity: CapacityType,
+    ) -> Result<CapacityType, Failure> {
+        Ok(capacity)
+    }
+
+    async fn create_instance(&self, capacity: CapacityType) -> Result<CloudInstance, Failure> {
+        self.calls.lock().unwrap().push(capacity.as_str());
+        if capacity == Spot {
+            return Err(Failure(self.spot));
+        }
+        self.on_demand.map_err(Failure)?;
+        Ok(instance())
+    }
+
+    fn launch_failure(error: &Failure) -> LaunchFailure {
+        error.0
+    }
+
+    async fn get_instance(
+        &self,
+        uid: &str,
+        id: Option<&str>,
+    ) -> Result<Option<CloudInstance>, Failure> {
+        assert_eq!(uid, "worker-uid");
+        if let Some(id) = id {
+            assert_eq!(id, "i-test");
+            self.calls.lock().unwrap().push("by-id");
+            return Ok(Some(instance()));
+        }
+        self.calls.lock().unwrap().push("by-uid");
+        Ok(self
+            .visible
+            .lock()
+            .unwrap()
+            .map_err(Failure)?
+            .then(instance))
+    }
+
+    async fn terminate_instance(&self, _: &str, id: &str) -> Result<Termination, Failure> {
+        assert_eq!(id, "i-test");
+        self.calls.lock().unwrap().push("terminate");
+        Ok(Termination::Terminated)
+    }
+
+    async fn resolve_launch(
+        &self,
+        _: &ServiceCIDR,
+        _: &CloudInstance,
+        _: Option<&str>,
+    ) -> Result<InstanceResources, Failure> {
+        Ok(InstanceResources {
+            capacity: instance_type::Capacity::new(2, 4096),
+            allocatable: Default::default(),
+            cpu_ratio: None,
+        })
+    }
+
+    async fn registration_labels(&self, _: &str) -> Option<BTreeMap<String, String>> {
+        unreachable!()
+    }
+
+    fn provider_id(&self, _: &str, id: &str) -> String {
+        id.into()
+    }
+    fn instance_id(provider_id: &str) -> Option<&str> {
+        Some(provider_id)
+    }
+}
+
+fn launch_controller(
+    spot: LaunchFailure,
+    on_demand: Result<(), LaunchFailure>,
+) -> (Controller<Fleet>, Arc<Mutex<NodeInstance>>) {
+    let mut ni = worker();
+    ni.finalizers_mut().push(FINALIZER.into());
+    let current = Arc::new(Mutex::new(ni));
+    let saved = current.clone();
+    let service = tower::service_fn(move |req: http::Request<Body>| {
+        let saved = saved.clone();
+        async move {
+            let bytes = req.into_body().collect_bytes().await.unwrap();
+            *saved.lock().unwrap() = serde_json::from_slice(&bytes).unwrap();
+            Ok::<_, Infallible>(http::Response::new(Body::from(bytes)))
+        }
+    });
+    let client = Client::new(service, "default");
+    let mut template = ServiceCIDR::default();
+    template.metadata.name = Some("default".into());
+    let controller = Controller {
+        api: Api::all(client.clone()),
+        node_api: Api::all(client.clone()),
+        pod_api: Api::all(client.clone()),
+        attachment_api: Api::all(client.clone()),
+        attachments: LiveList::default(),
+        registrations: Arc::new(Registrations::new(synced([]))),
+        events: Recorder::new(client, FINALIZER.into()),
+        pools: synced([]),
+        templates: synced([template]),
+        launches: Mutex::default(),
+        provider: Arc::new(Fleet {
+            spot,
+            on_demand,
+            visible: Mutex::new(Ok(false)),
+            calls: Mutex::default(),
+        }),
+    };
+    (controller, current)
+}
+
+#[tokio::test(start_paused = true)]
+async fn spot_shortage_falls_back_once_in_the_same_reconcile() {
+    for result in [Ok(()), Err(Capacity)] {
+        let (controller, saved) = launch_controller(Capacity, result);
+        let ni = saved.lock().unwrap().clone();
+        let started = tokio::time::Instant::now();
+        let action = controller.reconcile_launch(&ni).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        if result.is_ok() {
+            assert_eq!(action, Action::await_change());
+            assert_eq!(
+                *controller.provider.calls.lock().unwrap(),
+                ["by-uid", "spot", "on-demand", "by-id"]
+            );
+            let launched = saved.lock().unwrap();
+            assert!(has_condition(&launched, LAUNCHED));
+            assert_eq!(
+                launched.status.as_ref().unwrap().provider_id.as_deref(),
+                Some("i-test")
+            );
+        } else {
+            tokio::time::advance(Duration::from_secs(180)).await;
+            controller.reconcile_launch(&ni).await.unwrap();
+            assert!(has_condition(&saved.lock().unwrap(), RELEASED));
+            assert_eq!(
+                *controller.provider.calls.lock().unwrap(),
+                ["by-uid", "spot", "on-demand"]
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn uncertain_fallback_retries_only_on_demand_after_a_successful_empty_lookup() {
+    for seconds in [29, 30, 299, 300] {
+        let (controller, saved) = launch_controller(Capacity, Err(Unknown));
+        let ni = saved.lock().unwrap().clone();
+        controller.reconcile_launch(&ni).await.unwrap();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        let fleet = &controller.provider;
+        *fleet.visible.lock().unwrap() = Err(Unknown);
+        controller.reconcile_launch(&ni).await.unwrap();
+        *fleet.visible.lock().unwrap() = Ok(false);
+        controller.reconcile_launch(&ni).await.unwrap();
+        let mut expected = vec!["by-uid", "spot", "on-demand", "by-uid", "by-uid"];
+        if (30..300).contains(&seconds) {
+            expected.push("on-demand");
+            tokio::time::advance(RETRY_INTERVAL).await;
+            controller.reconcile_launch(&ni).await.unwrap();
+            expected.push("by-uid");
+        }
+        assert_eq!(*fleet.calls.lock().unwrap(), expected, "at {seconds}s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_recovers_or_cleans_up_by_uid_without_creating_another_instance() {
+    let (controller, saved) = launch_controller(Unknown, Ok(()));
+    let mut ni = saved.lock().unwrap().clone();
+    controller.reconcile_launch(&ni).await.unwrap();
+    assert_eq!(
+        *controller.provider.calls.lock().unwrap(),
+        ["by-uid", "spot"]
+    );
+    ni.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
+    assert!(matches!(
+        controller.cleanup(&ni).await,
+        Err(Error::Terminating)
+    ));
+
+    for deleting in [false, true] {
+        let (restarted, saved) = launch_controller(Unknown, Ok(()));
+        let fleet = &restarted.provider;
+        *fleet.visible.lock().unwrap() = Ok(true);
+        if deleting {
+            restarted.cleanup(&ni).await.unwrap();
+            assert_eq!(*fleet.calls.lock().unwrap(), ["by-uid", "terminate"]);
+        } else {
+            let ni = saved.lock().unwrap().clone();
+            restarted.reconcile_launch(&ni).await.unwrap();
+            assert!(has_condition(&saved.lock().unwrap(), LAUNCHED));
+            assert_eq!(*fleet.calls.lock().unwrap(), ["by-uid"]);
+        }
+    }
 }

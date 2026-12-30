@@ -42,7 +42,7 @@ use crate::controllers::NODE_POOL_SNAPSHOT;
 use crate::controllers::conditions::{
     FAILED, INITIALIZED, LAUNCHED, REGISTERED, STATUS_FALSE, STATUS_TRUE, set_condition, set_ready,
 };
-use crate::controllers::nomination::{ATTEMPT, FINALIZER, NOMINATED_PODS};
+use crate::controllers::nomination::{FINALIZER, NOMINATED_PODS};
 use crate::controllers::tests::synced;
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_TYPE, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::model::instance_type::{
@@ -333,10 +333,10 @@ fn uncertain_status_keeps_the_nomination_until_confirmed_or_expired() {
     node.finalizers_mut().push(FINALIZER.into());
     assert_eq!(nominated(&node, 901), 1);
 
-    node.annotations_mut()
-        .insert(ATTEMPT.into(), "pending".into());
     node.metadata.deletion_timestamp = Some(Time(Timestamp::UNIX_EPOCH));
     assert_eq!(nominated(&node, 901), 1);
+    node.finalizers_mut().clear();
+    assert_eq!(nominated(&node, 901), 0);
     node.metadata.deletion_timestamp = None;
     set_condition(
         &mut node.status.get_or_insert_default().conditions,
