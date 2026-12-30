@@ -14,7 +14,7 @@
 
 //! Match NodeInstance requirements and group EC2 offerings by launch template.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
 use kaptain_api::core::v1alpha1::NodeInstance;
@@ -48,7 +48,7 @@ pub(super) fn build(
     subnets: SubnetsByZone<'_>,
     cluster: &Cluster,
     capacity: CapacityType,
-) -> Result<(Vec<Plan>, BTreeSet<String>), LaunchTemplateError> {
+) -> Result<Vec<Plan>, LaunchTemplateError> {
     let requirements = resolve_requirements(instance, subnets, capacity)?;
     let catalog = catalog
         .clone()
@@ -71,14 +71,7 @@ pub(super) fn build(
             overrides,
         });
     }
-    // Preserve subnet choices before capacity exclusions so replay keeps override positions.
-    let subnet_ids = requirements
-        .subnets
-        .into_values()
-        .flatten()
-        .map(str::to_owned)
-        .collect();
-    Ok((plans, subnet_ids))
+    Ok(plans)
 }
 
 struct LaunchRequirements<'a> {

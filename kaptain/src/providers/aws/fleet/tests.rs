@@ -44,14 +44,14 @@ async fn fleet_selects_the_most_free_ips_in_each_available_zone() {
         ("subnet-c".into(), Some(50)),
     ]);
     let request = provider
-        .plan_instance(&ni, &template, capacity, 1, None)
+        .plan_instance(&ni, &template, capacity)
         .await
         .unwrap()
-        .request
+        .into_fleet()
         .build()
         .unwrap();
     assert_eq!(request.r#type(), Some(&FleetType::Instant));
-    assert_eq!(request.client_token(), Some("ni-uid-1"));
+    assert!(request.client_token().is_none());
     let target = request.target_capacity_specification().unwrap();
     assert_eq!(target.total_target_capacity(), Some(1));
     assert_eq!(
@@ -93,10 +93,10 @@ async fn spot_keeps_both_template_groups_in_the_required_zone() {
     let (provider, ni, template) =
         cached_templates(&["m5.large", "m5.xlarge"], &["us-east-1a"], capacity, 40).await;
     let request = provider
-        .plan_instance(&ni, &template, capacity, 2, None)
+        .plan_instance(&ni, &template, capacity)
         .await
         .unwrap()
-        .request
+        .into_fleet()
         .build()
         .unwrap();
     assert_eq!(

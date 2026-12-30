@@ -46,7 +46,7 @@ impl InstanceSpec {
 }
 
 impl InstanceTypeCatalog {
-    /// Scope CPU units to this snapshot. Other batches and launch replays share the raw catalog.
+    /// Scope CPU units to this snapshot. Other batches share the raw catalog.
     pub(crate) fn with_cpu_baseline(
         mut self,
         name: Option<&str>,
@@ -132,7 +132,7 @@ impl InstanceTypeCatalog {
             .unwrap_or_default();
         let zones: BTreeSet<_> = self
             .subnets
-            .select(subnets, None)
+            .select(subnets)
             .into_iter()
             .filter_map(|(zone, id)| id.map(|_| zone))
             .collect();
@@ -183,7 +183,7 @@ impl InstanceTypeCatalog {
         Ok(entry)
     }
 
-    /// Launch applies shortages after matching requirements, so replay can use the original exclusions.
+    /// Launch applies shortages after matching requirements to distinguish capacity errors.
     pub(in crate::providers::aws) fn launch_candidates<'t>(
         &self,
         template: &'t AWSNodeTemplate,
@@ -192,7 +192,7 @@ impl InstanceTypeCatalog {
         let types = names
             .iter()
             .filter_map(|name| self.types.get_key_value(name));
-        // Launch checks the selected or recorded subnets separately from EC2 availability.
+        // Launch checks the selected subnets separately from EC2 availability.
         let zones = template
             .status
             .iter()

@@ -61,7 +61,6 @@ impl FleetFailure {
             | error_code::INVALID_PARAMETER_COMBINATION
             | error_code::SUBNET_NOT_FOUND
             | error_code::UNSUPPORTED => Self::Rejected,
-            // Includes timeouts, server errors and a token reused with different parameters.
             _ => Self::Unknown,
         }
     }
@@ -83,20 +82,12 @@ pub(crate) enum InstanceError {
     Prepare(#[from] LaunchTemplateError),
     #[error("{0}")]
     Invalid(&'static str),
-    #[error("CreateFleet parameters differ from the recorded attempt")]
-    AttemptChanged,
     #[error("CreateFleet failed: {}", sdk_error_message(.0.as_ref()))]
     Create(#[source] Box<SdkError<RequestError>>),
     #[error("CreateFleet rejected the overrides: {}", first_error(.0))]
     Rejected(Vec<CreateFleetError>),
     #[error("CreateFleet did not identify a single instance")]
     Unknown,
-    #[error("{launch}. Recovery failed: {lookup}")]
-    Recovery {
-        launch: Box<Self>,
-        #[source]
-        lookup: Box<Self>,
-    },
     #[error("DescribeInstances failed: {}", sdk_error_message(.0.as_ref()))]
     Describe(#[source] Box<SdkError<DescribeInstancesError>>),
     #[error("EC2 instance {0} does not belong to this cluster and NodeInstance")]
@@ -116,7 +107,7 @@ impl InstanceError {
             Self::Prepare(LaunchTemplateError::SubnetExhausted) => Some(FleetFailure::Rejected),
             Self::Create(error) => Some(FleetFailure::from_code(error.code())),
             Self::Rejected(errors) => Some(FleetFailure::for_overrides(errors)),
-            Self::Unknown | Self::Recovery { .. } => Some(FleetFailure::Unknown),
+            Self::Unknown => Some(FleetFailure::Unknown),
             _ => None,
         }
     }

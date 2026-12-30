@@ -16,10 +16,9 @@
 
 mod error;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use aws_sdk_ec2::error::ProvideErrorMetadata;
-use aws_sdk_ec2::operation::create_fleet::builders::CreateFleetInputBuilder;
 use aws_sdk_ec2::types::{CreateFleetError, Instance, InstanceLifecycleType, InstanceStateName};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -27,7 +26,6 @@ use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_api::core::v1alpha1::node_instance::PowerState;
 use kube::ResourceExt;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use self::InstanceError::Invalid;
@@ -38,9 +36,7 @@ use super::launch_template::{CLUSTER_TAG, PreparedTemplates};
 use super::{AWSProvider, add_tag_filters, tag_value};
 use crate::labels::LABEL_NODE_POOL;
 use crate::model::instance_type::{CapacityType, InstanceResources};
-use crate::providers::instance::{
-    CloudInstance, InstanceProvider, LaunchAttempt, LaunchFailure, LaunchPlan, Termination,
-};
+use crate::providers::instance::{CloudInstance, InstanceProvider, LaunchFailure, Termination};
 
 pub(super) const NODE_INSTANCE_TAG: &str = "kaptain.sh/nodeinstance-uid";
 pub(super) const SUBNET_ID: &str = "aws.kaptain.sh/subnet-id";
@@ -57,109 +53,44 @@ pub(super) fn valid_user_data_digest(digest: &str) -> bool {
         .is_some_and(|value| URL_SAFE_NO_PAD.decode_slice(value, &mut [0; 32]) == Ok(32))
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct FleetIdentity {
-    client_token: String,
-    templates: Vec<(String, String)>,
-    digest: String,
-    // Older attempts used every override. Keep only skipped positions in the annotation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) excluded_overrides: Vec<usize>,
-    pub(super) subnet_ids: BTreeSet<String>,
-}
-
 impl PreparedTemplates {
-    fn launch_attempt(
-        &self,
-        region: &str,
-        uid: &str,
-        capacity: CapacityType,
-        number: u32,
-    ) -> Result<LaunchAttempt<FleetIdentity>, InstanceError> {
-        let mut templates = Vec::new();
-        let mut overrides = Vec::new();
-        for config in &self.configs {
-            let spec = config
-                .launch_template_specification()
-                .ok_or(Invalid("missing launch template"))?;
-            let id = spec
-                .launch_template_id()
-                .ok_or(Invalid("missing launch template ID"))?;
-            let version = spec
-                .version()
-                .ok_or(Invalid("missing launch template version"))?;
-            templates.push((id.to_owned(), version.to_owned()));
-            overrides.push(
+    fn template_ids(&self) -> Vec<String> {
+        self.configs
+            .iter()
+            .filter_map(|config| {
                 config
-                    .overrides()
-                    .iter()
-                    .map(|o| {
-                        (
-                            o.instance_type().map(|t| t.as_str()),
-                            o.availability_zone(),
-                            o.subnet_id(),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            );
-        }
-        // Version the fixed Fleet policy. Preserve override order and group boundaries.
-        let input = (
-            "instant-v1",
-            region,
-            capacity.as_str(),
-            &templates,
-            overrides,
-            &self.tags,
-        );
-        let bytes =
-            serde_json::to_vec(&input).expect("Fleet identity contains only strings and lists");
-        Ok(LaunchAttempt {
-            number,
-            capacity_type: capacity,
-            identity: FleetIdentity {
-                client_token: format!("{uid}-{number}"),
-                templates,
-                digest: URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)),
-                excluded_overrides: self.excluded_overrides.clone(),
-                subnet_ids: self.subnet_ids.clone(),
-            },
-        })
+                    .launch_template_specification()?
+                    .launch_template_id()
+                    .map(str::to_owned)
+            })
+            .collect()
     }
 }
 
-impl FleetIdentity {
-    fn template_ids(&self) -> Vec<&str> {
-        self.templates.iter().map(|(id, _)| id.as_str()).collect()
-    }
-
-    /// Without an ID we must recheck the submitted templates by name on the next plan.
-    fn missing_templates(&self, errors: &[CreateFleetError]) -> Vec<&str> {
-        let mut missing = Vec::new();
-        for error in errors {
-            if FleetFailure::from_code(error.error_code()) != FleetFailure::TemplateNotFound {
-                continue;
-            }
-            let id = error
-                .launch_template_and_overrides()
-                .and_then(|o| o.launch_template_specification())
-                .and_then(|s| s.launch_template_id());
-            let Some(id) = id else {
-                return self.template_ids();
-            };
-            if let Some((id, _)) = self.templates.iter().find(|(sent, _)| sent == id) {
-                missing.push(id.as_str());
-            }
+// Without an ID, recheck all submitted templates by name on the next plan.
+fn missing_templates<'a>(sent: &'a [String], errors: &[CreateFleetError]) -> Vec<&'a str> {
+    let mut missing = Vec::new();
+    for error in errors {
+        if FleetFailure::from_code(error.error_code()) != FleetFailure::TemplateNotFound {
+            continue;
         }
-        missing
+        let id = error
+            .launch_template_and_overrides()
+            .and_then(|o| o.launch_template_specification())
+            .and_then(|s| s.launch_template_id());
+        let Some(id) = id else {
+            return sent.iter().map(String::as_str).collect();
+        };
+        if let Some(id) = sent.iter().find(|sent| *sent == id) {
+            missing.push(id.as_str());
+        }
     }
+    missing
 }
 
 impl InstanceProvider for AWSProvider {
     type Template = AWSNodeTemplate;
-    type Request = CreateFleetInputBuilder;
-    type Identity = FleetIdentity;
+    type Request = PreparedTemplates;
     type Error = InstanceError;
 
     fn provider_id(&self, zone: &str, id: &str) -> String {
@@ -196,11 +127,7 @@ impl InstanceProvider for AWSProvider {
         self.instance_types().await?.registration_labels(machine)
     }
 
-    fn launch_failure(error: &InstanceError, replayed: bool) -> LaunchFailure {
-        // A rejected API call cannot rule out an earlier accepted request.
-        if replayed && !matches!(error, InstanceError::Rejected(_)) {
-            return LaunchFailure::Unknown;
-        }
+    fn launch_failure(error: &InstanceError) -> LaunchFailure {
         match error.failure() {
             Some(FleetFailure::TemplateNotFound | FleetFailure::Throttled) => LaunchFailure::Retry,
             Some(FleetFailure::Capacity) => LaunchFailure::Capacity,
@@ -220,9 +147,7 @@ impl InstanceProvider for AWSProvider {
         instance: &NodeInstance,
         template: &AWSNodeTemplate,
         capacity: CapacityType,
-        number: u32,
-        replay: Option<&FleetIdentity>,
-    ) -> Result<LaunchPlan<Self>, InstanceError> {
+    ) -> Result<PreparedTemplates, InstanceError> {
         let uid = instance
             .uid()
             .filter(|v| !v.is_empty())
@@ -233,47 +158,35 @@ impl InstanceProvider for AWSProvider {
             .filter(|v| !v.is_empty())
             .ok_or(Invalid("missing NodePool label"))?;
         let mut prepared = self
-            .ensure_launch_templates(instance, template, capacity, replay)
+            .ensure_launch_templates(instance, template, capacity)
             .await?;
         if prepared.tags.get(CLUSTER_TAG).map(String::as_str) != self.cluster_name() {
             return Err(Invalid("launch template belongs to another cluster"));
         }
-        prepared.tags.insert(NODE_INSTANCE_TAG.into(), uid.clone());
+        prepared.tags.insert(NODE_INSTANCE_TAG.into(), uid);
         prepared.tags.insert(LABEL_NODE_POOL.into(), pool.clone());
-        let attempt = prepared.launch_attempt(self.region(), &uid, capacity, number)?;
-        let request = prepared.into_fleet(capacity, &attempt.identity.client_token);
-        Ok(LaunchPlan {
-            request,
-            uid,
-            attempt,
-        })
+        Ok(prepared)
     }
 
-    /// Send only the recorded attempt. An empty lookup after a lost response is
-    /// inconclusive, so never issue a second Fleet request here.
     async fn create_instance(
         &self,
-        plan: LaunchPlan<Self>,
-        recorded: &LaunchAttempt<FleetIdentity>,
+        plan: PreparedTemplates,
     ) -> Result<CloudInstance, InstanceError> {
-        if &plan.attempt != recorded {
-            return Err(InstanceError::AttemptChanged);
-        }
-        let single = single_offering(&plan.request);
-        let capacity = recorded.capacity_type;
-        let result = match plan.request.send_with(&self.ec2).await {
+        let capacity = plan.capacity;
+        let templates = plan.template_ids();
+        let request = plan.into_fleet();
+        let single = single_offering(&request);
+        match request.send_with(&self.ec2).await {
             Ok(output) => {
-                self.invalidate_launch_templates(
-                    &recorded.identity.missing_templates(output.errors()),
-                )
-                .await;
+                self.invalidate_launch_templates(&missing_templates(&templates, output.errors()))
+                    .await;
                 self.fleet_result(output, capacity, single.as_ref()).await
             }
             Err(e) => {
                 match (FleetFailure::from_code(e.code()), single) {
                     (FleetFailure::TemplateNotFound, _) => {
-                        self.invalidate_launch_templates(&recorded.identity.template_ids())
-                            .await;
+                        let ids: Vec<_> = templates.iter().map(String::as_str).collect();
+                        self.invalidate_launch_templates(&ids).await;
                     }
                     (FleetFailure::Capacity, Some(offer)) => {
                         self.record_shortages(capacity, vec![offer]).await;
@@ -282,18 +195,6 @@ impl InstanceProvider for AWSProvider {
                 }
                 Err(InstanceError::Create(Box::new(e)))
             }
-        };
-        let launch = match result {
-            Err(error) if error.failure() == Some(FleetFailure::Unknown) => error,
-            other => return other,
-        };
-        match self.get_instance(&plan.uid, None).await {
-            Ok(Some(instance)) => Ok(instance),
-            Ok(None) => Err(launch),
-            Err(lookup) => Err(InstanceError::Recovery {
-                launch: Box::new(launch),
-                lookup: Box::new(lookup),
-            }),
         }
     }
 

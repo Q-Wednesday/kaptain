@@ -19,8 +19,6 @@ use std::error::Error;
 
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_api::core::v1alpha1::node_instance::PowerState;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use super::NodeTemplate;
 use crate::model::instance_type::{CapacityType, InstanceResources};
@@ -30,29 +28,26 @@ pub(crate) const NODE_TEMPLATE_SNAPSHOT: &str = "kaptain.sh/nodetemplate-snapsho
 pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
     type Template: NodeTemplate;
     type Request: Send;
-    type Identity: Clone + Eq + Serialize + DeserializeOwned + Send + Sync;
     type Error: Error + Send + Sync + 'static;
 
     /// Serialize the template spec with sensitive inputs redacted.
     fn template_snapshot(template: &Self::Template) -> String;
 
-    /// A replay must reproduce the recorded request independently of current shortages.
+    /// Prepare a request without launching an instance.
     fn plan_instance(
         &self,
         instance: &NodeInstance,
         template: &Self::Template,
         capacity: CapacityType,
-        number: u32,
-        replay: Option<&Self::Identity>,
-    ) -> impl Future<Output = Result<LaunchPlan<Self>, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Self::Request, Self::Error>> + Send;
 
+    /// Launch with the NodeInstance UID so the controller can recover a lost response.
     fn create_instance(
         &self,
-        plan: LaunchPlan<Self>,
-        recorded: &LaunchAttempt<Self::Identity>,
+        request: Self::Request,
     ) -> impl Future<Output = Result<CloudInstance, Self::Error>> + Send;
 
-    fn launch_failure(error: &Self::Error, replayed: bool) -> LaunchFailure;
+    fn launch_failure(error: &Self::Error) -> LaunchFailure;
 
     fn get_instance(
         &self,
@@ -83,23 +78,6 @@ pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
     fn instance_id(provider_id: &str) -> Option<&str>;
 }
 
-/// Only the attempt is persisted. The SDK request stays in memory.
-pub(crate) struct LaunchPlan<P: InstanceProvider> {
-    pub(crate) request: P::Request,
-    pub(crate) uid: String,
-    pub(crate) attempt: LaunchAttempt<P::Identity>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct LaunchAttempt<T> {
-    pub(crate) number: u32,
-    pub(crate) capacity_type: CapacityType,
-    // Preserve the existing launch-attempt annotation across controller upgrades.
-    #[serde(flatten)]
-    pub(crate) identity: T,
-}
-
 #[derive(Debug)]
 pub(crate) struct CloudInstance {
     pub(crate) id: String,
@@ -127,6 +105,6 @@ pub(crate) enum LaunchFailure {
     Capacity,
     /// The request failed definitively. Do not retry this NodeInstance.
     Rejected,
-    /// The request may have succeeded. Keep the reservation while recovering the original attempt.
+    /// The request may have succeeded. Look up the instance by UID before releasing the reservation.
     Unknown,
 }

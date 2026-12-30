@@ -15,7 +15,7 @@
 //! Resolve subnet selectors through the shared EC2 client.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,20 +54,7 @@ impl SubnetAvailability {
         }
     }
 
-    pub(super) fn select<'a>(
-        &self,
-        subnets: &'a [Subnet],
-        replay: Option<&BTreeSet<String>>,
-    ) -> SubnetsByZone<'a> {
-        // Replay the original Fleet request even if IP counts have changed.
-        if let Some(ids) = replay {
-            return subnets
-                .iter()
-                .filter(|s| ids.contains(&s.id))
-                .map(|s| (s.zone.as_str(), Some(s.id.as_str())))
-                .collect();
-        }
-
+    pub(super) fn select<'a>(&self, subnets: &'a [Subnet]) -> SubnetsByZone<'a> {
         let now = Instant::now();
         let count = |id: &str| {
             self.counts

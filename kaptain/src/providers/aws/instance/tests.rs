@@ -38,79 +38,6 @@ fn template_snapshot_only_replaces_user_data() {
     );
 }
 
-#[tokio::test]
-async fn replay_requires_the_recorded_fleet_parameters() {
-    let capacity = CapacityType::OnDemand;
-    let (mut provider, ni, mut template) =
-        cached_templates(&["m5.large"], &["us-east-1a"], capacity, 40).await;
-    let plan = provider
-        .plan_instance(&ni, &template, capacity, 1, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        single_offering(&plan.request),
-        Some(("m5.large".into(), "us-east-1a".into()))
-    );
-    let record = serde_json::to_value(&plan.attempt).unwrap();
-    assert_eq!(record["clientToken"], "ni-uid-1");
-    let recorded: LaunchAttempt<FleetIdentity> = serde_json::from_value(record).unwrap();
-    provider
-        .instance_types
-        .get_mut()
-        .subnets
-        .update([("subnet-a".into(), Some(0))]);
-    provider
-        .record_shortages(capacity, vec![("m5.large".into(), "us-east-1a".into())])
-        .await;
-    let replay = provider
-        .plan_instance(&ni, &template, capacity, 1, Some(&recorded.identity))
-        .await
-        .unwrap();
-    assert_eq!(replay.attempt, recorded);
-
-    template.status.as_mut().unwrap().subnets[1].id = "subnet-new".into();
-    assert!(
-        provider
-            .plan_instance(&ni, &template, capacity, 1, Some(&recorded.identity))
-            .await
-            .is_err()
-    );
-    let mut changed = recorded;
-    changed.number += 1;
-    assert!(matches!(
-        provider.create_instance(replay, &changed).await,
-        Err(InstanceError::AttemptChanged)
-    ));
-}
-
-#[tokio::test(start_paused = true)]
-async fn replay_preserves_exclusions_after_the_shortage_expires() {
-    let spot = CapacityType::Spot;
-    let zones = ["us-east-1a", "us-east-1b"];
-    let (provider, ni, template) = cached_templates(&["m5.large"], &zones, spot, 40).await;
-    provider
-        .record_shortages(spot, vec![("m5.large".into(), zones[0].into())])
-        .await;
-    tokio::time::advance(std::time::Duration::from_mins(359)).await;
-    let plan = provider
-        .plan_instance(&ni, &template, spot, 1, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        single_offering(&plan.request),
-        Some(("m5.large".into(), zones[1].into()))
-    );
-    let record = serde_json::to_vec(&plan.attempt).unwrap();
-    let recorded: LaunchAttempt<FleetIdentity> = serde_json::from_slice(&record).unwrap();
-
-    tokio::time::advance(std::time::Duration::from_mins(1)).await;
-    let replay = provider
-        .plan_instance(&ni, &template, spot, 1, Some(&recorded.identity))
-        .await
-        .unwrap();
-    assert_eq!(replay.attempt, recorded);
-}
-
 #[test]
 fn fleet_failures_only_allow_retry_or_fallback_for_consistent_reasons() {
     let classify = |codes: &[&str]| {
@@ -118,7 +45,7 @@ fn fleet_failures_only_allow_retry_or_fallback_for_consistent_reasons() {
             .iter()
             .map(|&code| CreateFleetError::builder().error_code(code).build())
             .collect();
-        AWSProvider::launch_failure(&InstanceError::Rejected(errors), true)
+        AWSProvider::launch_failure(&InstanceError::Rejected(errors))
     };
     let shortage = error_code::INSUFFICIENT_INSTANCE_CAPACITY;
     let subnet_full = error_code::INSUFFICIENT_FREE_ADDRESSES_IN_SUBNET;
@@ -136,13 +63,13 @@ fn fleet_failures_only_allow_retry_or_fallback_for_consistent_reasons() {
 
     let timeout = SdkError::timeout_error(std::io::Error::other("lost response"));
     assert_eq!(
-        AWSProvider::launch_failure(&InstanceError::Create(Box::new(timeout)), false),
+        AWSProvider::launch_failure(&InstanceError::Create(Box::new(timeout))),
         LaunchFailure::Unknown
     );
 }
 
 #[test]
-fn lookup_requires_both_ownership_tags_even_by_id() {
+fn recovery_uses_both_ownership_tags_and_checks_them_even_by_id() {
     let tag = |key: &str, value: &str| Tag::builder().key(key).value(value).build();
     let instance = Instance::builder()
         .instance_id("i-demo")
@@ -157,15 +84,17 @@ fn lookup_requires_both_ownership_tags_even_by_id() {
         .tags(tag(CLUSTER_TAG, "demo"))
         .tags(tag(NODE_INSTANCE_TAG, "ni-uid"))
         .build();
-    for (cluster, uid) in [("other", "ni-uid"), ("demo", "other")] {
-        assert!(matches!(
-            CloudInstance::from_ec2(instance.clone(), cluster, uid, Some("i-demo")),
-            Err(InstanceError::Ownership(_))
-        ));
+    for id in [None, Some("i-demo")] {
+        for (cluster, uid) in [("other", "ni-uid"), ("demo", "other")] {
+            assert!(matches!(
+                CloudInstance::from_ec2(instance.clone(), cluster, uid, id),
+                Err(InstanceError::Ownership(_))
+            ));
+        }
     }
-    let lookup =
-        |instance| CloudInstance::from_ec2(instance, "demo", "ni-uid", Some("i-demo")).unwrap();
+    let lookup = |instance| CloudInstance::from_ec2(instance, "demo", "ni-uid", None).unwrap();
     let found = lookup(instance.clone());
+    assert_eq!(found.id, "i-demo");
     assert_eq!(found.annotations[SUBNET_ID], "subnet-a");
     assert_eq!(found.annotations[SECURITY_GROUP_IDS], "sg-a,sg-b");
 
@@ -182,15 +111,14 @@ async fn mixed_errors_only_invalidate_the_missing_template() {
     let (provider, ni, template) =
         cached_templates(&["m5.large", "m5.xlarge"], &["us-east-1a"], capacity, 40).await;
     let plan = provider
-        .plan_instance(&ni, &template, capacity, 1, None)
+        .plan_instance(&ni, &template, capacity)
         .await
         .unwrap();
-    assert_eq!(single_offering(&plan.request), None);
-    let attempt = &plan.attempt.identity;
-    let ids = attempt.template_ids();
+    let ids = plan.template_ids();
+    assert_eq!(single_offering(&plan.into_fleet()), None);
     assert_eq!(ids.len(), 2);
     let missing = FleetLaunchTemplateSpecification::builder()
-        .launch_template_id(ids[1])
+        .launch_template_id(&ids[1])
         .build();
     let errors = [
         CreateFleetError::builder()
@@ -205,7 +133,7 @@ async fn mixed_errors_only_invalidate_the_missing_template() {
             )
             .build(),
     ];
-    assert_eq!(attempt.missing_templates(&errors), [ids[1]]);
+    assert_eq!(missing_templates(&ids, &errors), [ids[1].as_str()]);
 }
 
 #[tokio::test]
@@ -219,14 +147,11 @@ async fn exhausted_subnets_reject_a_new_launch_without_changing_capacity_type() 
         .subnets
         .update([("subnet-a".into(), Some(0))]);
     let error = provider
-        .plan_instance(&ni, &template, spot, 1, None)
+        .plan_instance(&ni, &template, spot)
         .await
         .err()
         .unwrap();
-    assert_eq!(
-        AWSProvider::launch_failure(&error, false),
-        LaunchFailure::Rejected
-    );
+    assert_eq!(AWSProvider::launch_failure(&error), LaunchFailure::Rejected);
 }
 
 #[tokio::test]
@@ -239,11 +164,11 @@ async fn only_cached_shortages_allow_fallback_before_launch() {
         .await;
     let failure = async |ni: &NodeInstance| {
         let error = provider
-            .plan_instance(ni, &template, spot, 1, None)
+            .plan_instance(ni, &template, spot)
             .await
             .err()
             .unwrap();
-        AWSProvider::launch_failure(&error, false)
+        AWSProvider::launch_failure(&error)
     };
     assert_eq!(failure(&ni).await, LaunchFailure::Capacity);
     ni.spec.requirements[0].values = vec!["missing.type".into()];
