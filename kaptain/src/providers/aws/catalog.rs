@@ -23,6 +23,7 @@ use kube::ResourceExt;
 use tokio::time::sleep;
 
 use super::{AWSProvider, DiscoveryError, InstanceTypeCatalog, ResolvedTemplate};
+use crate::labels::{LABEL_ZONE, VolumeAliases};
 use crate::model::instance_type::{CapacityType, HourlyPrice, InstanceType};
 use crate::providers::NodeTemplate;
 use crate::providers::catalog::InstanceCatalog;
@@ -49,6 +50,8 @@ impl InstanceCatalog for AWSProvider {
     type Template = AWSNodeTemplate;
     type Snapshot = InstanceTypeCatalog;
     type Cached = ResolvedTemplate;
+
+    const VOLUME_TOPOLOGY_ALIASES: VolumeAliases = &[("topology.ebs.csi.aws.com/zone", LABEL_ZONE)];
 
     async fn snapshot(&self, cpu_baseline: Option<&str>) -> Option<Self::Snapshot> {
         self.instance_types()

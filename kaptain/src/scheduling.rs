@@ -26,6 +26,7 @@ use kaptain_api::core::v1alpha1::NodePool;
 use tokio::sync::OnceCell;
 
 pub(crate) use self::batch::BatchMatches;
+pub(crate) use self::constraints::VolumeTopology;
 pub(crate) use self::daemonset::{DaemonOverhead, DaemonPod};
 pub(crate) use self::index::OfferingIndex;
 pub(crate) use self::packing::{Plan, PlannedNode, PoolBudget};

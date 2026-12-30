@@ -22,8 +22,10 @@ use k8s_openapi::api::storage::v1::StorageClass;
 use kube::runtime::reflector::ObjectRef;
 use kube::{Api, Client, ResourceExt};
 
+use crate::labels::VolumeAliases;
 use crate::model::requirements::IN;
 use crate::runtime::{Manager, SharedStore};
+use crate::scheduling::VolumeTopology;
 
 const CLAIM_BOUND: &str = "Bound";
 const CLAIM_PENDING: &str = "Pending";
@@ -32,6 +34,7 @@ const NO_PROVISIONER: &str = "kubernetes.io/no-provisioner";
 const SELECTED_NODE: &str = "volume.kubernetes.io/selected-node";
 
 pub(super) struct VolumeStores {
+    aliases: VolumeAliases,
     claims: SharedStore<PersistentVolumeClaim>,
     volumes: SharedStore<PersistentVolume>,
     classes: SharedStore<StorageClass>,
@@ -39,13 +42,14 @@ pub(super) struct VolumeStores {
 
 pub(super) struct Workload<'a> {
     pub(super) pod: &'a Pod,
-    // None means that binding or topology is still unknown. An empty list is unrestricted.
-    pub(super) selectors: Option<Vec<NodeSelector>>,
+    // None means that binding or topology is still unknown. An empty selector list is unrestricted.
+    pub(super) volumes: Option<VolumeTopology>,
 }
 
 impl VolumeStores {
-    pub(super) fn register(manager: &mut Manager, client: &Client) -> Self {
+    pub(super) fn register(manager: &mut Manager, client: &Client, aliases: VolumeAliases) -> Self {
         Self {
+            aliases,
             claims: manager.store(&Api::all(client.clone())),
             volumes: manager.store(&Api::all(client.clone())),
             classes: manager.store(&Api::all(client.clone())),
@@ -58,13 +62,13 @@ impl VolumeStores {
             tokio::task::consume_budget().await;
             workloads.push(Workload {
                 pod,
-                selectors: self.selectors(pod),
+                volumes: self.topology(pod),
             });
         }
         workloads
     }
 
-    fn selectors(&self, pod: &Pod) -> Option<Vec<NodeSelector>> {
+    fn topology(&self, pod: &Pod) -> Option<VolumeTopology> {
         let mut selectors = Vec::new();
         for volume in pod.spec.as_ref()?.volumes.iter().flatten() {
             let Some(source) = &volume.persistent_volume_claim else {
@@ -74,7 +78,10 @@ impl VolumeStores {
             let claim = self.claims.get_if_ready(&key)?;
             self.resolve_claim(&claim, &mut selectors)?;
         }
-        Some(selectors)
+        Some(VolumeTopology {
+            selectors,
+            aliases: self.aliases,
+        })
     }
 
     fn resolve_claim(

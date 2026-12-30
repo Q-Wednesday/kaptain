@@ -25,14 +25,13 @@ use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
 use super::{Eligibility, OfferingIndex, PoolView, needs_hostname};
-use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_REGION, LABEL_ZONE};
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_REGION, LABEL_ZONE, VolumeAliases};
 use crate::model::node::{
     NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY, TAINT_UNREACHABLE, TAINT_UNSCHEDULABLE,
 };
 use crate::model::requirements::{self, EXISTS, IN, NOT_IN, matches_selector};
 
 const NODE_NAME_FIELD: &str = "metadata.name";
-const EBS_ZONE: &str = "topology.ebs.csi.aws.com/zone";
 const LEGACY_ZONE: &str = "failure-domain.beta.kubernetes.io/zone";
 const LEGACY_REGION: &str = "failure-domain.beta.kubernetes.io/region";
 const EQUAL: &str = "Equal";
@@ -138,10 +137,12 @@ impl<'a> PodConstraints<'a> {
         self.unrestricted() && self.tolerations.contains(&TOLERATE_ALL)
     }
 
-    pub(super) fn require_volumes(&mut self, selectors: &'a [NodeSelector]) {
-        for selector in selectors {
+    pub(super) fn require_volumes(&mut self, volumes: &'a VolumeTopology) {
+        for selector in &volumes.selectors {
             self.required
-                .push(selector_terms(&selector.node_selector_terms, volume_label));
+                .push(selector_terms(&selector.node_selector_terms, |key| {
+                    volumes.catalog_key(key)
+                }));
         }
     }
 
@@ -461,12 +462,23 @@ fn required_terms(spec: &PodSpec) -> Option<&[NodeSelectorTerm]> {
     Some(&required.node_selector_terms)
 }
 
-// New nodes use catalog labels. Ready nodes must match the original volume labels.
-fn volume_label(key: &str) -> &str {
-    match key {
-        EBS_ZONE | LEGACY_ZONE => LABEL_ZONE,
-        LEGACY_REGION => LABEL_REGION,
-        other => other,
+/// Preserve the original selectors for Ready nodes, where the CSI labels must exist.
+pub(crate) struct VolumeTopology {
+    pub(crate) selectors: Vec<NodeSelector>,
+    pub(crate) aliases: VolumeAliases,
+}
+
+impl VolumeTopology {
+    fn catalog_key<'a>(&self, key: &'a str) -> &'a str {
+        match key {
+            LEGACY_ZONE => LABEL_ZONE,
+            LEGACY_REGION => LABEL_REGION,
+            _ => self
+                .aliases
+                .iter()
+                .find_map(|&(alias, target)| (alias == key).then_some(target))
+                .unwrap_or(key),
+        }
     }
 }
 

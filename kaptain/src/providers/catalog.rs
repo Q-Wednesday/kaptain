@@ -17,12 +17,16 @@
 use std::sync::Arc;
 
 use super::NodeTemplate;
+use crate::labels::VolumeAliases;
 use crate::model::instance_type::{CapacityType, HourlyPrice, InstanceType};
 
 pub(crate) trait InstanceCatalog: Send + Sync + 'static {
     type Template: NodeTemplate;
     type Snapshot: Send;
     type Cached: Send;
+
+    /// Applied only when matching volume constraints against catalog or in-flight capacity.
+    const VOLUME_TOPOLOGY_ALIASES: VolumeAliases = &[];
 
     /// A missing catalog defers the batch.
     fn snapshot(
