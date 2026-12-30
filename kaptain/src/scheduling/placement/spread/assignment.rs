@@ -77,14 +77,12 @@ impl<'a> Assignment<'_, '_, 'a> {
         }
         // Earlier drains must fit on Ready capacity before any new launch.
         let (earlier, current) = pending.split_at_mut(reserved);
-        for pod in earlier {
-            tokio::task::consume_budget().await;
-            if !self.attempt(pod, domains, true).await? {
-                return Ok(None);
-            }
+        if self.place(earlier, domains, true).await? != 0 {
+            return Ok(None);
         }
         self.prepare_candidates(current, domains).await?;
-        self.place(current, &ordinary, domains).await?;
+        self.result.deferred += self.place(current, domains, false).await?;
+        self.place_ordinary(&ordinary).await;
         let pools = self.batch.pools;
         let plan = if let Some(limit) = self.cheaper_than {
             let pods = std::mem::take(&mut self.result.unplaced);
@@ -140,18 +138,21 @@ impl<'a> Assignment<'_, '_, 'a> {
     async fn place(
         &mut self,
         pending: &mut [Pending<'a>],
-        ordinary: &[Prepared<'a>],
         domains: &mut Domains<'a>,
-    ) -> Result<(), SnapshotMismatch> {
+        ready_only: bool,
+    ) -> Result<usize, SnapshotMismatch> {
         let mut queue = FirstFail::by_count(pending, |p| p.candidates.count);
         while let Some(i) = queue.current() {
             tokio::task::consume_budget().await;
             let pod = &mut pending[i];
-            let placed = self.attempt(pod, domains, false).await?;
+            let placed = self.attempt(pod, domains, ready_only).await?;
             pod.item.key.allowed.clear();
             queue.finish(placed);
         }
-        self.result.deferred += queue.into_pending().len();
+        Ok(queue.into_pending().len())
+    }
+
+    async fn place_ordinary(&mut self, ordinary: &[Prepared<'a>]) {
         // Unrelated pods have no spread mask. Give constrained replicas first
         // choice of capacity, then use the ordinary placement path.
         for item in ordinary {
@@ -177,7 +178,6 @@ impl<'a> Assignment<'_, '_, 'a> {
                 }
             }
         }
-        Ok(())
     }
 
     async fn attempt(

@@ -67,7 +67,13 @@ impl PlacementBatch<'_, '_> {
                 continue;
             };
             let Some(rules) = domains
-                .rules(pod, item.spec, hosts.clone(), sources)
+                .rules(
+                    pod,
+                    item.spec,
+                    hosts.clone(),
+                    sources,
+                    cheaper_than.is_some(),
+                )
                 .await?
             else {
                 if i < reserved {

@@ -58,8 +58,8 @@ async fn affinity_uses_the_peers_zone_across_pools_and_namespaces() {
 async fn affinity_retries_same_batch_dependencies_but_does_not_bootstrap_cycles() {
     let api = affinity_pod("api", "web", LABEL_ZONE, "");
     let web = web_pod("web");
-    for pods in [[&api, &web], [&web, &api]] {
-        let (placed, _) = place_in_zones(&pods, &mut slots(2), &[], &[], 0).await;
+    for (pods, reserved) in [([&api, &web], 0), ([&web, &api], 0), ([&api, &web], 2)] {
+        let (placed, _) = place_in_zones(&pods, &mut slots(2), &[], &[], reserved).await;
         assert_eq!(placed.ready, 2);
         assert_eq!(placed.ready_nodes.len(), 1);
     }
@@ -149,7 +149,49 @@ async fn self_affinity_waits_for_an_unpinned_nomination_and_requires_a_target_la
 }
 
 #[tokio::test]
-async fn affinity_defers_unsupported_terms_and_relocation() {
+async fn relocation_requires_a_bound_peer_even_when_a_nomination_pins_the_zone() {
+    let api = affinity_pod("api", "web", LABEL_ZONE, "");
+    let first = affinity_pod("web", "web", LABEL_ZONE, "");
+    let pending = web_pod("pending");
+    let east = launching("pending");
+    let mut bound = web_pod("bound");
+    bound.spec.as_mut().unwrap().node_name = Some("west".into());
+    let residents = [(&pending, Some(east.as_ref())), (&bound, None)];
+    let nodes = [worker("east"), worker("west")];
+    for (pod, sources, count, expected) in [
+        (&api, &[][..], 1, Some("east")),
+        (&api, &["source"], 1, None),
+        (&first, &["source"], 1, None),
+        (&api, &["source"], 2, Some("west")),
+    ] {
+        let (placed, _) = PlacementBatch {
+            hosts: &PodHosts::new(&nodes, &[]),
+            reserved: 0,
+            ready: &mut slots(1),
+            in_flight: &mut HashMap::new(),
+            anti_affinity: &AntiAffinity::default(),
+        }
+        .place_with_topology(
+            [(pod, None)].into_iter(),
+            residents[..count].iter().copied(),
+            &[],
+            usize::MAX,
+            None,
+            sources,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(placed.deferred, usize::from(expected.is_none()));
+        assert_eq!(
+            placed.ready_nodes.iter().next().map(String::as_str),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn affinity_defers_unsupported_terms_and_cheaper() {
     let pod = affinity_pod("web", "web", LABEL_ZONE, "");
     let mut multiple = web_pod("multiple");
     multiple.spec.as_mut().unwrap().affinity = Some(

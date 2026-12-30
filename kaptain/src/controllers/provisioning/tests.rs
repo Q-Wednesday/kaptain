@@ -864,6 +864,60 @@ async fn zone_spread_relocation_excludes_the_source_replica_from_counts() {
 }
 
 #[tokio::test]
+async fn relocation_follows_the_peers_new_zone_and_rechecks_ready_capacity() {
+    let mut source = in_flight("");
+    source.status.get_or_insert_default().node_name = Some("source".into());
+    let mut web = job();
+    web.labels_mut().insert("app".into(), "web".into());
+    let spec = web.spec.as_mut().unwrap();
+    spec.node_name = Some("source".into());
+    spec.node_selector = Some([(LABEL_ZONE.into(), "us-east-1a".into())].into());
+    let mut api = unschedulable("api");
+    let spec = api.spec.as_mut().unwrap();
+    spec.node_name = Some("source".into());
+    spec.affinity = Some(
+        serde_saphyr::from_str(
+            r#"
+podAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: topology.kubernetes.io/zone
+      labelSelector: {matchLabels: {app: web}}
+"#,
+        )
+        .unwrap(),
+    );
+    let pods = vec![api, web];
+    let mut scheduler = priced_scheduler(pods.clone(), &source);
+    let mut ready = (*worker()).clone();
+    ready.labels_mut().insert(LABEL_ZONE.into(), "old".into());
+    let mut old = ready.clone();
+    old.metadata.name = Some("source".into());
+    old.spec.as_mut().unwrap().provider_id = Some("test://source".into());
+    Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([old, ready.clone()]);
+
+    // The old zone has room for API, but its only Web peer is moving away.
+    let plan = scheduler.simulate(&["source"], pods.clone()).await.unwrap();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(
+        plan[0].annotations()[NOMINATED_PODS],
+        "default/api,default/job"
+    );
+
+    ready
+        .labels_mut()
+        .insert(LABEL_ZONE.into(), "us-east-1a".into());
+    Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([ready]);
+    let plan = scheduler.simulate(&["source"], pods.clone()).await.unwrap();
+    assert!(plan.is_empty());
+    assert!(
+        scheduler
+            .simulate_cheaper(&[(&source, "source")], pods)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn relocation_respects_earlier_drains_without_launching_for_them() {
     let mut deleting = in_flight("");
     deleting.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
