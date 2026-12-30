@@ -55,7 +55,9 @@ fn workers() -> (NodeInstance, NodePool) {
 #[test]
 fn drift_matches_actual_labels_and_distinguishes_absent_from_unknown() {
     let (ni, pool) = workers();
+    let family = "example.kaptain.sh/instance-family";
     let labels = BTreeMap::from([
+        (family.into(), "general".into()),
         (LABEL_ARCH.into(), "amd64".into()),
         (LABEL_INSTANCE_CPU.into(), "2".into()),
     ]);
@@ -67,6 +69,7 @@ fn drift_matches_actual_labels_and_distinguishes_absent_from_unknown() {
         (rule(LABEL_INSTANCE_TYPE, In, &["m6i.large"]), false),
         (rule(LABEL_CAPACITY_TYPE, In, &["on-demand"]), false),
         (rule(LABEL_ARCH, NotIn, &["amd64"]), false),
+        (rule(family, In, &["general"]), true),
         (rule(LABEL_INSTANCE_CPU, Gte, &["2"]), true),
         (rule(LABEL_INSTANCE_CPU, Gt, &["2"]), false),
         (rule(LABEL_INSTANCE_GPU_COUNT, DoesNotExist, &[]), true),

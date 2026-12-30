@@ -20,14 +20,32 @@ use kaptain_api::aws::v1alpha1::node_template::AMI;
 
 use super::{InstanceSpec, InstanceTypeCatalog};
 use crate::labels::{
-    LABEL_ARCH, LABEL_INSTANCE_CATEGORY, LABEL_INSTANCE_CPU, LABEL_INSTANCE_FAMILY,
-    LABEL_INSTANCE_GENERATION, LABEL_INSTANCE_GPU_COUNT, LABEL_INSTANCE_GPU_MANUFACTURER,
-    LABEL_INSTANCE_MEMORY, LABEL_INSTANCE_SIZE, LABEL_INSTANCE_TYPE, LABEL_OS, LABEL_REGION,
+    LABEL_ARCH, LABEL_INSTANCE_CPU, LABEL_INSTANCE_GPU_COUNT, LABEL_INSTANCE_GPU_MANUFACTURER,
+    LABEL_INSTANCE_MEMORY, LABEL_INSTANCE_TYPE, LABEL_OS, LABEL_REGION,
 };
 use crate::model::requirements::matches_selector;
 use crate::model::resources::{RESOURCE_AMD_GPU, RESOURCE_NVIDIA_GPU};
 
+const LABEL_INSTANCE_FAMILY: &str = "aws.kaptain.sh/instance-family";
+const LABEL_INSTANCE_SIZE: &str = "aws.kaptain.sh/instance-size";
+const LABEL_INSTANCE_CATEGORY: &str = "aws.kaptain.sh/instance-category";
+const LABEL_INSTANCE_GENERATION: &str = "aws.kaptain.sh/instance-generation";
+
 impl InstanceTypeCatalog {
+    pub(in crate::providers::aws) fn is_machine_label(key: &str) -> bool {
+        matches!(
+            key,
+            LABEL_INSTANCE_CPU
+                | LABEL_INSTANCE_MEMORY
+                | LABEL_INSTANCE_GPU_COUNT
+                | LABEL_INSTANCE_GPU_MANUFACTURER
+                | LABEL_INSTANCE_FAMILY
+                | LABEL_INSTANCE_SIZE
+                | LABEL_INSTANCE_CATEGORY
+                | LABEL_INSTANCE_GENERATION
+        )
+    }
+
     pub(crate) fn registration_labels(&self, name: &str) -> Option<BTreeMap<String, String>> {
         Some(self.types.get(name)?.machine_labels(name))
     }

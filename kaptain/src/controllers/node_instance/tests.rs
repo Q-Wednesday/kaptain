@@ -48,7 +48,7 @@ use crate::controllers::conditions::{
     STATUS_TRUE, current_condition, has_condition,
 };
 use crate::controllers::tests::synced;
-use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_REGISTERED, LABEL_ZONE};
+use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_REGISTERED, LABEL_ZONE};
 use crate::model::instance_type::CapacityType::{OnDemand, Spot};
 use crate::model::instance_type::{self, CapacityType, InstanceResources};
 use crate::providers::instance::LaunchFailure::{Capacity, Rejected, Retry, Unknown};
@@ -168,7 +168,8 @@ fn pool_labels_apply_only_changes_since_the_snapshot() {
         serde_json::from_value(json!({
             "templateRef": ni.spec.template_ref,
             "node": {"labels": {"team": "new", "example.com/app": "api", "stable": "v1",
-                                LABEL_ZONE: "az2", LABEL_CAPACITY_TYPE: "spot"},
+                                LABEL_ZONE: "az2", LABEL_CAPACITY_TYPE: "spot",
+                                "example.kaptain.sh/instance-family": "compute"},
                      "taints": snapshot["node"]["taints"]}
         }))
         .unwrap(),
@@ -404,12 +405,13 @@ fn registration_requires_one_node_and_removes_only_the_bootstrap_taint() {
     let ni = launched();
     let mut node = worker_node();
     node.finalizers_mut().push("other".into());
-    let labels = [(LABEL_INSTANCE_FAMILY.into(), "g5".into())].into();
+    let family = "example.kaptain.sh/instance-family";
+    let labels = [(family.into(), "compute".into())].into();
     let updated = registration_update(&ni, &node, labels, false).unwrap();
     assert_eq!(updated.resource_version(), node.resource_version());
     assert_eq!(updated.finalizers(), ["other", FINALIZER]);
     assert_eq!(updated.labels()[LABEL_REGISTERED], "true");
-    assert_eq!(updated.labels()[LABEL_INSTANCE_FAMILY], "g5");
+    assert_eq!(updated.labels()[family], "compute");
     let taints = updated.spec.as_ref().unwrap().taints.as_ref().unwrap();
     assert_eq!(taints.len(), 1);
     assert_eq!(taints[0].key, "dedicated");

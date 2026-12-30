@@ -132,8 +132,8 @@ pub struct DisruptionRecord {
 pub struct NodeProperties {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[x_kube(validation = (
-        "self.all(key, !key.startsWith('kaptain.sh/'))",
-        "kaptain.sh/ labels are reserved. Use spec.requirements for placement constraints"
+        "self.all(key, !key.startsWith('kaptain.sh/') && !key.contains('.kaptain.sh/'))",
+        "Labels under kaptain.sh and its subdomains are reserved. Use spec.requirements for placement constraints"
     ))]
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

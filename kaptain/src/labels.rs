@@ -27,27 +27,33 @@ pub(crate) const LABEL_CAPACITY_TYPE: &str = "kaptain.sh/capacity-type";
 pub(crate) const LABEL_NODE_POOL: &str = "kaptain.sh/nodepool";
 pub(crate) const LABEL_INITIALIZED: &str = "kaptain.sh/initialized";
 pub(crate) const LABEL_INSTANCE_TYPE: &str = "node.kubernetes.io/instance-type";
-pub(crate) const KAPTAIN_LABEL_PREFIX: &str = "kaptain.sh/";
 pub(crate) const LABEL_INSTANCE_CPU: &str = "kaptain.sh/instance-cpu";
 pub(crate) const LABEL_INSTANCE_MEMORY: &str = "kaptain.sh/instance-memory";
 pub(crate) const LABEL_INSTANCE_GPU_COUNT: &str = "kaptain.sh/instance-gpu-count";
 pub(crate) const LABEL_INSTANCE_GPU_MANUFACTURER: &str = "kaptain.sh/instance-gpu-manufacturer";
-pub(crate) const LABEL_INSTANCE_FAMILY: &str = "kaptain.sh/instance-family";
-pub(crate) const LABEL_INSTANCE_SIZE: &str = "kaptain.sh/instance-size";
-pub(crate) const LABEL_INSTANCE_CATEGORY: &str = "kaptain.sh/instance-category";
-pub(crate) const LABEL_INSTANCE_GENERATION: &str = "kaptain.sh/instance-generation";
+
+const KAPTAIN_PREFIX: &str = "kaptain.sh/";
 
 /// Pairs of CSI topology keys and the corresponding instance catalog keys.
 pub(crate) type VolumeAliases = &'static [(&'static str, &'static str)];
 
-pub(crate) fn is_custom_node_key(key: &str) -> bool {
-    if key.starts_with(KAPTAIN_LABEL_PREFIX) {
-        return false;
-    }
+pub(crate) fn is_kaptain_label(key: &str) -> bool {
+    key.starts_with(KAPTAIN_PREFIX) || key.contains(".kaptain.sh/")
+}
+
+pub(crate) fn is_custom_node_label(key: &str) -> bool {
+    !is_kaptain_label(key) && !is_kubernetes_key(key)
+}
+
+pub(crate) fn is_custom_taint_key(key: &str) -> bool {
+    !key.starts_with(KAPTAIN_PREFIX) && !is_kubernetes_key(key)
+}
+
+fn is_kubernetes_key(key: &str) -> bool {
     let Some((domain, _)) = key.split_once('/') else {
-        return true;
+        return false;
     };
-    !matches!(domain, "kubernetes.io" | "k8s.io")
-        && !domain.ends_with(".kubernetes.io")
-        && !domain.ends_with(".k8s.io")
+    matches!(domain, "kubernetes.io" | "k8s.io")
+        || domain.ends_with(".kubernetes.io")
+        || domain.ends_with(".k8s.io")
 }

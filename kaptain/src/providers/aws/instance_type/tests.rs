@@ -27,12 +27,13 @@ use kaptain_api::aws::v1alpha1::AWSNodeTemplate;
 use kaptain_api::aws::v1alpha1::node_template::{AMI, AMIFamily, Subnet, VolumeType};
 
 use super::*;
-use crate::labels::{KAPTAIN_LABEL_PREFIX, LABEL_ARCH, LABEL_INSTANCE_FAMILY, LABEL_REGION};
+use crate::labels::{LABEL_ARCH, LABEL_REGION};
 use crate::model::requirements::IN;
 use crate::model::resources::{
     RESOURCE_CPU, RESOURCE_EPHEMERAL_STORAGE, RESOURCE_MEMORY, RESOURCE_PODS,
 };
 use crate::providers::aws::AMIS_READY;
+use crate::providers::drift::DriftProvider;
 use crate::runtime::conditions::{STATUS_FALSE, STATUS_TRUE};
 
 pub(in crate::providers::aws) fn template(zones: &[&str]) -> AWSNodeTemplate {
@@ -400,9 +401,12 @@ fn resolves_only_compatible_images_and_subnet_zones_with_kubelet_reservations() 
     let machine = &types[0];
     assert_eq!(machine.labels[LABEL_REGION], "us-east-1");
     let labels = catalog.registration_labels("m5.large").unwrap();
-    assert_eq!(labels[LABEL_INSTANCE_FAMILY], "m5");
+    assert_eq!(labels["aws.kaptain.sh/instance-family"], "m5");
+    assert_eq!(labels["aws.kaptain.sh/instance-category"], "m");
+    assert_eq!(labels["aws.kaptain.sh/instance-generation"], "5");
+    assert_eq!(labels["aws.kaptain.sh/instance-size"], "large");
     let mut expected = machine.labels.clone();
-    expected.retain(|key, _| key.starts_with(KAPTAIN_LABEL_PREFIX));
+    expected.retain(|key, _| AWSProvider::is_machine_label(key));
     assert_eq!(labels, expected);
     assert_eq!(machine.offerings.len(), 1);
     assert_eq!(machine.offerings[0].zone, "us-east-1b");
