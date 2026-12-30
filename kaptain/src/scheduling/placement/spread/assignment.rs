@@ -57,7 +57,7 @@ impl<'a> Assignment<'_, '_, 'a> {
         let mut ordinary = Vec::new();
         for (i, (item, rules)) in items.into_iter().enumerate() {
             tokio::task::consume_budget().await;
-            let selections = domains.selections(item.pod, &rules)?;
+            let selections = domains.selections(item.pod, rules)?;
             if selections.iter().any(|s| domains.keys[s.key].unresolved(s)) {
                 if i < reserved {
                     return Ok(None);
@@ -105,7 +105,7 @@ impl<'a> Assignment<'_, '_, 'a> {
     }
 
     // Resident and reserved anti-affinity exclusions cannot reopen within a pass.
-    // Spread skew can change on every placement, so only apply it in attempt().
+    // Affinity and spread can open new domains after another pod lands.
     async fn prepare_candidates(
         &mut self,
         pending: &mut [Pending<'a>],
@@ -116,7 +116,7 @@ impl<'a> Assignment<'_, '_, 'a> {
             tokio::task::consume_budget().await;
             let item = &mut pod.item;
             for s in &pod.selections {
-                item.key.allowed.push(domains.allowed(s, None)?);
+                item.key.allowed.push(domains.projection(s)?);
             }
             let reusable = item.reusable();
             if let Some(choice) = cached.get(&item.key).filter(|_| reusable) {
@@ -187,18 +187,19 @@ impl<'a> Assignment<'_, '_, 'a> {
         ready_only: bool,
     ) -> Result<bool, SnapshotMismatch> {
         let item = &mut pending.item;
+        let pod = item.pod;
         let selections = &pending.selections;
         let replacement = self.cheaper_than.is_some();
-        let mut reuse = true;
         for selection in selections {
             let key = &domains.keys[selection.key];
-            let filter = domains.allowed(selection, selection.rule.as_ref())?;
-            let Some(mask) = &filter.mask else { continue };
-            if mask.is_empty() {
-                if key.fixed() && !filter.allow_missing {
-                    return Ok(false);
-                }
-                reuse &= key.fixed();
+            let filter = domains.allowed(selection)?;
+            if filter.mask.is_none() && filter.allow_missing {
+                continue;
+            }
+            if filter.mask.as_ref().is_some_and(|m| m.is_empty())
+                && (!filter.allow_new_host || (key.fixed() && !filter.allow_missing))
+            {
+                return Ok(false);
             }
             item.key.allowed.push(filter);
         }
@@ -223,7 +224,7 @@ impl<'a> Assignment<'_, '_, 'a> {
         {
             Search::Placed(target) => {
                 let host = Host::Existing(target.registered());
-                domains.record(item.pod, host, None, selections)?;
+                domains.record(pod, host, None, selections)?;
                 return Ok(true);
             }
             Search::Deferred => return Ok(!ready_only),
@@ -249,15 +250,14 @@ impl<'a> Assignment<'_, '_, 'a> {
             let Some((choice, demand)) = choices.next() else {
                 return Ok(false);
             };
-            self.result.unplaced.push((item.pod, demand));
+            self.result.unplaced.push((pod, demand));
             (choice, None)
         } else {
-            let eligible =
-                reuse.then_some(|i| allowed.iter().all(|a| domains.keys[a.key].permits(a, i)));
+            let policy = domains.packing_policy(allowed);
             let anti = self.targets.anti_affinity;
             let Ok((choice, index)) = self
                 .packer
-                .add(&mut self.batch, item.pod, choices, anti, eligible)
+                .add(&mut self.batch, pod, choices, anti, policy)
                 .await
             else {
                 return Ok(false);
@@ -268,7 +268,7 @@ impl<'a> Assignment<'_, '_, 'a> {
         if let Some(i) = plan {
             domains.reserve(i, pool, id)?;
         }
-        domains.record(item.pod, host, plan, selections)?;
+        domains.record(pod, host, plan, selections)?;
         Ok(true)
     }
 

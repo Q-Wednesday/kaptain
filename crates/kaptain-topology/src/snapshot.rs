@@ -60,6 +60,14 @@ pub struct DomainMask {
 }
 
 impl DomainMask {
+    /// Retain only domains present in both masks. If the snapshots differ,
+    /// return [SnapshotMismatch] without changing this mask.
+    pub fn intersect_with(&mut self, other: &Self) -> Result<(), SnapshotMismatch> {
+        self.snapshot.check(other.snapshot)?;
+        self.bits.intersect_with(&other.bits);
+        Ok(())
+    }
+
     pub fn contains(&self, domain: DomainId) -> bool {
         self.snapshot == domain.snapshot && self.bits.contains(domain.index)
     }

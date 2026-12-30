@@ -1,0 +1,200 @@
+// Copyright 2026 The Kaptain Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+
+fn affinity_pod(app: &str, peer: &str, topology: &str, extra: &str) -> Pod {
+    let mut pod = web_pod(app);
+    pod.labels_mut().insert("app".into(), app.into());
+    pod.spec.as_mut().unwrap().affinity = Some(
+        serde_saphyr::from_str(&format!(
+            r#"
+podAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: {topology}
+      labelSelector: {{matchLabels: {{app: {peer}}}}}
+      {extra}
+"#
+        ))
+        .unwrap(),
+    );
+    pod
+}
+
+#[tokio::test]
+async fn affinity_uses_the_peers_zone_across_pools_and_namespaces() {
+    let mut peer = web_pod("web");
+    peer.metadata.namespace = Some("other".into());
+    peer.spec.as_mut().unwrap().node_name = Some("west".into());
+    let east = ZonePool::new("east", 10, 1);
+    let west = ZonePool::new("west", 10, 2);
+    let pools = [east.view(), west.view()];
+    for (scope, expected) in [
+        ("", None),
+        ("namespaces: [default, other]", Some(1)),
+        ("namespaceSelector: {}", Some(1)),
+        ("namespaceSelector: {matchLabels: {team: blue}}", None),
+    ] {
+        let api = affinity_pod("api", "web", LABEL_ZONE, scope);
+        let (placed, plan) =
+            place_in_zones(&[&api], &mut slots(0), &[(&peer, None)], &pools, 0).await;
+        assert_eq!(plan.nodes.first().map(|node| node.pool), expected);
+        assert_eq!(placed.deferred, usize::from(expected.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn affinity_retries_same_batch_dependencies_but_does_not_bootstrap_cycles() {
+    let api = affinity_pod("api", "web", LABEL_ZONE, "");
+    let web = web_pod("web");
+    for pods in [[&api, &web], [&web, &api]] {
+        let (placed, _) = place_in_zones(&pods, &mut slots(2), &[], &[], 0).await;
+        assert_eq!(placed.ready, 2);
+        assert_eq!(placed.ready_nodes.len(), 1);
+    }
+    let cycle = affinity_pod("web", "api", LABEL_ZONE, "");
+    let (placed, plan) = launch(&[&api, &cycle], None).await;
+    assert_eq!(placed.deferred, 2);
+    assert!(plan.nodes.is_empty());
+}
+
+fn two_zones(slots: i64) -> ZonePool {
+    let mut pool = ZonePool::new("east", 10, 1);
+    pool.machine.allocatable.insert(RESOURCE_PODS.into(), slots);
+    let mut west = pool.machine.offerings[0].clone();
+    west.zone = "west".into();
+    west.price = Some(HourlyPrice(2));
+    pool.machine.offerings.push(west);
+    pool
+}
+
+#[tokio::test]
+async fn self_affinity_pins_one_zone_and_cannot_restart_in_another() {
+    let pool = two_zones(1);
+    let pools = [PoolView {
+        indices: &[(0, 0), (0, 1)],
+        budget: PoolBudget {
+            nodes: 2,
+            cores: 2,
+            memory_mib: 2048,
+        },
+        ..pool.view()
+    }];
+    let a = affinity_pod("web", "web", LABEL_ZONE, "");
+    let mut b = a.clone();
+    b.metadata.name = Some("second".into());
+    let (_, plan) = plan_replicas(&[&a, &b], &pools, None).await.unwrap();
+    assert_eq!(plan.nodes.len(), 2);
+    for node in plan.nodes {
+        let (spec, _) = node.to_spec(&pools);
+        let zone = spec
+            .requirements
+            .iter()
+            .find(|r| r.key == LABEL_ZONE)
+            .unwrap();
+        assert_eq!(zone.values, ["east"]);
+    }
+    b.spec.as_mut().unwrap().node_selector = Some([(LABEL_ZONE.into(), "west".into())].into());
+    let mut peer = web_pod("resident");
+    peer.spec.as_mut().unwrap().node_name = Some("east".into());
+    let (placed, plan) = place_in_zones(&[&b], &mut slots(1), &[(&peer, None)], &pools, 0).await;
+    assert_eq!(placed.deferred, 1);
+    assert!(plan.nodes.is_empty());
+}
+
+#[tokio::test]
+async fn hostname_affinity_can_only_reuse_the_matching_plan() {
+    let api = affinity_pod("api", "web", LABEL_HOSTNAME, "");
+    let web = affinity_pod("web", "web", LABEL_HOSTNAME, "");
+    let mut east = ZonePool::new("east", 10, 1);
+    let west = ZonePool::new("west", 10, 2);
+    for slots in [1, 2] {
+        east.machine.allocatable.insert(RESOURCE_PODS.into(), slots);
+        let (placed, plan) = plan_replicas(&[&api, &web], &[east.view(), west.view()], None)
+            .await
+            .unwrap();
+        assert_eq!(plan.nodes.len(), 1);
+        assert_eq!(plan.nodes[0].pods.len(), slots as usize);
+        assert_eq!(placed.deferred, usize::from(slots == 1));
+    }
+}
+
+#[tokio::test]
+async fn self_affinity_waits_for_an_unpinned_nomination_and_requires_a_target_label() {
+    let web = web_pod("reserved");
+    let mut instance = launching("pending");
+    Arc::make_mut(&mut instance).spec.requirements.clear();
+    let pending = affinity_pod("web", "web", LABEL_ZONE, "");
+    let missing = affinity_pod("other", "other", "example.com/rack", "");
+    let (placed, _) = place_in_zones(
+        &[&pending, &missing],
+        &mut slots(1),
+        &[(&web, Some(&instance))],
+        &[],
+        0,
+    )
+    .await;
+    assert_eq!(placed.deferred, 2);
+}
+
+#[tokio::test]
+async fn affinity_defers_unsupported_terms_and_relocation() {
+    let pod = affinity_pod("web", "web", LABEL_ZONE, "");
+    let mut multiple = web_pod("multiple");
+    multiple.spec.as_mut().unwrap().affinity = Some(
+        serde_saphyr::from_str(
+            r#"
+podAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - {topologyKey: topology.kubernetes.io/zone, labelSelector: {}}
+    - {topologyKey: kubernetes.io/hostname, labelSelector: {}}
+"#,
+        )
+        .unwrap(),
+    );
+    for (pending, limit) in [(&multiple, None), (&pod, Some(HourlyPrice(20)))] {
+        let (placed, plan) = launch(&[pending], limit).await;
+        assert_eq!(placed.deferred, 1);
+        assert!(plan.nodes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn deferred_affinity_leaves_other_pods_free_to_share_the_only_node() {
+    let mut api = affinity_pod(
+        "api",
+        "web",
+        LABEL_ZONE,
+        "namespaceSelector: {matchLabels: {team: blue}}",
+    );
+    api.spec.as_mut().unwrap().topology_spread_constraints =
+        replica("rules").spec.unwrap().topology_spread_constraints;
+    let web = web_pod("web");
+    let mut worker = web_pod("worker");
+    worker.labels_mut().insert("app".into(), "worker".into());
+    worker.spec.as_mut().unwrap().node_selector = Some([(LABEL_ZONE.into(), "west".into())].into());
+
+    // The deferred API's spread selector must not pin Web to the cheaper east zone.
+    let pool = two_zones(2);
+    let pools = [PoolView {
+        indices: &[(0, 0), (0, 1)],
+        ..pool.view()
+    }];
+    let (placed, plan) = plan_replicas(&[&api, &web, &worker], &pools, None)
+        .await
+        .unwrap();
+    assert_eq!(placed.deferred, 1);
+    assert_eq!(plan.nodes.len(), 1);
+    assert_eq!(plan.nodes[0].pods, [&web, &worker]);
+}

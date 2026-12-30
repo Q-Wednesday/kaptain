@@ -141,6 +141,13 @@ impl Group {
     }
 }
 
+/// Reuse checks apply only to existing plans. A new plan gets a fresh hostname.
+pub(super) enum PackingPolicy<F> {
+    NewOnly,
+    ReuseOnly(F),
+    ReuseOrCreate(F),
+}
+
 /// Reserve quota as soon as a placement is accepted. Only successful nodes
 /// can contribute replicas to a subsequent spread decision.
 pub(super) struct Packer<'a> {
@@ -166,25 +173,22 @@ impl<'a> Packer<'a> {
         anti_affinity: &AntiAffinity,
     ) {
         let choices = std::iter::once(((), demand));
-        match self
-            .add(batch, pod, choices, anti_affinity, Some(|_| true))
-            .await
-        {
+        let policy = PackingPolicy::ReuseOrCreate(|_| true);
+        match self.add(batch, pod, choices, anti_affinity, policy).await {
             Ok(_) => {}
             Err(Eligibility::Deferred) => self.plan.deferred += 1,
             Err(_) => self.plan.rejected += 1,
         }
     }
 
-    /// Try every compatible plan before reserving quota for the first feasible
-    /// launch. Pass no filter when only a fresh node can satisfy the demand.
+    /// Try eligible plans first. A hostname dependency can forbid a fresh launch.
     pub(super) async fn add<T>(
         &mut self,
         batch: &mut BatchMatches<'_, 'a>,
         pod: &'a Pod,
         choices: impl Iterator<Item = (T, Demand<'a>)> + Send,
         anti_affinity: &AntiAffinity,
-        eligible: Option<impl Fn(usize) -> bool>,
+        policy: PackingPolicy<impl Fn(usize) -> bool>,
     ) -> Result<(T, usize), Eligibility> {
         let spec = pod.spec.as_ref().ok_or(Eligibility::Deferred)?;
         let mut fallback = None;
@@ -215,7 +219,10 @@ impl<'a> Packer<'a> {
                 continue;
             }
             for (i, node) in nodes.iter_mut().enumerate().skip(group.cursor) {
-                let Some(eligible) = &eligible else { break };
+                let eligible = match &policy {
+                    PackingPolicy::NewOnly => break,
+                    PackingPolicy::ReuseOnly(check) | PackingPolicy::ReuseOrCreate(check) => check,
+                };
                 tokio::task::consume_budget().await;
                 // Skew can change. Only permanent failures advance the cursor.
                 if !eligible(i) {
@@ -234,11 +241,12 @@ impl<'a> Packer<'a> {
                     group.cursor += 1;
                 }
             }
-            if fallback.is_none()
+            if !matches!(policy, PackingPolicy::ReuseOnly(_))
+                && fallback.is_none()
                 && let Some((pool, options)) = group.best(batch.pools, &self.quotas)
             {
                 fallback = Some((key, pool, options, demand.requests));
-                if nodes.is_empty() || eligible.is_none() {
+                if nodes.is_empty() || matches!(policy, PackingPolicy::NewOnly) {
                     break;
                 }
             }
