@@ -27,7 +27,7 @@ use kube::ResourceExt;
 
 pub(crate) use self::anti_affinity::AntiAffinity;
 use self::anti_affinity::PodScope;
-use super::constraints::{PodConstraints, matches_volumes};
+use super::constraints::{PodConstraints, VolumeTopology, matches_volumes};
 use super::{CHECKS_PER_YIELD, Eligibility, needs_hostname, needs_workload_state};
 use crate::model::resources::{Allocatable, Requests, ResourceError};
 
@@ -59,13 +59,13 @@ pub(crate) struct Demand<'a> {
 impl<'a> Demand<'a> {
     pub(super) fn prepare(
         spec: &'a PodSpec,
-        volumes: Option<&'a [NodeSelector]>,
+        volumes: Option<&'a VolumeTopology>,
         spread_resolved: bool,
         scope: PodScope<'a>,
     ) -> Result<Self, ResourceError> {
         let mut constraints = PodConstraints::new(spec);
-        if let Some(selectors) = volumes {
-            constraints.require_volumes(selectors);
+        if let Some(volumes) = volumes {
+            constraints.require_volumes(volumes);
         }
         Ok(Self {
             scope,
@@ -93,7 +93,7 @@ impl<'a> Placement<'a> {
     fn prepare(
         &mut self,
         pod: &'a Pod,
-        volumes: Option<&'a [NodeSelector]>,
+        volumes: Option<&'a VolumeTopology>,
         spread_resolved: bool,
         anti_affinity: &AntiAffinity,
     ) -> Option<Prepared<'a>> {
@@ -105,7 +105,7 @@ impl<'a> Placement<'a> {
             Ok(demand) if !demand.unresolved => Some(Prepared {
                 pod,
                 spec,
-                volumes: volumes.unwrap_or_default(),
+                volumes: volumes.map_or(&[], |v| v.selectors.as_slice()),
                 key: CursorKey {
                     demand,
                     allowed: Vec::new(),
@@ -179,7 +179,7 @@ pub(crate) struct PlacementBatch<'h> {
 impl PlacementBatch<'_> {
     pub(crate) async fn place<'a>(
         self,
-        pods: impl ExactSizeIterator<Item = (&'a Pod, Option<&'a [NodeSelector]>)>,
+        pods: impl ExactSizeIterator<Item = (&'a Pod, Option<&'a VolumeTopology>)>,
         budget: usize,
     ) -> Placement<'a> {
         let mut result = Placement::default();

@@ -28,11 +28,14 @@ use crate::controllers::tests::synced;
 use crate::labels::LABEL_ZONE;
 use crate::model::instance_type::InstanceType;
 use crate::model::resources::RESOURCE_PODS;
+use crate::providers::aws::AWSProvider;
+use crate::providers::catalog::InstanceCatalog;
 use crate::scheduling::{PoolBudget, PoolView};
 
 impl Default for VolumeStores {
     fn default() -> Self {
         Self {
+            aliases: &[],
             claims: synced([]),
             volumes: synced([]),
             classes: synced([]),
@@ -96,6 +99,7 @@ allowedTopologies:
     )
     .unwrap();
     VolumeStores {
+        aliases: AWSProvider::VOLUME_TOPOLOGY_ALIASES,
         claims: synced([
             claim("data", "{volumeName: data}", "Bound"),
             claim("generic", "{volumeName: generic}", "Bound"),
@@ -203,6 +207,27 @@ async fn volume_topology_checks_real_node_labels_and_every_possible_launch_zone(
     assert_eq!(result.ready, 1);
     assert_eq!(result.unplaced.len(), 1);
     assert_eq!(result.unplaced[0].0, &db);
+}
+
+#[tokio::test]
+async fn volume_topology_uses_only_the_configured_provider_aliases_in_flight() {
+    let db = pod("db", &["data"]);
+    let mut instance = in_flight("");
+    instance
+        .labels_mut()
+        .insert(LABEL_ZONE.into(), "east".into());
+    let instances = [Arc::new(instance)];
+    let mut stores = storage();
+    for (aliases, expected) in [(AWSProvider::VOLUME_TOPOLOGY_ALIASES, 1), (&[], 0)] {
+        stores.aliases = aliases;
+        let workloads = stores.resolve(&[&db]).await;
+        let mut capacity = Capacity::default();
+        capacity
+            .in_flight
+            .insert(instances[0].name_any(), [(RESOURCE_PODS.into(), 1)].into());
+        let result = capacity.place(&workloads, &[], &instances).await;
+        assert_eq!(result.in_flight, expected);
+    }
 }
 
 #[tokio::test(start_paused = true)]

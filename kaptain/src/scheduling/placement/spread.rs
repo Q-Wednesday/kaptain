@@ -17,13 +17,13 @@
 mod assignment;
 mod domains;
 
-use k8s_openapi::api::core::v1::{NodeSelector, Pod};
+use k8s_openapi::api::core::v1::Pod;
 use kaptain_topology::SnapshotMismatch;
 
 use self::assignment::Assignment;
 pub(in crate::scheduling) use self::domains::Launch;
 use self::domains::{Domains, Host};
-use super::{Placement, PlacementBatch, Target, Targets};
+use super::{Placement, PlacementBatch, Target, Targets, VolumeTopology};
 use crate::model::instance_type::HourlyPrice;
 use crate::scheduling::packing::Packer;
 use crate::scheduling::{BatchMatches, Plan, PoolView, hard_spread};
@@ -31,7 +31,7 @@ use crate::scheduling::{BatchMatches, Plan, PoolView, hard_spread};
 impl PlacementBatch<'_> {
     pub(crate) async fn place_with_spread<'a, 'p>(
         self,
-        pods: impl Iterator<Item = (&'a Pod, Option<&'a [NodeSelector]>)>,
+        pods: impl Iterator<Item = (&'a Pod, Option<&'a VolumeTopology>)>,
         residents: impl Iterator<Item = (&'p Pod, Option<&'p str>)>,
         pools: &[PoolView<'_>],
         budget: usize,

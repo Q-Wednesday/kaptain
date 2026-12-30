@@ -173,7 +173,7 @@ impl Capacity {
     ) -> Placement<'a> {
         self.batch(nodes, instances)
             .place(
-                workloads.iter().map(|w| (w.pod, w.selectors.as_deref())),
+                workloads.iter().map(|w| (w.pod, w.volumes.as_ref())),
                 MATCH_CACHE_BYTES,
             )
             .await

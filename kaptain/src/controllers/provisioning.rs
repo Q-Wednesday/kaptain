@@ -78,7 +78,7 @@ pub(super) fn register<C: InstanceCatalog>(
     let provisioner = Arc::new(Provisioner {
         cpu_baseline,
         pods: pod::register(manager, kube_client.clone(), tx),
-        volumes: VolumeStores::register(manager, &kube_client),
+        volumes: VolumeStores::register(manager, &kube_client, C::VOLUME_TOPOLOGY_ALIASES),
         nodes: manager.store(&Api::all(kube_client.clone())),
         daemon_sets: manager.store(&Api::all(kube_client.clone())),
         pools: manager.store(&Api::all(kube_client)),
@@ -181,7 +181,7 @@ impl Provisioner {
                 .capacity
                 .batch(&nodes, instances)
                 .place_with_spread(
-                    workloads.iter().map(|w| (w.pod, w.selectors.as_deref())),
+                    workloads.iter().map(|w| (w.pod, w.volumes.as_ref())),
                     selection.residents(),
                     &result.pools,
                     MATCH_CACHE_BYTES,

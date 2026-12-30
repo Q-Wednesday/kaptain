@@ -88,9 +88,12 @@ async fn zone_spread_pins_new_nodes_and_retries_a_pv_after_an_empty_zone_opens()
         overhead: None,
         indices: &[(0, 0), (0, 1)],
     }];
-    let pv: Vec<NodeSelector> = serde_saphyr::from_str(
-        "- nodeSelectorTerms: [{matchExpressions: [{key: topology.ebs.csi.aws.com/zone, operator: In, values: [east]}]}]",
-    ).unwrap();
+    let pv = VolumeTopology {
+        selectors: serde_saphyr::from_str(
+            "- nodeSelectorTerms: [{matchExpressions: [{key: disk.example.com/zone, operator: In, values: [east]}]}]",
+        ).unwrap(),
+        aliases: &[("disk.example.com/zone", LABEL_ZONE)],
+    };
     let mut bound = replica("running");
     bound.spec.as_mut().unwrap().node_name = Some("east".into());
     let pinned = replica("pinned");
@@ -109,12 +112,7 @@ async fn zone_spread_pins_new_nodes_and_retries_a_pv_after_an_empty_zone_opens()
             anti_affinity: &AntiAffinity::default(),
         }
         .place_with_spread(
-            [
-                (&pinned, Some(pv.as_slice())),
-                (&fixed, Some(&[])),
-                (&flexible, Some(&[])),
-            ]
-            .into_iter(),
+            [(&pinned, Some(&pv)), (&fixed, None), (&flexible, None)].into_iter(),
             [(&bound, None)].into_iter(),
             &pools,
             usize::MAX,
