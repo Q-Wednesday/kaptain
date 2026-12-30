@@ -63,7 +63,7 @@ use self::snapshot::SnapshotId;
 pub use self::snapshot::{DomainId, DomainMask, GroupId, SnapshotMismatch};
 
 /// All groups that count a pod, including groups whose rules the pod does not declare.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Matches {
     snapshot: SnapshotId,
     groups: Vec<usize>,
@@ -88,7 +88,7 @@ impl Matches {
 }
 
 /// A validated DoNotSchedule rule. Both limits are positive and min_domains defaults to 1.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Constraint {
     pub group: GroupId,
     pub max_skew: usize,
@@ -219,7 +219,41 @@ impl<K: Eq + Hash> Topology<K> {
         }
     }
 
-    /// Count one resident pod during the initial scan.
+    /// Update a group's eligible domains after group registration. A domain
+    /// interned after the initial scan starts with zero matching pods.
+    pub fn set_eligible(
+        &mut self,
+        group: GroupId,
+        domain: DomainId,
+        eligible: bool,
+    ) -> Result<(), SnapshotMismatch> {
+        self.snapshot.check(group.snapshot)?;
+        self.snapshot.check(domain.snapshot)?;
+        let group = &mut self.groups[group.index];
+        if eligible {
+            group.domains.bits.insert(domain.index);
+            if group.counts.len() <= domain.index {
+                group.counts.resize(domain.index + 1, 0);
+            }
+        } else {
+            group.domains.bits.remove(domain.index);
+        }
+        Ok(())
+    }
+
+    /// Keep the selector index and domain IDs when replaying a batch.
+    pub fn clear_counts(&mut self) {
+        for group in &mut self.groups {
+            group.counts.fill(0);
+        }
+    }
+
+    pub fn eligible_count(&self, group: GroupId) -> Result<usize, SnapshotMismatch> {
+        self.snapshot.check(group.snapshot)?;
+        Ok(self.groups[group.index].domains.len())
+    }
+
+    /// Count one resident or committed placement in this snapshot.
     pub fn record(&mut self, domain: DomainId, matches: &Matches) -> Result<(), SnapshotMismatch> {
         self.snapshot.check(domain.snapshot)?;
         self.snapshot.check(matches.snapshot)?;
@@ -385,6 +419,15 @@ impl Simulation<'_> {
             }
         }
         Ok(allowed)
+    }
+
+    /// Domains within skew after all placements have already been counted.
+    pub fn current_domains(&self, rule: &Constraint) -> Result<DomainMask, SnapshotMismatch> {
+        let incoming = Matches {
+            snapshot: self.snapshot,
+            groups: Vec::new(),
+        };
+        self.allowed_domains(rule, &incoming)
     }
 
     /// Apply a successful placement using matches for the destination node.

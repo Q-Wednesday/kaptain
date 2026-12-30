@@ -50,12 +50,17 @@ fn pod_key(pod: &Pod) -> Option<(&str, &str)> {
 }
 
 impl Selection<'_> {
+    pub(super) fn sources(&self) -> &[&str] {
+        match self.mode {
+            PlacementMode::Provision => &[],
+            PlacementMode::Relocate { sources } => sources,
+        }
+    }
+
     // Moving pods are counted again only after the simulation finds a destination.
-    pub(super) fn residents(&self) -> impl Iterator<Item = (&Pod, Option<&str>)> {
+    pub(super) fn residents(&self) -> impl Iterator<Item = (&Pod, Option<&str>)> + Clone {
         self.pods.iter().filter_map(|pod| {
-            if let PlacementMode::Relocate { sources } = self.mode
-                && node_name(pod).is_some_and(|name| sources.contains(&name))
-            {
+            if node_name(pod).is_some_and(|name| self.sources().contains(&name)) {
                 return None;
             }
             Some((pod.as_ref(), self.reservation(pod)))

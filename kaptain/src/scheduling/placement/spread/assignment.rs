@@ -17,7 +17,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use kaptain_topology::{Constraint, DomainId, FirstFail, Simulation, SnapshotMismatch};
+use k8s_openapi::api::core::v1::Pod;
+use kaptain_api::core::v1alpha1::NodeInstance;
+use kaptain_topology::{Constraint, DomainId, FirstFail, SnapshotMismatch};
 
 use super::domains::{Domains, Host, Selection};
 use crate::model::Eligibility;
@@ -49,10 +51,12 @@ pub(super) struct Assignment<'h, 'p, 'a> {
 }
 
 impl<'a> Assignment<'_, '_, 'a> {
-    pub(super) async fn assign(
+    pub(super) async fn assign<'p>(
         mut self,
         items: Vec<(Prepared<'a>, Vec<(usize, Constraint)>)>,
-        domains: &Domains<'a>,
+        domains: &mut Domains<'a>,
+        residents: impl Iterator<Item = (&'p Pod, Option<&'p str>)> + Clone,
+        instances: &[Arc<NodeInstance>],
     ) -> Result<Option<(Placement<'a>, Plan<'a>)>, SnapshotMismatch> {
         let mut pending = Vec::new();
         let mut ordinary = Vec::new();
@@ -91,17 +95,67 @@ impl<'a> Assignment<'_, '_, 'a> {
                 candidates,
             });
         }
-        let mut simulations: Vec<_> = domains
-            .keys
-            .iter()
-            .map(|key| key.topology.simulate())
-            .collect();
-        let mut queue = FirstFail::by_count(&pending, |p| p.candidates.count);
+        drop(cached);
+        let mut retry = Some(Placement {
+            deferred: self.result.deferred,
+            invalid_requests: self.result.invalid_requests,
+            ..Default::default()
+        });
+        if self.cheaper_than.is_none() && domains.keys.iter().any(|k| !k.fixed()) {
+            self.targets.checkpoint = Some(HashMap::new());
+        }
+        loop {
+            domains
+                .count(residents.clone(), &self.hosts, instances)
+                .await?;
+            self.place(&mut pending, &ordinary, domains).await?;
+            let pools = self.batch.pools;
+            if let Some(limit) = self.cheaper_than {
+                let pods = std::mem::take(&mut self.result.unplaced);
+                let anti = self.targets.anti_affinity;
+                let plan = self
+                    .batch
+                    .pack_cheaper_checked(pods, anti, limit, |plan, moves| {
+                        domains
+                            .validate(pools, plan, Some(moves))
+                            .map(|c| c.is_empty())
+                    })
+                    .await?;
+                return Ok(plan.map(|plan| (self.result, plan)));
+            }
+            let conflicts = domains.validate(pools, &mut self.packer.plan, None)?;
+            if conflicts.is_empty() {
+                return Ok(Some((self.result, self.packer.plan)));
+            }
+            self.targets.restore();
+            let Some(initial) = retry.take() else {
+                return Ok(None);
+            };
+            // A late domain can lower the minimum. Replay once using the number
+            // of eligible domains actually opened by each affected group.
+            for selection in pending.iter_mut().flat_map(|p| &mut p.selections) {
+                if let Some(rule) = &mut selection.rule
+                    && let Some(&count) = conflicts.get(&rule.group)
+                {
+                    rule.min_domains = rule.min_domains.max(count);
+                }
+            }
+            domains.reset()?;
+            self.packer = Packer::new(pools);
+            self.result = initial;
+        }
+    }
+
+    async fn place(
+        &mut self,
+        pending: &mut [Pending<'a>],
+        ordinary: &[Prepared<'a>],
+        domains: &mut Domains<'a>,
+    ) -> Result<(), SnapshotMismatch> {
+        let mut queue = FirstFail::by_count(pending, |p| p.candidates.count);
         while let Some(i) = queue.current() {
             tokio::task::consume_budget().await;
-            let placed = self
-                .attempt(&mut pending[i], domains, &mut simulations)
-                .await?;
+            let placed = self.attempt(&mut pending[i], domains).await?;
             queue.finish(placed);
         }
         self.result.deferred += queue.into_pending().len();
@@ -109,54 +163,55 @@ impl<'a> Assignment<'_, '_, 'a> {
         // choice of capacity, then use the ordinary placement path.
         for item in ordinary {
             tokio::task::consume_budget().await;
-            if let Search::Unplaced = self.targets.place(&item, &mut self.result, |_| true).await {
+            if let Search::Unplaced = self.targets.place(item, &mut self.result, |_| true).await {
                 if self.cheaper_than.is_some() {
-                    self.result.unplaced.push((item.pod, item.key.demand));
+                    self.result
+                        .unplaced
+                        .push((item.pod, item.key.demand.clone()));
                 } else {
                     self.packer
                         .pack_one(
                             &mut self.batch,
                             item.pod,
-                            item.key.demand,
+                            item.key.demand.clone(),
                             self.targets.anti_affinity,
                         )
                         .await;
                 }
             }
         }
-        let plan = if let Some(limit) = self.cheaper_than {
-            let pods = std::mem::take(&mut self.result.unplaced);
-            self.batch
-                .pack_cheaper(pods, self.targets.anti_affinity, limit)
-                .await
-        } else {
-            Some(self.packer.plan)
-        };
-        Ok(plan.map(|plan| (self.result, plan)))
+        Ok(())
     }
 
     async fn attempt(
         &mut self,
         pending: &mut Pending<'a>,
-        domains: &Domains<'a>,
-        simulations: &mut [Simulation<'_>],
+        domains: &mut Domains<'a>,
     ) -> Result<bool, SnapshotMismatch> {
         let item = &mut pending.item;
         let selections = &pending.selections;
+        let replacement = self.cheaper_than.is_some();
         item.key.allowed.clear();
+        let mut reuse = true;
         for selection in selections {
             if let Some(rule) = &selection.rule {
-                let mask = simulations[selection.key].allowed_domains(rule, &selection.matches)?;
-                if mask.is_empty() {
+                let key = &domains.keys[selection.key];
+                let mask = key
+                    .topology
+                    .simulate()
+                    .allowed_domains(rule, &selection.matches)?;
+                if mask.is_empty() && key.fixed() {
                     return Ok(false);
                 }
+                reuse &= !mask.is_empty();
                 item.key.allowed.push((selection.key, mask));
             }
         }
+        let allowed = &item.key.allowed;
         match self
             .targets
             .place(item, &mut self.result, |i| {
-                item.key.allowed.iter().all(|(key, mask)| {
+                allowed.iter().all(|(key, mask)| {
                     domains.keys[*key].targets[i].is_some_and(|id| mask.contains(id))
                 })
             })
@@ -164,7 +219,7 @@ impl<'a> Assignment<'_, '_, 'a> {
         {
             Search::Placed(target) => {
                 let host = Host::existing(target, &self.hosts);
-                domains.record(item.pod, host, selections, simulations)?;
+                domains.record(item.pod, host, None, selections)?;
                 return Ok(true);
             }
             Search::Deferred => return Ok(true),
@@ -173,36 +228,42 @@ impl<'a> Assignment<'_, '_, 'a> {
         let pools = self.batch.pools;
         let launches = &pending.candidates.launches;
         let mut choices = launches.iter().copied().filter_map(|(pool, id)| {
-            for (key, mask) in &item.key.allowed {
-                if !domains.keys[*key].offerings[pool][id].is_some_and(|d| mask.contains(d)) {
+            for (key, mask) in allowed {
+                let key = &domains.keys[*key];
+                if key.fixed() && !key.offerings[pool][id].is_some_and(|d| mask.contains(d)) {
                     return None;
                 }
             }
             let host = Host::Offering(pools[pool], id);
-            let launch = domains.launch(host, selections);
+            let launch = domains.launch(host, selections, replacement, domains.profile(pool, id));
             let mut demand = item.key.demand.clone();
             demand.launch = Some(Arc::new(launch));
             Some(((pool, id), demand))
         });
-        let (pool, id) = if self.cheaper_than.is_some() {
+        let ((pool, id), plan) = if replacement {
             let Some((choice, demand)) = choices.next() else {
                 return Ok(false);
             };
             self.result.unplaced.push((item.pod, demand));
-            choice
+            (choice, None)
         } else {
+            let eligible =
+                reuse.then_some(|i| allowed.iter().all(|(k, m)| domains.keys[*k].permits(m, i)));
             let anti = self.targets.anti_affinity;
-            let Ok((choice, _)) = self
+            let Ok((choice, index)) = self
                 .packer
-                .add(&mut self.batch, item.pod, choices, anti)
+                .add(&mut self.batch, item.pod, choices, anti, eligible)
                 .await
             else {
                 return Ok(false);
             };
-            choice
+            (choice, Some(index))
         };
         let host = Host::Offering(pools[pool], id);
-        domains.record(item.pod, host, selections, simulations)?;
+        if let Some(i) = plan {
+            domains.reserve(i, pool, id)?;
+        }
+        domains.record(item.pod, host, plan, selections)?;
         Ok(true)
     }
 
@@ -214,7 +275,8 @@ impl<'a> Assignment<'_, '_, 'a> {
     ) -> Candidates {
         // Count actual combinations only. Reuse the scratch row across offerings.
         let mut seen = HashMap::new();
-        let mut row = Vec::with_capacity(selections.len());
+        let mut row = (Vec::with_capacity(selections.len()), None);
+        let fixed = selections.iter().filter(|s| domains.keys[s.key].fixed());
         let demand = &item.key.demand;
         let launches = if demand.deferred(item.spec) {
             Vec::new()
@@ -227,11 +289,12 @@ impl<'a> Assignment<'_, '_, 'a> {
                     self.targets.anti_affinity,
                     self.cheaper_than,
                     |pool, id| {
-                        if !project(selections, &mut row, |key| {
-                            domains.keys[key].offerings[pool][id]
+                        if !project(fixed.clone(), &mut row.0, |k| {
+                            domains.keys[k].offerings[pool][id]
                         }) {
                             return None;
                         }
+                        row.1 = domains.profile(pool, id);
                         if let Some(&index) = seen.get(&row) {
                             return Some(index);
                         }
@@ -242,12 +305,14 @@ impl<'a> Assignment<'_, '_, 'a> {
                 )
                 .await
         };
+        row.1 = None;
         for (i, &(name, target)) in self.targets.ordered.iter().enumerate() {
             if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
-            if !project(selections, &mut row, |key| domains.keys[key].targets[i])
-                || seen.contains_key(&row)
+            if !project(selections.iter(), &mut row.0, |k| {
+                domains.keys[k].targets[i]
+            }) || seen.contains_key(&row)
             {
                 continue;
             }
@@ -270,8 +335,8 @@ impl<'a> Assignment<'_, '_, 'a> {
 
 // A missing label blocks a declared rule, but a pod merely selected by another
 // group's rule may still land there without incrementing that group's counts.
-fn project(
-    selections: &[Selection<'_>],
+fn project<'s, 'a: 's>(
+    selections: impl Iterator<Item = &'s Selection<'a>>,
     row: &mut Vec<Option<DomainId>>,
     value: impl Fn(usize) -> Option<DomainId>,
 ) -> bool {

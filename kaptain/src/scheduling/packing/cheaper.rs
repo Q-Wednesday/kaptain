@@ -24,6 +24,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kaptain_packing::{DEFAULT_BEAM_WIDTH, Quote, candidates};
 
 use super::quota::{Options, Quota};
+use super::spec::SpecOptions;
 use super::{Plan, PlannedNode};
 use crate::model::instance_type::HourlyPrice;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, Requests};
@@ -185,6 +186,23 @@ impl<'a> BatchMatches<'_, 'a> {
             items.push(item);
         }
         Some((states, items))
+    }
+}
+
+impl PlannedNode<'_> {
+    // Keep fallback offerings in the same spread scopes as the final quote.
+    pub(in crate::scheduling) fn pin_profile<'p>(
+        &mut self,
+        pool: PoolView<'_>,
+        profiles: &'p [BitSet],
+    ) -> &'p BitSet {
+        let ids = &self.options.ids;
+        let profile = &profiles[SpecOptions::cheapest_offering(pool, ids)];
+        if ids.iter().any(|id| &profiles[id] != profile) {
+            let kept = ids.iter().filter(|&id| &profiles[id] == profile).collect();
+            self.options = Arc::new(Options::new(pool, kept, true));
+        }
+        profile
     }
 }
 
