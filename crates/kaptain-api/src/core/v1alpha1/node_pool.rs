@@ -13,16 +13,21 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Taint;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kube::{CustomResource, KubeSchema};
-use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
+use schemars::{JsonSchema, Schema, generate::SchemaGenerator};
 use serde::{Deserialize, Serialize};
 
 pub use super::common::{Requirement, RequirementOperator, ResourceRef};
-use super::common::{nonnegative_quantity, taint_list};
+use super::common::{list_map, nonnegative_quantity, taint_list};
+
+const DEFAULT_NODE_BUDGET: u32 = 1;
+const DEFAULT_DISRUPTION_WINDOW: Duration = Duration::from_mins(5);
+const DEFAULT_TIME_ZONE: &str = "UTC";
 
 /// Supply constraints, shared commitment references, and lifecycle policy.
 #[expect(
@@ -64,7 +69,7 @@ pub struct NodePoolSpec {
     pub template_ref: ResourceRef,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 100))]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["group".into(), "kind".into(), "name".into()]))]
+    #[x_kube(merge_strategy = list_map(["group", "kind", "name"]))]
     pub commitment_refs: Vec<ResourceRef>,
     #[serde(default)]
     pub priority: i32,
@@ -75,12 +80,14 @@ pub struct NodePoolSpec {
     pub node: Option<NodeProperties>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<PoolLimits>,
-    #[serde(rename = "reuseTTL", default = "default_reuse_ttl")]
-    #[schemars(schema_with = "nonnegative_duration")]
-    pub reuse_ttl: String,
-    #[serde(default = "default_consolidate_after")]
-    #[schemars(schema_with = "nonnegative_duration")]
-    pub consolidate_after: String,
+    #[serde(rename = "reuseTTL", default, with = "duration")]
+    #[schemars(with = "String", length(max = duration::MAX_LEN), regex(pattern = duration::PATTERN))]
+    #[x_kube(validation = duration::NONNEGATIVE)]
+    pub reuse_ttl: Duration,
+    #[serde(default = "default_consolidate_after", with = "duration")]
+    #[schemars(with = "String", length(max = duration::MAX_LEN), regex(pattern = duration::PATTERN))]
+    #[x_kube(validation = duration::NONNEGATIVE)]
+    pub consolidate_after: Duration,
     #[serde(default)]
     pub coordinated_disruption: bool,
     /// Omitted defaults to Empty; an explicit empty array disables automation.
@@ -98,11 +105,11 @@ pub struct NodePoolStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["type".into()]))]
+    #[x_kube(merge_strategy = list_map(["type"]))]
     pub conditions: Vec<Condition>,
     /// Includes in-progress disruptions and completed ones still within a rule's window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["providerID".into(), "startedAt".into()]))]
+    #[x_kube(merge_strategy = list_map(["providerID", "startedAt"]))]
     pub disruptions: Vec<DisruptionRecord>,
 }
 
@@ -131,11 +138,11 @@ pub struct NodeProperties {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "pool_taint_list")]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["key".into(), "effect".into()]))]
+    #[x_kube(merge_strategy = list_map(["key", "effect"]))]
     pub taints: Vec<Taint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "pool_taint_list")]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["key".into(), "effect".into()]))]
+    #[x_kube(merge_strategy = list_map(["key", "effect"]))]
     pub startup_taints: Vec<Taint>,
 }
 
@@ -172,18 +179,38 @@ pub struct DisruptionRule {
     pub reasons: Vec<DisruptionRuleReason>,
     #[schemars(with = "i64", range(min = 0, max = 4_294_967_295.0))]
     pub node_budget: u32,
-    #[schemars(schema_with = "positive_duration")]
-    pub window: String,
+    #[serde(with = "duration")]
+    #[schemars(with = "String", length(max = duration::MAX_LEN), regex(pattern = duration::PATTERN))]
+    #[x_kube(validation = duration::POSITIVE)]
+    pub window: Duration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 256), regex(pattern = r"^\S+(\s+\S+){4}$"))]
     pub schedule: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "positive_duration")]
-    pub duration: Option<String>,
+    #[serde(
+        default,
+        with = "duration::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String", length(max = duration::MAX_LEN), regex(pattern = duration::PATTERN))]
+    #[x_kube(validation = duration::POSITIVE)]
+    pub duration: Option<Duration>,
     /// IANA timezone; omitted uses UTC. Resolution is a controller responsibility.
     #[serde(default = "default_time_zone")]
     #[schemars(length(min = 1, max = 128))]
     pub time_zone: String,
+}
+
+impl Default for DisruptionRule {
+    fn default() -> Self {
+        Self {
+            reasons: vec![DisruptionRuleReason::Empty],
+            node_budget: DEFAULT_NODE_BUDGET,
+            window: DEFAULT_DISRUPTION_WINDOW,
+            schedule: None,
+            duration: None,
+            time_zone: default_time_zone(),
+        }
+    }
 }
 
 impl DisruptionRule {
@@ -236,27 +263,16 @@ pub enum PoolLifecycle {
     Retiring,
 }
 
-fn default_reuse_ttl() -> String {
-    "0s".into()
-}
-
-fn default_consolidate_after() -> String {
-    "5m".into()
+fn default_consolidate_after() -> Duration {
+    Duration::from_mins(5)
 }
 
 fn default_time_zone() -> String {
-    "UTC".into()
+    DEFAULT_TIME_ZONE.to_owned()
 }
 
 fn default_disruption_rules() -> Vec<DisruptionRule> {
-    vec![DisruptionRule {
-        reasons: vec![DisruptionRuleReason::Empty],
-        node_budget: 1,
-        window: "5m".into(),
-        schedule: None,
-        duration: None,
-        time_zone: default_time_zone(),
-    }]
+    vec![DisruptionRule::default()]
 }
 
 fn pool_taint_list(generate: &mut SchemaGenerator) -> Schema {
@@ -268,23 +284,73 @@ fn pool_taint_list(generate: &mut SchemaGenerator) -> Schema {
     Schema::try_from(list).expect("taint list schema is an object")
 }
 
-fn nonnegative_duration(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({
-        "type": "string",
-        "maxLength": 64,
-        "pattern": "^([0-9]+(\\.[0-9]+)?(h|m|s|ms|us|ns))+$",
-        "x-kubernetes-validations": [{
-            "rule": "duration(self) >= duration('0s')",
-            "message": "duration must be nonnegative"
-        }]
-    })
-}
+/// Keep Kubernetes duration strings on the wire and use unsigned durations in the controller.
+mod duration {
+    use std::time::Duration;
 
-fn positive_duration(generate: &mut SchemaGenerator) -> Schema {
-    let mut value = nonnegative_duration(generate).to_value();
-    value["x-kubernetes-validations"][0] = serde_json::json!({
-        "rule": "duration(self) > duration('0s')",
-        "message": "duration must be positive"
-    });
-    Schema::try_from(value).expect("duration schema is an object")
+    use k8s_openapi::jiff::fmt::friendly::{Designator, Spacing, SpanPrinter};
+    use kube::core::Duration as KubeDuration;
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub(super) const MAX_LEN: usize = 64;
+    pub(super) const PATTERN: &str = r"^([0-9]+(\.[0-9]+)?(h|m|s|ms|us|ns))+$";
+    pub(super) const NONNEGATIVE: (&str, &str) = (
+        "duration(self) >= duration('0s')",
+        "duration must be nonnegative",
+    );
+    pub(super) const POSITIVE: (&str, &str) = (
+        "duration(self) > duration('0s')",
+        "duration must be positive",
+    );
+
+    // Compact ASCII units keep defaults like 5m and microseconds like 1us valid in the CRD.
+    const PRINTER: SpanPrinter = SpanPrinter::new()
+        .designator(Designator::HumanTime)
+        .spacing(Spacing::None);
+
+    fn checked<E: de::Error>(value: KubeDuration) -> Result<Duration, E> {
+        if value.is_negative() {
+            return Err(E::custom("duration must be nonnegative"));
+        }
+        Ok(value.into())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Duration, D::Error> {
+        checked(KubeDuration::deserialize(deserializer)?)
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&PRINTER.unsigned_duration_to_string(value))
+    }
+
+    pub(super) mod optional {
+        use std::time::Duration;
+
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        use super::{KubeDuration, PRINTER, checked};
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Duration>, D::Error> {
+            Option::<KubeDuration>::deserialize(deserializer)?
+                .map(checked)
+                .transpose()
+        }
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<Duration>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            value
+                .as_ref()
+                .map(|d| PRINTER.unsigned_duration_to_string(d))
+                .serialize(serializer)
+        }
+    }
 }

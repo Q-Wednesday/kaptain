@@ -14,6 +14,7 @@
 
 use k8s_openapi::api::core::v1::Taint;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use kube::core::ListMerge;
 use kube::{KubeSchema, Resource};
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -103,7 +104,7 @@ pub struct ResourceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_generation: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["type".into()]))]
+    #[x_kube(merge_strategy = list_map(["type"]))]
     pub conditions: Vec<Condition>,
 }
 
@@ -113,6 +114,10 @@ fn requirement_values(_: &mut SchemaGenerator) -> Schema {
         "maxItems": 100,
         "items": {"type": "string", "maxLength": 63}
     })
+}
+
+pub(crate) fn list_map<const N: usize>(keys: [&str; N]) -> ListMerge {
+    ListMerge::Map(Vec::from(keys.map(str::to_owned)))
 }
 
 pub(super) fn taint_list(generate: &mut SchemaGenerator) -> Schema {

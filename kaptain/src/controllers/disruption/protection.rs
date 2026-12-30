@@ -16,12 +16,14 @@
 
 mod events;
 
+use std::time::Duration;
+
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::jiff::Timestamp;
 use kube::ResourceExt;
 
 pub(super) use self::events::{Notices, RecentNotices};
-use super::{duration, strategy};
+use super::strategy;
 use crate::model::pod::completed;
 
 pub(super) const KEY: &str = "kaptain.sh/do-not-disrupt";
@@ -44,8 +46,9 @@ fn evaluate(value: &str, marker: &str, pod: Option<&Pod>, now: Timestamp) -> Dec
     }
     if let Some(pod) = pod
         && value.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-        && let Some(period) = duration(value)
+        && let Ok(period) = value.parse::<kube::core::Duration>()
     {
+        let period = Duration::from(period);
         if period.is_zero() {
             return Decision::Allow;
         }

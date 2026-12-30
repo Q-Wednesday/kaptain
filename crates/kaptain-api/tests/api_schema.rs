@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use kube::{
     CustomResourceExt, ResourceExt,
@@ -155,8 +157,9 @@ fn omitted_and_empty_disruption_rules_have_distinct_meanings() {
     let explicit: NodePoolSpec =
         serde_json::from_value(json!({"templateRef": reference, "disruptionRules": []})).unwrap();
     assert_eq!(omitted.disruption_rules.len(), 1);
-    assert_eq!(omitted.disruption_rules[0].window, "5m");
-    assert_eq!(omitted.reuse_ttl, "0s");
+    assert_eq!(omitted.disruption_rules[0].window, Duration::from_mins(5));
+    assert_eq!(omitted.consolidate_after, Duration::from_mins(5));
+    assert_eq!(omitted.reuse_ttl, Duration::ZERO);
     assert!(!omitted.coordinated_disruption);
     assert!(explicit.disruption_rules.is_empty());
     assert_eq!(
@@ -167,6 +170,24 @@ fn omitted_and_empty_disruption_rules_have_distinct_meanings() {
     assert_eq!(
         definition["properties"]["spec"]["properties"]["disruptionRules"]["default"][0]["nodeBudget"],
         1
+    );
+}
+
+#[test]
+fn pool_durations_round_trip_as_kubernetes_strings() {
+    let mut value = sample::<NodePool>(POOL);
+    value["spec"]["consolidateAfter"] = json!("1m0.5s");
+    value["spec"]["disruptionRules"][2]["duration"] = json!("1h2us");
+    let pool: NodePool = serde_json::from_value(value).unwrap();
+    assert_eq!(pool.spec.consolidate_after, Duration::from_millis(60_500));
+
+    let encoded = serde_json::to_value(&pool).unwrap();
+    assert!(accepts::<NodePoolSpec>(&NodePool::crd(), &encoded));
+    let decoded: NodePool = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.spec.consolidate_after, pool.spec.consolidate_after);
+    assert_eq!(
+        decoded.spec.disruption_rules[2].duration,
+        Some(Duration::from_hours(1) + Duration::from_micros(2))
     );
 }
 
@@ -371,6 +392,7 @@ fn pool_rejects_inconsistent_requirements_and_windows() {
     let mut invalid = original;
     invalid["spec"]["reuseTTL"] = json!("-1h");
     assert!(!accepts::<NodePoolSpec>(&crd, &invalid));
+    assert!(serde_json::from_value::<NodePool>(invalid).is_err());
 }
 
 #[test]

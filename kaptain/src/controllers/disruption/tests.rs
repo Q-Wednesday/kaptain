@@ -321,7 +321,7 @@ fn short_job_restarts_validation_even_with_zero_idle_delay() {
     let (mut ni, node) = worker();
     let nodes = [Arc::new(node)];
     let mut pool = pool();
-    pool.spec.consolidate_after = "0s".into();
+    pool.spec.consolidate_after = Duration::ZERO;
     let pools = [Arc::new(pool)];
     let active = active_pools(&pools);
     let activity = Activity::default();
@@ -348,7 +348,7 @@ fn empty_and_drifted_keep_independent_validation_times() {
     let nodes = [Arc::new(node)];
     let instances = [Arc::new(ni)];
     let mut pool = ready_pool();
-    pool.spec.consolidate_after = "0s".into();
+    pool.spec.consolidate_after = Duration::ZERO;
     pool.spec.disruption_rules[0].reasons.push(Empty.into());
     let pools = [Arc::new(pool)];
     let active = active_pools(&pools);
@@ -443,7 +443,7 @@ fn all_shares_one_budget_and_selects_only_retiring_during_retirement() {
 fn invalid_maintenance_schedule_identifies_the_rule_and_field() {
     let mut rules = pool().spec.disruption_rules;
     let mut scheduled = rules[0].clone();
-    scheduled.duration = Some("1h".into());
+    scheduled.duration = Some(Duration::from_hours(1));
     scheduled.schedule = Some("0 9 * * *".into());
     scheduled.time_zone = "unknown".into();
     rules.push(scheduled);
