@@ -12,78 +12,61 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Record a pending launch before submission and recover by NodeInstance UID after a restart.
+//! Recover launches by ownership. Retry decisions live only for the lifetime of this controller.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::ResourceExt;
+use kube::core::FinalizerExt;
 use kube::runtime::controller::Action;
-use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
-use super::{ATTEMPT, Controller, Error, status, uid};
+use super::{Controller, Error, FINALIZER, status, uid};
 use crate::controllers::conditions::{FAILED, LAUNCHED, RELEASED, has_condition};
 use crate::controllers::nomination;
+use crate::controllers::ops::replace_versioned;
 use crate::labels::LABEL_CAPACITY_TYPE;
 use crate::model::instance_type::CapacityType;
 use crate::model::requirements::satisfies;
 use crate::providers::drift::DriftProvider;
-use crate::providers::instance::{InstanceProvider, LaunchFailure, NODE_TEMPLATE_SNAPSHOT};
+use crate::providers::instance::{
+    CloudInstance, InstanceProvider, LaunchFailure, NODE_TEMPLATE_SNAPSHOT,
+};
 use crate::runtime::RETRY_INTERVAL;
 
 // Continue looking up older launches by UID, but only resubmit once in this window.
-const RESUBMIT_WINDOW_SECONDS: i64 = 5 * 60;
+const RESUBMIT_WINDOW: Duration = Duration::from_secs(5 * 60);
 // Avoid immediately reprovisioning the same pods when an entire request was rejected.
-const REJECTION_DELAY_SECONDS: i64 = 3 * 60;
+const REJECTION_DELAY: Duration = Duration::from_secs(3 * 60);
 const NOMINATION_EXPIRED: &str = "NodeInstance nomination expired before launch";
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Choice {
     pub(super) capacity: CapacityType,
     pub(super) preferred: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Pending {
-    // A lost response during fallback must not switch back to the original choice.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    retry: Option<Choice>,
-    started: i64,
-    replayed: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[derive(Clone)]
 pub(super) enum Launch {
-    Pending(Pending),
-    Created {
-        id: String,
+    Pending {
+        // A lost response during fallback must preserve the chosen capacity type.
+        retry: Option<Choice>,
+        started: Instant,
+        replayed: bool,
     },
-    Terminating {
+    Instance {
         id: String,
+        observed: bool,
     },
-    Retry {
-        #[serde(flatten)]
-        choice: Choice,
-        after: i64,
+    Backoff {
+        // No remaining choice means the NI will be released when the delay expires.
+        retry: Option<Choice>,
+        until: Instant,
         message: String,
     },
-    Rejected {
-        message: String,
-        after: i64,
-    },
-}
-
-impl Launch {
-    pub(super) fn read(ni: &NodeInstance) -> Result<Option<Self>, Error> {
-        Ok(ni
-            .annotations()
-            .get(ATTEMPT)
-            .map(|s| serde_json::from_str(s))
-            .transpose()?)
-    }
 }
 
 fn allows(ni: &NodeInstance, capacity: CapacityType, preferred: bool) -> bool {
@@ -107,6 +90,17 @@ fn allows(ni: &NodeInstance, capacity: CapacityType, preferred: bool) -> bool {
         }
     }
     explicit || capacity == CapacityType::OnDemand
+}
+
+fn first_choice(ni: &NodeInstance) -> Result<Choice, Error> {
+    let capacity = [CapacityType::Spot, CapacityType::OnDemand]
+        .into_iter()
+        .find(|&c| allows(ni, c, true))
+        .ok_or(Error::Invalid("no allowed capacity type"))?;
+    Ok(Choice {
+        capacity,
+        preferred: true,
+    })
 }
 
 pub(super) fn retry_choice(
@@ -136,186 +130,219 @@ pub(super) fn retry_choice(
 impl<P: DriftProvider> Controller<P> {
     pub(super) async fn apply(&self, ni: &NodeInstance) -> Result<Action, Error> {
         if has_condition(ni, RELEASED) {
+            self.launches().remove(uid(ni)?);
             if has_condition(ni, FAILED) {
                 return status::delete_failed(&self.api, &self.events, ni, LAUNCHED).await;
             }
             return Ok(Action::await_change());
         }
         if has_condition(ni, LAUNCHED) {
+            self.launches().remove(uid(ni)?);
             return self.reconcile_node(ni).await;
         }
-        match self.reconcile_launch(ni).await {
-            Err(error @ Error::Kubernetes(_)) => Err(error),
-            Err(e) => self.waiting(ni, &e.to_string()).await,
-            ok => ok,
-        }
-    }
-
-    async fn reconcile_launch(&self, ni: &NodeInstance) -> Result<Action, Error> {
-        let now = Timestamp::now().as_second();
-        match Launch::read(ni)? {
-            None => self.submit(ni, None, false).await,
-            Some(Launch::Pending(pending)) => self.reconcile_pending(ni, pending).await,
-            Some(Launch::Terminating { .. }) => Ok(Action::await_change()),
-            Some(Launch::Created { id }) => self.publish(ni, &id).await,
-            Some(Launch::Retry { choice, after, .. }) if now >= after => {
-                self.submit(ni, Some(choice), false).await
-            }
-            Some(Launch::Rejected { message, after }) if now >= after => {
-                self.rejected(ni, message).await
-            }
-            Some(Launch::Retry { message, .. } | Launch::Rejected { message, .. }) => {
-                self.waiting(ni, &message).await
-            }
-        }
+        self.reconcile_launch(ni).await
     }
 }
 
 impl<P: InstanceProvider> Controller<P> {
-    async fn submit(
+    pub(super) async fn reconcile_launch(&self, ni: &NodeInstance) -> Result<Action, Error> {
+        let mut current = ni.clone();
+        match self.recover_or_submit(&mut current).await {
+            Err(error @ Error::Kubernetes(_)) => Err(error),
+            Err(e) => self.waiting(&current, &e.to_string()).await,
+            ok => ok,
+        }
+    }
+
+    async fn recover_or_submit(&self, ni: &mut NodeInstance) -> Result<Action, Error> {
+        let launch = self.launch(ni)?;
+        match &launch {
+            Some(Launch::Backoff { until, message, .. }) if Instant::now() < *until => {
+                return self.waiting(ni, message).await;
+            }
+            Some(Launch::Backoff {
+                retry: None,
+                message,
+                ..
+            }) => {
+                return self.rejected(ni, message.clone()).await;
+            }
+            Some(Launch::Instance { id, .. }) => return self.confirm(ni, id).await,
+            _ => {}
+        }
+
+        // A fresh controller cannot tell whether a previous CreateFleet response was lost.
+        if let Some(instance) = self.lookup(ni, None).await? {
+            return self.publish(ni, instance).await;
+        }
+        match launch {
+            Some(Launch::Pending {
+                retry,
+                started,
+                replayed,
+            }) => {
+                if replayed || !(RETRY_INTERVAL..RESUBMIT_WINDOW).contains(&started.elapsed()) {
+                    return self
+                        .waiting(ni, "Waiting for the provider to confirm the launch")
+                        .await;
+                }
+                self.submit(ni, retry, true).await
+            }
+            Some(Launch::Backoff { retry, .. }) => self.submit(ni, retry, false).await,
+            _ => self.submit(ni, None, false).await,
+        }
+    }
+
+    async fn lookup(
         &self,
         ni: &NodeInstance,
-        retry: Option<Choice>,
-        replayed: bool,
-    ) -> Result<Action, Error> {
-        if ni.status.as_ref().is_some_and(|s| s.provider_id.is_some()) {
-            return Err(Error::Invalid(
-                "providerID already exists without a launch record",
-            ));
+        id: Option<&str>,
+    ) -> Result<Option<CloudInstance>, Error> {
+        let uid = uid(ni)?;
+        let instance = self
+            .provider
+            .get_instance(uid, id)
+            .await
+            .map_err(Error::instance)?;
+        if let Some(found) = &instance {
+            self.launches().insert(
+                uid.into(),
+                Launch::Instance {
+                    id: found.id.clone(),
+                    observed: true,
+                },
+            );
         }
-        if !replayed && Timestamp::now().as_second() >= nomination::deadline(ni) {
-            return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
-        }
-        let Choice {
-            capacity,
-            preferred,
-        } = match retry {
-            Some(choice) => choice,
-            None => {
-                let capacity = [CapacityType::Spot, CapacityType::OnDemand]
-                    .into_iter()
-                    .find(|&c| allows(ni, c, true))
-                    .ok_or(Error::Invalid("no allowed capacity type"))?;
-                Choice {
-                    capacity,
-                    preferred: true,
-                }
-            }
-        };
-        let template = self.template(ni).await?;
+        Ok(instance)
+    }
+
+    async fn confirm(&self, ni: &NodeInstance, id: &str) -> Result<Action, Error> {
+        let instance = self
+            .lookup(ni, Some(id))
+            .await?
+            .ok_or(Error::Invalid("waiting for instance visibility"))?;
+        self.publish(ni, instance).await
+    }
+
+    async fn plan(
+        &self,
+        ni: &NodeInstance,
+        template: &P::Template,
+        choice: Choice,
+    ) -> Result<P::Request, P::Error> {
         let mut request = Cow::Borrowed(ni);
-        if preferred && !ni.spec.preferred_requirements.is_empty() {
+        if choice.preferred && !ni.spec.preferred_requirements.is_empty() {
             let spec = &mut request.to_mut().spec;
             spec.requirements.append(&mut spec.preferred_requirements);
         }
-        let plan = match self
-            .provider
-            .plan_instance(&request, &template, capacity)
+        self.provider
+            .plan_instance(&request, template, choice.capacity)
             .await
-        {
-            Ok(plan) => plan,
-            // A planning error cannot rule out the earlier launch.
-            Err(error) if replayed => return Err(Error::instance(error)),
-            Err(error) => {
-                return self
-                    .launch_failed(ni.clone(), capacity, retry.is_some(), error)
-                    .await;
-            }
-        };
-        // Planning may outlast the nomination. Pending launches still own their reservation.
-        let started = Timestamp::now().as_second();
-        if !replayed && started >= nomination::deadline(ni) {
+    }
+
+    async fn submit(
+        &self,
+        ni: &mut NodeInstance,
+        mut retry: Option<Choice>,
+        mut replayed: bool,
+    ) -> Result<Action, Error> {
+        if !replayed && Timestamp::now().as_second() >= nomination::deadline(ni) {
             return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
         }
-        let mut submitted = ni.clone();
-        submitted.annotations_mut().insert(
-            NODE_TEMPLATE_SNAPSHOT.into(),
-            P::template_snapshot(&template),
-        );
-        let pending = Launch::Pending(Pending {
-            retry,
-            started,
-            replayed,
-        });
-        let saved = self.record(submitted, &pending).await?;
-        if saved.metadata.deletion_timestamp.is_some() {
-            return Ok(Action::await_change());
-        }
-        match self.provider.create_instance(plan).await {
-            Ok(instance) => self.created(saved, instance).await,
-            Err(error) => {
-                self.launch_failed(saved, capacity, retry.is_some(), error)
-                    .await
+        let template = self.template(ni).await?;
+        let mut snapshot = Some(P::template_snapshot(&template));
+        loop {
+            let choice = match retry {
+                Some(choice) => choice,
+                None => first_choice(ni)?,
+            };
+            let (error, started) = match self.plan(ni, &template, choice).await {
+                // An unsuccessful plan says nothing about the earlier request.
+                Err(error) if replayed => return Err(Error::instance(error)),
+                Err(error) => (error, None),
+                Ok(plan) => {
+                    if !replayed && Timestamp::now().as_second() >= nomination::deadline(ni) {
+                        return self.rejected(ni, NOMINATION_EXPIRED.into()).await;
+                    }
+                    // Use one versioned write for both plans in an immediate fallback.
+                    if let Some(value) = snapshot.take() {
+                        ni.annotations_mut()
+                            .insert(NODE_TEMPLATE_SNAPSHOT.into(), value);
+                        *ni = replace_versioned(&self.api, ni).await?;
+                        if ni.metadata.deletion_timestamp.is_some() || !ni.has_finalizer(FINALIZER)
+                        {
+                            return Ok(Action::await_change());
+                        }
+                    }
+                    let started = Instant::now();
+                    match self.provider.create_instance(plan).await {
+                        Ok(instance) => {
+                            self.launches().insert(
+                                uid(ni)?.into(),
+                                Launch::Instance {
+                                    id: instance.id.clone(),
+                                    observed: false,
+                                },
+                            );
+                            return self.confirm(ni, &instance.id).await;
+                        }
+                        Err(error) => (error, Some(started)),
+                    }
+                }
+            };
+            let reason = P::launch_failure(&error);
+            if reason == LaunchFailure::Unknown {
+                if let Some(started) = started {
+                    self.launches().insert(
+                        uid(ni)?.into(),
+                        Launch::Pending {
+                            retry,
+                            started,
+                            replayed,
+                        },
+                    );
+                } else if retry.is_some() {
+                    // The fallback failed during preparation. Keep the selected choice.
+                    return self.backoff(ni, retry, error.to_string()).await;
+                }
+                return Err(Error::instance(error));
             }
+            let next = if retry.is_none() {
+                retry_choice(ni, choice.capacity, reason)
+            } else {
+                None
+            };
+            // Only a confirmed Spot shortage can consume the ordinary retry immediately.
+            if choice.capacity == CapacityType::Spot
+                && next.is_some_and(|c| c.capacity == CapacityType::OnDemand)
+            {
+                retry = next;
+                replayed = false;
+                continue;
+            }
+            return self.backoff(ni, next, error.to_string()).await;
         }
     }
 
-    async fn launch_failed(
-        &self,
-        mut ni: NodeInstance,
-        capacity: CapacityType,
-        retry: bool,
-        error: P::Error,
-    ) -> Result<Action, Error> {
-        let message = error.to_string();
-        let reason = P::launch_failure(&error);
-        if reason == LaunchFailure::Unknown {
-            return self.waiting(&ni, &message).await;
-        }
-        let now = Timestamp::now().as_second();
-        let outcome = match retry_choice(&ni, capacity, reason) {
-            Some(choice) if !retry => Launch::Retry {
-                choice,
-                message,
-                after: now + RETRY_INTERVAL.as_secs() as i64,
-            },
-            _ => Launch::Rejected {
-                message,
-                after: now + REJECTION_DELAY_SECONDS,
-            },
-        };
-        ni.annotations_mut().remove(NODE_TEMPLATE_SNAPSHOT);
-        self.record(ni, &outcome).await?;
-        Ok(Action::await_change())
-    }
-
-    // A crash can leave Pending on either side of the cloud request.
-    // Always look up the instance before deciding whether to submit again.
-    pub(super) async fn reconcile_pending(
+    async fn backoff(
         &self,
         ni: &NodeInstance,
-        pending: Pending,
+        retry: Option<Choice>,
+        message: String,
     ) -> Result<Action, Error> {
-        let deleting = ni.metadata.deletion_timestamp.is_some();
-        if let Some(instance) = self
-            .provider
-            .get_instance(uid(ni)?, None)
-            .await
-            .map_err(Error::instance)?
-        {
-            if deleting {
-                self.record(ni.clone(), &Launch::Terminating { id: instance.id })
-                    .await?;
-                return Err(Error::Terminating);
-            }
-            return self.created(ni.clone(), instance).await;
-        }
-
-        if deleting {
-            return Err(Error::Terminating);
-        }
-        if pending.can_resubmit(Timestamp::now().as_second()) {
-            return self.submit(ni, pending.retry, true).await;
-        }
-        self.waiting(ni, "Waiting for the provider to confirm the launch")
-            .await
-    }
-}
-
-impl Pending {
-    pub(super) fn can_resubmit(&self, now: i64) -> bool {
-        !self.replayed
-            && (RETRY_INTERVAL.as_secs() as i64..RESUBMIT_WINDOW_SECONDS)
-                .contains(&now.saturating_sub(self.started))
+        let delay = if retry.is_some() {
+            RETRY_INTERVAL
+        } else {
+            REJECTION_DELAY
+        };
+        self.launches().insert(
+            uid(ni)?.into(),
+            Launch::Backoff {
+                retry,
+                until: Instant::now() + delay,
+                message: message.clone(),
+            },
+        );
+        self.waiting(ni, &message).await
     }
 }

@@ -22,25 +22,25 @@ mod registration;
 mod status;
 mod termination;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use k8s_openapi::api::core::v1::{Node, Pod};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
 use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
-use kube::api::PostParams;
 use kube::runtime::controller::Action;
 use kube::runtime::events::Recorder;
 use kube::runtime::finalizer::{Error as FinalizerError, Event, finalizer};
 use kube::runtime::reflector::ObjectRef;
-use kube::{Api, Client, ResourceExt};
+use kube::{Api, Client};
 use thiserror::Error;
 
 pub(super) use self::drift::still_drifted;
-use self::launch::{Launch, Pending};
+use self::launch::Launch;
 use self::nodes::{LiveList, Registrations};
 pub(super) use self::registration::initialization_blocker;
 use super::conditions::{RELEASED, has_condition};
-use super::nomination::{ATTEMPT, FINALIZER};
+use super::nomination::FINALIZER;
 use crate::providers::drift::DriftProvider;
 use crate::providers::instance::{InstanceProvider, Termination};
 use crate::runtime::{ErrorPolicy, Manager, RETRY_INTERVAL, Reconciler, SharedStore};
@@ -55,6 +55,8 @@ struct Controller<P: InstanceProvider> {
     events: Recorder,
     pools: SharedStore<NodePool>,
     templates: SharedStore<P::Template>,
+    // The runtime serializes reconciles for one NI. Never hold this lock across a provider call.
+    launches: Mutex<HashMap<String, Launch>>,
     provider: Arc<P>,
 }
 
@@ -64,8 +66,6 @@ enum Error {
     Kubernetes(#[from] kube::Error),
     #[error(transparent)]
     Instance(Box<dyn std::error::Error + Send + Sync>),
-    #[error("invalid launch record: {0}")]
-    Record(#[from] serde_json::Error),
     #[error("{0}")]
     Invalid(&'static str),
     #[error("waiting for node drain")]
@@ -98,6 +98,7 @@ pub(super) fn register<P: DriftProvider>(
         node_api: node_api.clone(),
         registrations: registrations.clone(),
         templates: manager.store(template_api),
+        launches: Mutex::default(),
         provider,
     };
     manager
@@ -187,34 +188,57 @@ impl<P: InstanceProvider> Controller<P> {
             .ok_or(Error::Invalid("NodeTemplate not found"))
     }
 
-    // Keep resourceVersion: only the winner can submit the recorded attempt.
-    async fn record(&self, mut ni: NodeInstance, launch: &Launch) -> Result<NodeInstance, Error> {
-        ni.annotations_mut()
-            .insert(ATTEMPT.into(), serde_json::to_string(launch)?);
-        Ok(self
-            .api
-            .replace(&ni.name_any(), &PostParams::default(), &ni)
-            .await?)
+    fn launches(&self) -> MutexGuard<'_, HashMap<String, Launch>> {
+        self.launches.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn launch(&self, ni: &NodeInstance) -> Result<Option<Launch>, Error> {
+        if let Some(provider_id) = ni.status.as_ref().and_then(|s| s.provider_id.as_deref()) {
+            let id = P::instance_id(provider_id).ok_or(Error::Invalid("invalid providerID"))?;
+            return Ok(Some(Launch::Instance {
+                id: id.into(),
+                observed: true,
+            }));
+        }
+        Ok(self.launches().get(uid(ni)?).cloned())
     }
 
     async fn cleanup(&self, ni: &NodeInstance) -> Result<Action, Error> {
         self.registrations.remove(ni);
-        let (id, observed) = match cleanup_target::<P>(ni)? {
-            Cleanup::Released => return Ok(Action::await_change()),
-            Cleanup::Pending(pending) => return self.reconcile_pending(ni, pending).await,
-            Cleanup::Instance { id, observed } => (id, observed),
+        let uid = uid(ni)?;
+        if !has_condition(ni, RELEASED) {
+            self.terminate(ni, uid).await?;
+        }
+        self.launches().remove(uid);
+        Ok(Action::await_change())
+    }
+
+    async fn terminate(&self, ni: &NodeInstance, uid: &str) -> Result<(), Error> {
+        let (id, observed) = match self.launch(ni)? {
+            Some(Launch::Instance { id, observed }) => (id, observed),
+            launch => match self
+                .provider
+                .get_instance(uid, None)
+                .await
+                .map_err(Error::instance)?
+            {
+                Some(instance) => (instance.id, true),
+                None if matches!(launch, Some(Launch::Pending { .. })) => {
+                    return Err(Error::Terminating);
+                }
+                None => return Ok(()),
+            },
         };
         let node = self.drain_node(ni).await?;
         match self
             .provider
-            .terminate_instance(uid(ni)?, &id)
+            .terminate_instance(uid, &id)
             .await
             .map_err(Error::instance)?
         {
             Termination::InProgress => {
-                if !observed {
-                    self.record(ni.clone(), &Launch::Terminating { id }).await?;
-                }
+                self.launches()
+                    .insert(uid.into(), Launch::Instance { id, observed: true });
                 Err(Error::Terminating)
             }
             // A new instance ID may not be visible until the provider confirms it.
@@ -223,38 +247,10 @@ impl<P: InstanceProvider> Controller<P> {
                 if let Some(node) = node {
                     self.release_node(node).await?;
                 }
-                Ok(Action::await_change())
+                Ok(())
             }
         }
     }
-}
-
-enum Cleanup {
-    Released,
-    Pending(Pending),
-    Instance { id: String, observed: bool },
-}
-
-fn cleanup_target<P: InstanceProvider>(ni: &NodeInstance) -> Result<Cleanup, Error> {
-    if has_condition(ni, RELEASED) {
-        return Ok(Cleanup::Released);
-    }
-    if let Some(provider_id) = ni.status.as_ref().and_then(|s| s.provider_id.as_deref()) {
-        let id = P::instance_id(provider_id).ok_or(Error::Invalid("invalid providerID"))?;
-        return Ok(Cleanup::Instance {
-            id: id.to_owned(),
-            observed: true,
-        });
-    }
-    Ok(match Launch::read(ni)? {
-        None | Some(Launch::Rejected { .. } | Launch::Retry { .. }) => Cleanup::Released,
-        Some(Launch::Pending(pending)) => Cleanup::Pending(pending),
-        Some(Launch::Created { id }) => Cleanup::Instance {
-            id,
-            observed: false,
-        },
-        Some(Launch::Terminating { id }) => Cleanup::Instance { id, observed: true },
-    })
 }
 
 #[cfg(test)]

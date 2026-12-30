@@ -18,6 +18,7 @@ use k8s_openapi::jiff::Timestamp;
 use kaptain_api::core::v1alpha1::node_instance::PowerState;
 use kaptain_api::core::v1alpha1::{NodeInstance, NodePool};
 use kube::ResourceExt;
+use kube::core::FinalizerExt;
 use kube::runtime::reflector::Store;
 
 use super::conditions::{
@@ -27,7 +28,6 @@ use super::defaults::{INITIALIZATION_TIMEOUT_SECONDS, REGISTRATION_TIMEOUT_SECON
 use super::node_pool::in_retiring_pool;
 
 pub(super) const FINALIZER: &str = "kaptain.sh/nodeinstance";
-pub(super) const ATTEMPT: &str = "kaptain.sh/launch-attempt";
 pub(super) const NOMINATED_PODS: &str = "kaptain.sh/nominated-pods";
 const NOMINATION_TIMEOUT_SECONDS: i64 = 15 * 60;
 
@@ -73,16 +73,11 @@ pub(super) fn active_until(instance: &NodeInstance, now: Timestamp) -> Option<i6
         return None;
     }
     let launched = true_since(instance, LAUNCHED);
-    // The finalizer is observed before planning starts. An outstanding attempt
-    // keeps the nomination even during deletion until cleanup confirms release.
-    let deleting = instance.metadata.deletion_timestamp.is_some();
-    if launched.is_none()
-        && (instance.annotations().contains_key(ATTEMPT)
-            || (!deleting && instance.finalizers().iter().any(|f| f == FINALIZER)))
-    {
+    // Before launch, cleanup owns the reservation until it rules out an outstanding request.
+    if launched.is_none() && instance.has_finalizer(FINALIZER) {
         return Some(i64::MAX);
     }
-    if deleting {
+    if instance.metadata.deletion_timestamp.is_some() {
         return None;
     }
     let expiry = if let Some(registered) = true_since(instance, REGISTERED) {

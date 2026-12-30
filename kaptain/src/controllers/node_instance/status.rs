@@ -24,7 +24,7 @@ use kube::runtime::events::{Event, EventType, Recorder};
 use kube::{Api, Resource, ResourceExt};
 
 use super::registration::Registration;
-use super::{Controller, Error, Launch, uid};
+use super::{Controller, Error, uid};
 use crate::controllers::conditions::{
     FAILED, INITIALIZATION_TIMEOUT, INITIALIZED, LAUNCH_PENDING, LAUNCH_REJECTED, LAUNCHED,
     MULTIPLE_NODES_FOUND, NODE_NOT_FOUND, REGISTERED, REGISTRATION_TIMEOUT, RELEASED, STATUS_FALSE,
@@ -186,18 +186,6 @@ pub(super) fn apply_instance_metadata(ni: &mut NodeInstance, instance: &mut Clou
 }
 
 impl<P: InstanceProvider> Controller<P> {
-    // Persist the instance ID even when the launch response omitted the actual offering.
-    pub(super) async fn created(
-        &self,
-        mut ni: NodeInstance,
-        mut instance: CloudInstance,
-    ) -> Result<Action, Error> {
-        apply_instance_metadata(&mut ni, &mut instance);
-        self.record(ni, &Launch::Created { id: instance.id })
-            .await?;
-        Ok(Action::await_change())
-    }
-
     /// Returns true if the controller wrote a new status.
     pub(super) async fn save_status(
         &self,
@@ -231,13 +219,11 @@ impl<P: InstanceProvider> Controller<P> {
         Ok(Action::await_change())
     }
 
-    pub(super) async fn publish(&self, ni: &NodeInstance, id: &str) -> Result<Action, Error> {
-        let mut instance = self
-            .provider
-            .get_instance(uid(ni)?, Some(id))
-            .await
-            .map_err(Error::instance)?
-            .ok_or(Error::Invalid("waiting for instance visibility"))?;
+    pub(super) async fn publish(
+        &self,
+        ni: &NodeInstance,
+        mut instance: CloudInstance,
+    ) -> Result<Action, Error> {
         if instance.power_state == PowerState::Terminated {
             return self
                 .rejected(ni, "Instance terminated before launch completed".into())
@@ -253,6 +239,7 @@ impl<P: InstanceProvider> Controller<P> {
         // Publish status against the resource version that carries the confirmed metadata.
         let mut updated = ni.clone();
         apply_instance_metadata(&mut updated, &mut instance);
+        let id = instance.id.as_str();
         let zone = instance
             .zone
             .as_deref()
