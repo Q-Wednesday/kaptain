@@ -44,7 +44,9 @@ use super::instance_type::CandidateResolver;
 use crate::model::instance_type::HourlyPrice;
 use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::{Manager, SharedStore};
-use crate::scheduling::{BatchMatches, Demand, Placement, Plan, PoolView, hard_spread};
+use crate::scheduling::{
+    BatchMatches, Demand, Placement, Plan, PodHosts, PoolView, needs_topology,
+};
 
 const TRIGGER_BUFFER: usize = 128;
 const MATCH_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -110,40 +112,35 @@ impl Provisioner {
         &self,
         selection: &selection::Selection<'a>,
         workloads: &'a [volume::Workload<'a>],
-        instances: &[Arc<NodeInstance>],
+        hosts: &PodHosts<'_>,
         requests: &mut PodRequests,
         resolver: &'r mut CandidateResolver<C>,
         cheaper_sources: Option<&[&NodeInstance]>,
     ) -> Option<ScheduleResult<'a, 'r>> {
-        let nodes = self.nodes.ready().await.ok()?.state();
         let daemon_sets = self
             .daemon_sets
             .ready()
             .await
             .ok()?
             .state_filter(|ds| ds.metadata.deletion_timestamp.is_none());
-        let mut capacity =
-            Capacity::snapshot(&nodes, instances, selection, &daemon_sets, requests).await;
-        if let PlacementMode::Relocate { .. } = selection.mode {
-            // Include retirements whose DELETE event has not reached the watch yet.
-            capacity.draining.extend(self.activity.draining());
-            let reserved = capacity
-                .reserve_draining(&nodes, selection.pods, &self.volumes)
-                .await?;
-            self.activity.nominate(reserved);
-        }
-        let spread = workloads.iter().any(|w| {
-            w.pod
-                .spec
-                .as_ref()
-                .is_some_and(|spec| hard_spread(spec).next().is_some())
-        });
+        let capacity = Capacity::snapshot(hosts, selection, &daemon_sets, requests).await;
+        let topology = workloads
+            .iter()
+            .any(|w| w.pod.spec.as_ref().is_some_and(needs_topology));
         let mut result = ScheduleResult {
             capacity,
             ..Default::default()
         };
-        if !spread {
-            result.placement = result.capacity.place(workloads, &nodes, instances).await;
+        if !topology {
+            let (earlier, current) = workloads.split_at(selection.reserved);
+            if !earlier.is_empty() {
+                let placed = result.capacity.place(earlier, hosts).await;
+                if placed.ready != earlier.len() {
+                    return None;
+                }
+                self.activity.nominate(placed.ready_nodes);
+            }
+            result.placement = result.capacity.place(current, hosts).await;
             if result.placement.unplaced.is_empty() {
                 return Some(result);
             }
@@ -158,7 +155,7 @@ impl Provisioner {
             )
             .await
         else {
-            if !spread && matches!(selection.mode, PlacementMode::Provision) {
+            if !topology && matches!(selection.mode, PlacementMode::Provision) {
                 self.activity.nominate(result.placement.ready_nodes);
             }
             return None;
@@ -169,29 +166,27 @@ impl Provisioner {
             PlacementMode::Provision => None,
             PlacementMode::Relocate { sources } => match cheaper_sources {
                 Some(machines) => resolved.total_price(machines),
-                None => relocation::source_instances(instances, sources)
+                None => relocation::source_instances(hosts.instances, sources)
                     .and_then(|machines| resolved.total_price(&machines)),
             },
         };
-        if spread {
+        if topology {
             // Without a source quote only a move to existing capacity is valid.
             let cheaper_than =
                 cheaper_sources.map(|_| result.source_price.unwrap_or(HourlyPrice(0)));
             (result.placement, result.plan) = result
                 .capacity
-                .batch(&nodes, instances)
-                .place_with_spread(
+                .batch(hosts, selection.reserved)
+                .place_with_topology(
                     workloads.iter().map(|w| (w.pod, w.volumes.as_ref())),
-                    selection.residents(),
+                    selection.residents().map(|(pod, ni)| (pod.as_ref(), ni)),
                     &result.pools,
                     MATCH_CACHE_BYTES,
                     cheaper_than,
-                    selection.sources(),
+                    &selection.excluded_nodes().collect::<Vec<_>>(),
                 )
                 .await
-                .inspect_err(
-                    |error| tracing::error!(%error, "Inconsistent topology spread snapshot"),
-                )
+                .inspect_err(|error| tracing::error!(%error, "Inconsistent topology snapshot"))
                 .ok()
                 .flatten()?;
             return Some(result);
@@ -233,12 +228,17 @@ async fn run(
         if selection.pending.is_empty() && selection.nominated == 0 {
             continue;
         }
+        let Ok(nodes) = provisioner.nodes.ready().await else {
+            continue;
+        };
+        let nodes = nodes.state();
+        let hosts = PodHosts::new(&nodes, &instances);
         let workloads = provisioner.volumes.resolve(&selection.pending).await;
         let Some(result) = provisioner
             .schedule(
                 &selection,
                 &workloads,
-                &instances,
+                &hosts,
                 &mut requests,
                 &mut candidates,
                 None,

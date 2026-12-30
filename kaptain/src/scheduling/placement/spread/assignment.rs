@@ -24,12 +24,11 @@ use kaptain_topology::{Constraint, DomainId, FirstFail, SnapshotMismatch};
 use super::domains::{Domains, Host, Selection};
 use crate::model::Eligibility;
 use crate::model::instance_type::HourlyPrice;
-use crate::model::node::NodeIndex;
 use crate::scheduling::packing::Packer;
-use crate::scheduling::placement::{Placement, Prepared, Search, Target, Targets};
+use crate::scheduling::placement::{Placement, PodHosts, Prepared, Search, Target, Targets};
 use crate::scheduling::{BatchMatches, CHECKS_PER_YIELD, Plan};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Candidates {
     launches: Arc<[(usize, usize)]>,
     count: usize,
@@ -42,7 +41,6 @@ struct Pending<'a> {
 }
 
 pub(super) struct Assignment<'h, 'p, 'a> {
-    pub(super) hosts: NodeIndex<'h>,
     pub(super) targets: Targets<'h, 'a>,
     pub(super) batch: BatchMatches<'p, 'a>,
     pub(super) packer: Packer<'a>,
@@ -55,47 +53,26 @@ impl<'a> Assignment<'_, '_, 'a> {
         mut self,
         items: Vec<(Prepared<'a>, Vec<(usize, Constraint)>)>,
         domains: &mut Domains<'a>,
-        residents: impl Iterator<Item = (&'p Pod, Option<&'p str>)> + Clone,
-        instances: &[Arc<NodeInstance>],
+        residents: impl Iterator<Item = (&'p Pod, Option<&'p NodeInstance>)> + Clone,
+        hosts: &PodHosts<'_>,
+        reserved: usize,
     ) -> Result<Option<(Placement<'a>, Plan<'a>)>, SnapshotMismatch> {
+        domains.count(residents.clone(), hosts).await?;
         let mut pending = Vec::new();
         let mut ordinary = Vec::new();
-        let mut cached = HashMap::new();
-        for (item, rules) in items {
+        for (i, (item, rules)) in items.into_iter().enumerate() {
             tokio::task::consume_budget().await;
             let selections = domains.selections(item.pod, &rules);
-            if selections.is_empty() {
+            if i >= reserved && selections.is_empty() {
                 ordinary.push(item);
                 continue;
             }
-            let demand = &item.key.demand;
-            let reusable = item.volumes.is_empty() && !demand.constraints.needs_identity(item.spec);
-            let keys: Vec<_> = selections
-                .iter()
-                .map(|s| (s.key, s.rule.is_some()))
-                .collect();
-            let cache_key = (demand.clone(), keys);
-            let candidates = if let Some(choice) = cached.get(&cache_key).filter(|_| reusable) {
-                Candidates::clone(choice)
-            } else {
-                let choice = self.candidates(&item, &selections, domains).await;
-                let bytes = size_of_val(&cache_key)
-                    + size_of::<Candidates>()
-                    + demand.heap_bytes()
-                    + size_of_val(cache_key.1.as_slice())
-                    + size_of_val(choice.launches.as_ref());
-                if reusable && self.batch.stats.reserve(bytes) {
-                    cached.insert(cache_key, choice.clone());
-                }
-                choice
-            };
             pending.push(Pending {
                 item,
                 selections,
-                candidates,
+                candidates: Candidates::default(),
             });
         }
-        drop(cached);
         let mut retry = Some(Placement {
             deferred: self.result.deferred,
             invalid_requests: self.result.invalid_requests,
@@ -105,10 +82,17 @@ impl<'a> Assignment<'_, '_, 'a> {
             self.targets.checkpoint = Some(HashMap::new());
         }
         loop {
-            domains
-                .count(residents.clone(), &self.hosts, instances)
-                .await?;
-            self.place(&mut pending, &ordinary, domains).await?;
+            // Replay earlier drains against Ready capacity before considering any new launch.
+            let (earlier, current) = pending.split_at_mut(reserved);
+            for pod in earlier {
+                tokio::task::consume_budget().await;
+                if !self.attempt(pod, domains, true).await? {
+                    return Ok(None);
+                }
+                pod.item.key.allowed.clear();
+            }
+            self.prepare_candidates(current, domains).await;
+            self.place(current, &ordinary, domains).await?;
             let pools = self.batch.pools;
             if let Some(limit) = self.cheaper_than {
                 let pods = std::mem::take(&mut self.result.unplaced);
@@ -141,8 +125,39 @@ impl<'a> Assignment<'_, '_, 'a> {
                 }
             }
             domains.reset()?;
+            domains.count(residents.clone(), hosts).await?;
             self.packer = Packer::new(pools);
             self.result = initial;
+        }
+    }
+
+    async fn prepare_candidates(&mut self, pending: &mut [Pending<'a>], domains: &Domains<'_>) {
+        let mut cached = HashMap::new();
+        for pod in pending {
+            tokio::task::consume_budget().await;
+            let item = &pod.item;
+            let selections = &pod.selections;
+            let demand = &item.key.demand;
+            let reusable = item.reusable();
+            let keys: Vec<_> = selections
+                .iter()
+                .map(|s| (s.key, s.rule.is_some()))
+                .collect();
+            let cache_key = (demand.clone(), keys);
+            pod.candidates = if let Some(choice) = cached.get(&cache_key).filter(|_| reusable) {
+                Candidates::clone(choice)
+            } else {
+                let choice = self.candidates(item, selections, domains).await;
+                let bytes = size_of_val(&cache_key)
+                    + size_of::<Candidates>()
+                    + demand.heap_bytes()
+                    + size_of_val(cache_key.1.as_slice())
+                    + size_of_val(choice.launches.as_ref());
+                if reusable && self.batch.stats.reserve(bytes) {
+                    cached.insert(cache_key, choice.clone());
+                }
+                choice
+            };
         }
     }
 
@@ -155,7 +170,9 @@ impl<'a> Assignment<'_, '_, 'a> {
         let mut queue = FirstFail::by_count(pending, |p| p.candidates.count);
         while let Some(i) = queue.current() {
             tokio::task::consume_budget().await;
-            let placed = self.attempt(&mut pending[i], domains).await?;
+            let pod = &mut pending[i];
+            let placed = self.attempt(pod, domains, false).await?;
+            pod.item.key.allowed.clear();
             queue.finish(placed);
         }
         self.result.deferred += queue.into_pending().len();
@@ -163,7 +180,11 @@ impl<'a> Assignment<'_, '_, 'a> {
         // choice of capacity, then use the ordinary placement path.
         for item in ordinary {
             tokio::task::consume_budget().await;
-            if let Search::Unplaced = self.targets.place(item, &mut self.result, |_| true).await {
+            if let Search::Unplaced = self
+                .targets
+                .place(item, &mut self.result, |_, _| true)
+                .await
+            {
                 if self.cheaper_than.is_some() {
                     self.result
                         .unplaced
@@ -187,11 +208,11 @@ impl<'a> Assignment<'_, '_, 'a> {
         &mut self,
         pending: &mut Pending<'a>,
         domains: &mut Domains<'a>,
+        ready_only: bool,
     ) -> Result<bool, SnapshotMismatch> {
         let item = &mut pending.item;
         let selections = &pending.selections;
         let replacement = self.cheaper_than.is_some();
-        item.key.allowed.clear();
         let mut reuse = true;
         for selection in selections {
             if let Some(rule) = &selection.rule {
@@ -210,7 +231,10 @@ impl<'a> Assignment<'_, '_, 'a> {
         let allowed = &item.key.allowed;
         match self
             .targets
-            .place(item, &mut self.result, |i| {
+            .place(item, &mut self.result, |i, target| {
+                if ready_only && !matches!(target, Target::Ready(_)) {
+                    return false;
+                }
                 allowed.iter().all(|(key, mask)| {
                     domains.keys[*key].targets[i].is_some_and(|id| mask.contains(id))
                 })
@@ -218,11 +242,12 @@ impl<'a> Assignment<'_, '_, 'a> {
             .await
         {
             Search::Placed(target) => {
-                let host = Host::existing(target, &self.hosts);
+                let host = Host::Existing(target.registered());
                 domains.record(item.pod, host, None, selections)?;
                 return Ok(true);
             }
-            Search::Deferred => return Ok(true),
+            Search::Deferred => return Ok(!ready_only),
+            Search::Unplaced if ready_only => return Ok(false),
             Search::Unplaced => {}
         }
         let pools = self.batch.pools;
@@ -318,7 +343,7 @@ impl<'a> Assignment<'_, '_, 'a> {
             }
             let free = match target {
                 Target::Ready(_) => self.targets.ready.get(name),
-                Target::InFlight(_) => self.targets.in_flight.get(name),
+                Target::InFlight(..) => self.targets.in_flight.get(name),
             };
             if free.is_some_and(|f| {
                 target.check(item, f, self.targets.anti_affinity) == Eligibility::Matched

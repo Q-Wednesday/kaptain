@@ -22,18 +22,16 @@ use std::sync::Arc;
 use bit_set::BitSet;
 use k8s_openapi::api::core::v1::{Pod, PodSpec, TopologySpreadConstraint};
 use kaptain_api::core::v1alpha1::NodeInstance;
-use kaptain_api::core::v1alpha1::node_pool::RequirementOperator;
 use kaptain_topology::{
     Constraint, DomainId, DomainMask, GroupId, Matches, SnapshotMismatch, Topology,
 };
 use kube::ResourceExt;
 use kube::core::{Expression, ParseExpressionError, Selector, SelectorExt};
 
-use super::Target;
+use super::{PodHosts, Target};
 use crate::labels::LABEL_HOSTNAME;
 use crate::model::Eligibility;
-use crate::model::node::NodeIndex;
-use crate::model::pod::{completed, node_name};
+use crate::model::pod::completed;
 use crate::model::requirements::{DOES_NOT_EXIST, IN};
 use crate::scheduling::constraints::PodConstraints;
 use crate::scheduling::{CHECKS_PER_YIELD, Demand, OfferingIndex, Plan, PoolView};
@@ -58,31 +56,10 @@ pub(super) enum Host<'a> {
 }
 
 impl<'a> Host<'a> {
-    // A nominated pod and its placement target must see the same registered node.
-    pub(super) fn existing(target: Target<'a>, nodes: &NodeIndex<'a>) -> Self {
-        match target {
-            Target::InFlight(ni) if let Some(node) = nodes.registered(ni) => {
-                Self::Existing(Target::Ready(node))
-            }
-            _ => Self::Existing(target),
-        }
-    }
-
-    fn label(self, key: &str) -> Option<&'a str> {
+    fn label(self, key: &str) -> Option<Cow<'a, str>> {
         match self {
-            Self::Existing(Target::Ready(node)) => node.labels().get(key).map(String::as_str),
-            Self::Existing(Target::InFlight(instance)) => {
-                if let Some(value) = instance.labels().get(key) {
-                    return Some(value);
-                }
-                instance.spec.requirements.iter().find_map(|r| {
-                    (r.key == key
-                        && matches!(r.operator, RequirementOperator::In)
-                        && r.values.len() == 1)
-                        .then(|| r.values[0].as_str())
-                })
-            }
-            Self::Offering(pool, id) => pool.label(id, key),
+            Self::Existing(target) => target.label(key),
+            Self::Offering(pool, id) => pool.label(id, key).map(Cow::Borrowed),
         }
     }
 
@@ -96,7 +73,7 @@ impl<'a> Host<'a> {
                     && scope.evaluate_labels(|key| node.labels().get(key).map(String::as_str))
                         == Eligibility::Matched
             }
-            Self::Existing(Target::InFlight(instance)) => scope.accepts_instance(instance),
+            Self::Existing(Target::InFlight(instance, _)) => scope.accepts_instance(instance),
             Self::Offering(pool, id) => {
                 pool.pool
                     .spec
@@ -125,7 +102,7 @@ impl Launch<'_> {
         let host = Host::Offering(pool, id);
         self.labels
             .iter()
-            .all(|(key, value)| host.label(key) == value.as_deref())
+            .all(|(key, value)| host.label(key).as_deref() == value.as_deref())
             && self
                 .scopes
                 .iter()
@@ -262,12 +239,8 @@ impl<'a> Dimension<'a> {
 
     fn label<'h>(&self, host: Host<'h>) -> Option<Cow<'h, str>> {
         match (&self.source, host) {
-            // '/' cannot occur in a real Kubernetes label value.
-            (DomainSource::Dynamic(_), Host::Existing(Target::InFlight(instance))) => {
-                Some(format!("instance/{}", instance.metadata.name.as_deref()?).into())
-            }
             (DomainSource::Dynamic(_), Host::Offering(..)) => None,
-            _ => host.label(self.name).map(Cow::Borrowed),
+            _ => host.label(self.name),
         }
     }
 
@@ -407,14 +380,14 @@ impl<'a> Domains<'a> {
     /// Resolve label strings once per batch. Target and offering order stays fixed.
     pub(super) async fn index_hosts<'h>(
         &mut self,
-        nodes: &NodeIndex<'h>,
         targets: &[(&str, Target<'h>)],
         pools: &[PoolView<'_>],
     ) {
         for key in &mut self.keys {
             for &(_, target) in targets {
                 tokio::task::consume_budget().await;
-                key.targets.push(key.domain(Host::existing(target, nodes)));
+                key.targets
+                    .push(key.domain(Host::Existing(target.registered())));
             }
             if !key.fixed() {
                 continue;
@@ -503,7 +476,7 @@ impl<'a> Domains<'a> {
                 }
                 continue;
             }
-            labels.push((key.name, host.label(key.name).map(str::to_owned)));
+            labels.push((key.name, host.label(key.name).map(Cow::into_owned)));
             scopes.extend(
                 selection
                     .scopes
@@ -648,26 +621,17 @@ impl<'a> Domains<'a> {
         Ok(())
     }
 
-    pub(super) async fn count<'h, 'p>(
+    pub(super) async fn count<'p>(
         &mut self,
-        pods: impl Iterator<Item = (&'p Pod, Option<&'p str>)>,
-        nodes: &NodeIndex<'h>,
-        instances: &'h [Arc<NodeInstance>],
+        pods: impl Iterator<Item = (&'p Pod, Option<&'p NodeInstance>)>,
+        hosts: &PodHosts<'_>,
     ) -> Result<(), SnapshotMismatch> {
-        let nominations: HashMap<_, _> = instances
-            .iter()
-            .filter_map(|ni| Some((ni.metadata.name.as_deref()?, Target::InFlight(ni))))
-            .collect();
         for (pod, nomination) in pods {
             tokio::task::consume_budget().await;
             if completed(pod) || pod.metadata.deletion_timestamp.is_some() {
                 continue;
             }
-            let host = match node_name(pod) {
-                Some(name) => nodes.get(name).map(Target::Ready),
-                None => nomination.and_then(|name| nominations.get(name)).copied(),
-            };
-            if let Some(host) = host.map(|t| Host::existing(t, nodes)) {
+            if let Some(host) = hosts.get(pod, nomination).map(Host::Existing) {
                 for key in &mut self.keys {
                     if let Some(domain) = key.domain(host) {
                         let matches = key.select(pod, |scope| host.included(scope));

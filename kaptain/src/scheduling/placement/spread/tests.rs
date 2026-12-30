@@ -49,6 +49,7 @@ fn worker(zone: &str) -> Arc<Node> {
     let mut node = Node::default();
     node.metadata.name = Some(zone.into());
     node.labels_mut().insert(LABEL_ZONE.into(), zone.into());
+    node.labels_mut().insert(LABEL_HOSTNAME.into(), zone.into());
     Arc::new(node)
 }
 
@@ -70,6 +71,34 @@ fn slots(count: i64) -> HashMap<String, Allocatable> {
     ["east", "west"]
         .map(|name| (name.to_owned(), [(RESOURCE_PODS.into(), count)].into()))
         .into()
+}
+
+async fn place_in_zones<'a>(
+    pods: &[&'a Pod],
+    ready: &mut HashMap<String, Allocatable>,
+    residents: &[(&Pod, Option<&NodeInstance>)],
+    pools: &[PoolView<'_>],
+    reserved: usize,
+) -> (Placement<'a>, Plan<'a>) {
+    let nodes: Vec<_> = ready.keys().map(|zone| worker(zone)).collect();
+    PlacementBatch {
+        hosts: &PodHosts::new(&nodes, &[]),
+        reserved,
+        ready,
+        in_flight: &mut HashMap::new(),
+        anti_affinity: &AntiAffinity::default(),
+    }
+    .place_with_topology(
+        pods.iter().map(|&p| (p, None)),
+        residents.iter().copied(),
+        pools,
+        usize::MAX,
+        None,
+        &[],
+    )
+    .await
+    .unwrap()
+    .unwrap()
 }
 
 fn rule(pod: &mut Pod) -> &mut TopologySpreadConstraint {
@@ -119,13 +148,13 @@ async fn zone_spread_pins_new_nodes_and_retries_a_pv_after_an_empty_zone_opens()
     rule(&mut fixed).node_affinity_policy = Some("Ignore".into());
     for limit in [None, Some(HourlyPrice(5))] {
         let (placement, plan) = PlacementBatch {
-            nodes: &[worker("east")],
-            instances: &[],
+            hosts: &PodHosts::new(&[worker("east")], &[]),
+            reserved: 0,
             ready: &mut HashMap::new(),
             in_flight: &mut HashMap::new(),
             anti_affinity: &AntiAffinity::default(),
         }
-        .place_with_spread(
+        .place_with_topology(
             [(&pinned, Some(&pv)), (&fixed, None), (&flexible, None)].into_iter(),
             [(&bound, None)].into_iter(),
             &pools,
@@ -181,17 +210,24 @@ async fn zone_spread_counts_nominations_and_ignores_other_revisions_and_namespac
     rule(&mut job).min_domains = Some(3);
     let mut missing = replica("missing");
     rule(&mut missing).topology_key = "example.com/rack".into();
+    let nodes = [east, worker("west")];
+    let instances = [pending];
     let batch = PlacementBatch {
-        nodes: &[east, worker("west")],
-        instances: &[pending],
+        hosts: &PodHosts::new(&nodes, &instances),
+        reserved: 0,
         ready: &mut slots(4),
         in_flight: &mut HashMap::from([("pending".to_owned(), [(RESOURCE_PODS.into(), 4)].into())]),
         anti_affinity: &AntiAffinity::default(),
     };
+    let residents = [
+        (&reserved, Some(instances[0].as_ref())),
+        (&old, None),
+        (&foreign, None),
+    ];
     let (placement, _) = batch
-        .place_with_spread(
+        .place_with_topology(
             [&job, &missing].into_iter().map(|p| (p, None)),
-            [(&reserved, Some("pending")), (&old, None), (&foreign, None)].into_iter(),
+            residents.into_iter(),
             &[],
             usize::MAX,
             None,
@@ -225,14 +261,14 @@ async fn zone_spread_inclusion_policies_change_counts_without_relaxing_placement
         rule(&mut job).node_affinity_policy = affinity.map(str::to_owned);
         rule(&mut job).node_taints_policy = taints.map(str::to_owned);
         let batch = PlacementBatch {
-            nodes: &nodes,
-            instances: &[],
+            hosts: &PodHosts::new(&nodes, &[]),
+            reserved: 0,
             ready: &mut slots(2),
             in_flight: &mut HashMap::new(),
             anti_affinity: &AntiAffinity::default(),
         };
         let (result, _) = batch
-            .place_with_spread(
+            .place_with_topology(
                 [(&job, None)].into_iter(),
                 [(&bound, None)].into_iter(),
                 &[],
@@ -250,29 +286,11 @@ async fn zone_spread_inclusion_policies_change_counts_without_relaxing_placement
 
 #[tokio::test]
 async fn zone_spread_preserves_the_only_ready_slot_for_a_pinned_pod() {
-    let mut ordinary = replica("ordinary");
-    ordinary.spec.as_mut().unwrap().topology_spread_constraints = None;
+    let mut ordinary = web_pod("ordinary");
     ordinary.labels_mut().clear();
     let mut pinned = replica("pinned");
     pinned.spec.as_mut().unwrap().node_selector = Some([(LABEL_ZONE.into(), "east".into())].into());
-    let (result, plan) = PlacementBatch {
-        nodes: &[worker("east"), worker("west")],
-        instances: &[],
-        ready: &mut slots(1),
-        in_flight: &mut HashMap::new(),
-        anti_affinity: &AntiAffinity::default(),
-    }
-    .place_with_spread(
-        [&ordinary, &pinned].into_iter().map(|p| (p, None)),
-        std::iter::empty(),
-        &[],
-        usize::MAX,
-        None,
-        &[],
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let (result, plan) = place_in_zones(&[&ordinary, &pinned], &mut slots(1), &[], &[], 0).await;
     assert_eq!((result.ready, result.deferred), (2, 0));
     assert!(plan.nodes.is_empty());
 }
@@ -329,13 +347,13 @@ async fn plan_replicas<'a>(
     limit: Option<HourlyPrice>,
 ) -> Option<(Placement<'a>, Plan<'a>)> {
     PlacementBatch {
-        nodes: &[],
-        instances: &[],
+        hosts: &PodHosts::new(&[], &[]),
+        reserved: 0,
         ready: &mut HashMap::new(),
         in_flight: &mut HashMap::new(),
         anti_affinity: &AntiAffinity::default(),
     }
-    .place_with_spread(
+    .place_with_topology(
         pods.iter().map(|&p| (p, None)),
         std::iter::empty(),
         pools,
@@ -414,13 +432,13 @@ async fn zone_and_rack_must_match_the_same_offering_through_packing() {
     let pools = [east_b.view(), west_a.view(), west_b.view()];
     for (count, limit) in [(2, None), (3, None), (3, Some(HourlyPrice(5)))] {
         let (result, plan) = PlacementBatch {
-            nodes: std::slice::from_ref(&node),
-            instances: &[],
+            hosts: &PodHosts::new(std::slice::from_ref(&node), &[]),
+            reserved: 0,
             ready: &mut HashMap::new(),
             in_flight: &mut HashMap::new(),
             anti_affinity: &AntiAffinity::default(),
         }
-        .place_with_spread(
+        .place_with_topology(
             [(&pod, None)].into_iter(),
             [(&resident, None)].into_iter(),
             &pools[..count],
@@ -441,34 +459,9 @@ async fn zone_and_rack_must_match_the_same_offering_through_packing() {
 
 #[tokio::test]
 async fn hostname_spread_counts_selected_pods_without_their_own_rule() {
-    let nodes = ["east", "west"].map(|name| {
-        let mut node = worker(name);
-        Arc::make_mut(&mut node)
-            .labels_mut()
-            .insert(LABEL_HOSTNAME.into(), name.into());
-        node
-    });
-    let mut selected = replica("selected");
-    selected.spec.as_mut().unwrap().topology_spread_constraints = None;
+    let selected = web_pod("selected");
     let pod = spread_replica("pending", None);
-    let (result, _) = PlacementBatch {
-        nodes: &nodes,
-        instances: &[],
-        ready: &mut slots(2),
-        in_flight: &mut HashMap::new(),
-        anti_affinity: &AntiAffinity::default(),
-    }
-    .place_with_spread(
-        [&selected, &pod].into_iter().map(|p| (p, None)),
-        std::iter::empty(),
-        &[],
-        usize::MAX,
-        None,
-        &[],
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let (result, _) = place_in_zones(&[&selected, &pod], &mut slots(2), &[], &[], 0).await;
     assert_eq!(result.ready, 2);
     assert_eq!(result.ready_nodes.len(), 2);
 }
@@ -553,15 +546,15 @@ async fn hostname_spread_distinguishes_in_flight_instances_and_counts_nomination
         Some([(LABEL_HOSTNAME.into(), "first".into())].into());
     let pool = ZonePool::new("east", 10, 1);
     let (placement, plan) = PlacementBatch {
-        nodes: &[node],
-        instances: &instances,
+        hosts: &PodHosts::new(&[node], &instances),
+        reserved: 0,
         ready: &mut slots(4),
         in_flight: &mut free,
         anti_affinity: &AntiAffinity::default(),
     }
-    .place_with_spread(
+    .place_with_topology(
         pods.iter().chain([&fixed]).map(|p| (p, None)),
-        [(&resident, None), (&reserved, Some("first"))].into_iter(),
+        [(&resident, None), (&reserved, Some(instances[0].as_ref()))].into_iter(),
         &[pool.view()],
         usize::MAX,
         None,
@@ -638,10 +631,7 @@ async fn cheaper_rechecks_hostname_spread_for_each_candidate() {
 async fn hostname_spread_rechecks_ready_capacity_and_excludes_relocation_sources() {
     let mut pool = ZonePool::new("east", 10, 1);
     pool.machine.allocatable.insert(RESOURCE_PODS.into(), 4);
-    let mut node = worker("old");
-    Arc::make_mut(&mut node)
-        .labels_mut()
-        .insert(LABEL_HOSTNAME.into(), "old".into());
+    let node = worker("old");
     let pods = ["a", "b", "c", "d"].map(|name| spread_replica(name, None));
     let limit = Some(HourlyPrice(3));
     // Provisioning first fills the ready node (3/1). Retry must restore its free
@@ -653,13 +643,13 @@ async fn hostname_spread_rechecks_ready_capacity_and_excludes_relocation_sources
     ] {
         let mut ready = HashMap::from([("old".into(), [(RESOURCE_PODS.into(), slots)].into())]);
         let result = PlacementBatch {
-            nodes: std::slice::from_ref(&node),
-            instances: &[],
+            hosts: &PodHosts::new(std::slice::from_ref(&node), &[]),
+            reserved: 0,
             ready: &mut ready,
             in_flight: &mut HashMap::new(),
             anti_affinity: &AntiAffinity::default(),
         }
-        .place_with_spread(
+        .place_with_topology(
             pods.iter().map(|p| (p, None)),
             std::iter::empty(),
             &[pool.view()],
@@ -677,4 +667,49 @@ async fn hostname_spread_rechecks_ready_capacity_and_excludes_relocation_sources
             assert_eq!(ready["old"][RESOURCE_PODS], 1);
         }
     }
+}
+
+fn web_pod(name: &str) -> Pod {
+    let mut pod = replica(name);
+    pod.spec.as_mut().unwrap().topology_spread_constraints = None;
+    pod
+}
+
+fn anti_replica(name: &str, topology: &str, extra: &str) -> Pod {
+    let mut pod = web_pod(name);
+    pod.spec.as_mut().unwrap().affinity = Some(
+        serde_saphyr::from_str(&format!(
+            r#"
+podAntiAffinity:
+  requiredDuringSchedulingIgnoredDuringExecution:
+    - topologyKey: {topology}
+      labelSelector: {{matchLabels: {{app: web}}}}
+      matchLabelKeys: [revision]
+      {extra}
+"#
+        ))
+        .unwrap(),
+    );
+    pod
+}
+
+#[tokio::test]
+async fn nominated_anti_affinity_blocks_only_its_own_virtual_hostname() {
+    let instances = ["east", "west"].map(launching);
+    let owner = anti_replica("reserved", LABEL_HOSTNAME, "");
+    let mut anti = AntiAffinity::default();
+    anti.record(&owner, &PodHosts::new(&[], &instances), Some(&instances[0]));
+    let peer = web_pod("ordinary");
+    let mut free = slots(1);
+    let result = PlacementBatch {
+        hosts: &PodHosts::new(&[], &instances),
+        reserved: 0,
+        ready: &mut HashMap::new(),
+        in_flight: &mut free,
+        anti_affinity: &anti,
+    }
+    .place([(&peer, None)].into_iter(), usize::MAX)
+    .await;
+    assert_eq!(result.in_flight, 1);
+    assert_eq!(free["west"][RESOURCE_PODS], 0);
 }

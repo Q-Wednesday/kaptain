@@ -50,8 +50,7 @@ async fn normalized_capacity_stays_in_flight_until_registration_finishes() {
     let instances = [Arc::new(ni)];
     let selected = selection::reservations(&instances, &pools, now);
     let capacity = Capacity::snapshot(
-        &[worker()],
-        &instances,
+        &PodHosts::new(&[worker()], &instances),
         &selected,
         &[],
         &mut PodRequests::default(),
@@ -78,8 +77,7 @@ async fn initializing_node_stays_in_flight_until_ready_and_registered() {
         async move {
             let selected = selection::reservations(&instances, pools, now);
             Capacity::snapshot(
-                &[Arc::new(node)],
-                &instances,
+                &PodHosts::new(&[Arc::new(node)], &instances),
                 &selected,
                 &[],
                 &mut PodRequests::default(),
@@ -155,7 +153,8 @@ async fn registration_keeps_daemon_reservation_until_binding() {
     let pods = [Arc::new(job())];
     let selection = selection::select(&pods, &instances, &pools, vec![], now);
     let mut cache = PodRequests::default();
-    let before = Capacity::snapshot(&[], &instances, &selection, &[], &mut cache).await;
+    let before =
+        Capacity::snapshot(&PodHosts::new(&[], &instances), &selection, &[], &mut cache).await;
     let free = &before.in_flight["worker"];
     assert_eq!(
         (
@@ -200,10 +199,11 @@ spec:
   containers: [{name: agent, resources: {requests: {cpu: 150m}}}]
 "#).unwrap();
     let nodes = [worker()];
+    let hosts = PodHosts::new(&nodes, &instances);
     let with_agent = [pods[0].clone(), Arc::new(agent)];
     for (snapshot, cpu) in [(pods.as_slice(), 1200), (with_agent.as_slice(), 1150)] {
         let selection = selection::select(snapshot, &instances, &pools, vec![], now);
-        let capacity = Capacity::snapshot(&nodes, &instances, &selection, &sets, &mut cache).await;
+        let capacity = Capacity::snapshot(&hosts, &selection, &sets, &mut cache).await;
         assert_eq!(capacity.pools, before.pools);
         assert!(capacity.in_flight.is_empty());
         let free = &capacity.nodes["registered"];
@@ -237,6 +237,7 @@ async fn binding_during_a_batch_charges_the_pod_once_and_refreshes_requests() {
     job.status.as_mut().unwrap().phase = Some("Succeeded".into());
     writer.apply_watcher_event(&Event::Apply(job));
 
+    let hosts = PodHosts::new(&nodes, &instances);
     for (snapshot, expected) in [
         (pending, (1300, 9)),
         (vec![Arc::new(failed)], (1800, 10)),
@@ -246,7 +247,7 @@ async fn binding_during_a_batch_charges_the_pod_once_and_refreshes_requests() {
         (pods.state(), (1800, 10)),
     ] {
         let selection = selection::select(&snapshot, &instances, &pools, vec![], now);
-        let capacity = Capacity::snapshot(&nodes, &instances, &selection, &[], &mut cache).await;
+        let capacity = Capacity::snapshot(&hosts, &selection, &[], &mut cache).await;
         let free = &capacity.nodes["registered"];
         assert_eq!((free[RESOURCE_CPU], free[RESOURCE_PODS]), expected);
     }
@@ -331,8 +332,7 @@ async fn stopped_and_deleting_instances_hold_quota_until_release() {
             instance.metadata.deletion_timestamp = Some(Time(Timestamp::UNIX_EPOCH));
         }
         let snapshot = Capacity::snapshot(
-            &[],
-            &[Arc::new(instance.clone())],
+            &PodHosts::new(&[], &[Arc::new(instance.clone())]),
             &selection::reservations(&[], &reflector::store().0, Timestamp::UNIX_EPOCH),
             &[],
             &mut PodRequests::default(),
@@ -375,10 +375,11 @@ spec:
     let now = Timestamp::UNIX_EPOCH;
     let pools = reflector::store().0;
     let selection = selection::select(&pods, &[], &pools, vec![], now);
+    let hosts = PodHosts::new(&nodes, &[]);
     let mut capacity =
-        Capacity::snapshot(&nodes, &[], &selection, &[], &mut PodRequests::default()).await;
+        Capacity::snapshot(&hosts, &selection, &[], &mut PodRequests::default()).await;
     let workloads = VolumeStores::default().resolve(&[&web, &other, &api]).await;
-    let result = capacity.place(&workloads, &nodes, &[]).await;
+    let result = capacity.place(&workloads, &hosts).await;
     assert_eq!(
         (result.ready, result.deferred, result.unplaced.len()),
         (1, 1, 1)
@@ -408,63 +409,15 @@ async fn relocation_requires_ready_instances_even_before_node_name_is_recorded()
     let instances = [Arc::new(instance)];
     let mut selection = selection::reservations(&instances, &pools, now);
     let mut cache = PodRequests::default();
-    let normal = Capacity::snapshot(&nodes, &instances, &selection, &[], &mut cache).await;
+    let hosts = PodHosts::new(&nodes, &instances);
+    let normal = Capacity::snapshot(&hosts, &selection, &[], &mut cache).await;
     assert!(normal.nodes.contains_key("registered"));
     selection.mode = PlacementMode::Relocate {
         sources: &["other"],
     };
-    let moving = Capacity::snapshot(&nodes, &instances, &selection, &[], &mut cache).await;
+    let moving = Capacity::snapshot(&hosts, &selection, &[], &mut cache).await;
     assert!(moving.nodes.is_empty());
     assert_eq!(normal.pools, moving.pools);
-}
-
-#[tokio::test]
-async fn relocation_requires_room_for_every_draining_workload() {
-    let mut source = worker();
-    let node = Arc::make_mut(&mut source);
-    node.metadata.name = Some("source".into());
-    node.spec.as_mut().unwrap().provider_id = None;
-    let nodes = [source, worker()];
-    let mut deleting = in_flight("");
-    deleting.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
-    deleting.status.get_or_insert_default().node_name = Some("draining".into());
-    let instances = [Arc::new(deleting)];
-    let now = Timestamp::UNIX_EPOCH;
-    let pools = reflector::store().0;
-    let mut selection = selection::reservations(&instances, &pools, now);
-    selection.mode = PlacementMode::Relocate {
-        sources: &["source"],
-    };
-    let mut capacity = Capacity::snapshot(
-        &nodes,
-        &instances,
-        &selection,
-        &[],
-        &mut PodRequests::default(),
-    )
-    .await;
-    let mut moving = job();
-    moving.spec.as_mut().unwrap().node_name = Some("draining".into());
-    let pods = [Arc::new(moving)];
-    assert!(!capacity.nodes.contains_key("source"));
-    assert!(
-        capacity
-            .reserve_draining(&nodes, &pods, &VolumeStores::default())
-            .await
-            .is_some()
-    );
-    assert_eq!(capacity.nodes["registered"][RESOURCE_CPU], 1300);
-    capacity
-        .nodes
-        .get_mut("registered")
-        .unwrap()
-        .insert(RESOURCE_CPU.into(), 100);
-    assert!(
-        capacity
-            .reserve_draining(&nodes, &pods, &VolumeStores::default())
-            .await
-            .is_none()
-    );
 }
 
 #[tokio::test]
@@ -483,8 +436,7 @@ async fn retiring_pool_excludes_untainted_nodes_and_launches_but_keeps_quota() {
     let instances = [Arc::new(launching)];
     let now = Timestamp::UNIX_EPOCH;
     let capacity = Capacity::snapshot(
-        &[worker()],
-        &instances,
+        &PodHosts::new(&[worker()], &instances),
         &selection::reservations(&instances, pools.ready().await.unwrap(), now),
         &[],
         &mut PodRequests::default(),

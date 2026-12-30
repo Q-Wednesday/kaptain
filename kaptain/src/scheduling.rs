@@ -30,7 +30,7 @@ pub(crate) use self::constraints::VolumeTopology;
 pub(crate) use self::daemonset::{DaemonOverhead, DaemonPod};
 pub(crate) use self::index::OfferingIndex;
 pub(crate) use self::packing::{Plan, PlannedNode, PoolBudget};
-pub(crate) use self::placement::{AntiAffinity, Demand, Placement, PlacementBatch};
+pub(crate) use self::placement::{AntiAffinity, Demand, Placement, PlacementBatch, PodHosts};
 use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_HOSTNAME, LABEL_NODE_POOL, LABEL_ZONE};
 use crate::model::Eligibility;
 use crate::model::instance_type::{InstanceType, Offering};
@@ -111,7 +111,7 @@ fn needs_hostname(spec: &PodSpec) -> bool {
         .is_some_and(|s| s.contains_key(LABEL_HOSTNAME))
 }
 
-pub(crate) fn required_anti_affinity(spec: &PodSpec) -> &[PodAffinityTerm] {
+fn required_anti_affinity(spec: &PodSpec) -> &[PodAffinityTerm] {
     spec.affinity
         .as_ref()
         .and_then(|a| a.pod_anti_affinity.as_ref())
@@ -122,14 +122,18 @@ pub(crate) fn required_anti_affinity(spec: &PodSpec) -> &[PodAffinityTerm] {
         .unwrap_or_default()
 }
 
-pub(crate) fn hard_spread(spec: &PodSpec) -> impl Iterator<Item = &TopologySpreadConstraint> {
+fn hard_spread(spec: &PodSpec) -> impl Iterator<Item = &TopologySpreadConstraint> {
     spec.topology_spread_constraints
         .iter()
         .flatten()
         .filter(|rule| rule.when_unsatisfiable == DO_NOT_SCHEDULE)
 }
 
-fn needs_workload_state(spec: &PodSpec, volumes_resolved: bool, spread_resolved: bool) -> bool {
+pub(crate) fn needs_topology(spec: &PodSpec) -> bool {
+    hard_spread(spec).next().is_some()
+}
+
+fn needs_workload_state(spec: &PodSpec, volumes_resolved: bool, topology_resolved: bool) -> bool {
     let affinity = spec.affinity.as_ref();
     let required = affinity
         .and_then(|a| a.pod_affinity.as_ref())
@@ -139,7 +143,7 @@ fn needs_workload_state(spec: &PodSpec, volumes_resolved: bool, spread_resolved:
         });
     required.is_some_and(|terms| !terms.is_empty())
         || !required_anti_affinity(spec).is_empty()
-        || (!spread_resolved && hard_spread(spec).next().is_some())
+        || (!topology_resolved && needs_topology(spec))
         || spec.volumes.iter().flatten().any(|v| {
             v.ephemeral.is_some() || (!volumes_resolved && v.persistent_volume_claim.is_some())
         })

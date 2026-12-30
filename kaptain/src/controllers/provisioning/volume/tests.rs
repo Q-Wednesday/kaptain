@@ -30,7 +30,7 @@ use crate::model::instance_type::InstanceType;
 use crate::model::resources::RESOURCE_PODS;
 use crate::providers::aws::AWSProvider;
 use crate::providers::catalog::InstanceCatalog;
-use crate::scheduling::{PoolBudget, PoolView};
+use crate::scheduling::{PodHosts, PoolBudget, PoolView};
 
 impl Default for VolumeStores {
     fn default() -> Self {
@@ -141,7 +141,7 @@ nodeAffinity:
         .resolve(&[&bound, &delayed, &conflict, &pinned, &waiting, &missing])
         .await;
     let mut capacity = Capacity::default();
-    let placement = capacity.place(&workloads, &[], &[]).await;
+    let placement = capacity.place(&workloads, &PodHosts::new(&[], &[])).await;
     assert_eq!(placement.deferred, 2);
 
     let pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
@@ -202,7 +202,10 @@ async fn volume_topology_checks_real_node_labels_and_every_possible_launch_zone(
     )
     .unwrap();
     let result = capacity
-        .place(&workloads, &[Arc::new(node)], &[Arc::new(instance)])
+        .place(
+            &workloads,
+            &PodHosts::new(&[Arc::new(node)], &[Arc::new(instance)]),
+        )
         .await;
     assert_eq!(result.ready, 1);
     assert_eq!(result.unplaced.len(), 1);
@@ -225,7 +228,9 @@ async fn volume_topology_uses_only_the_configured_provider_aliases_in_flight() {
         capacity
             .in_flight
             .insert(instances[0].name_any(), [(RESOURCE_PODS.into(), 1)].into());
-        let result = capacity.place(&workloads, &[], &instances).await;
+        let result = capacity
+            .place(&workloads, &PodHosts::new(&[], &instances))
+            .await;
         assert_eq!(result.in_flight, expected);
     }
 }
@@ -255,7 +260,9 @@ async fn volume_topology_only_defers_pods_missing_usable_bindings() {
         .resolve(&[&delayed, &plain, &prebound, &bound, &ephemeral])
         .await;
     assert_eq!(Instant::now(), start);
-    let placement = Capacity::default().place(&workloads, &[], &[]).await;
+    let placement = Capacity::default()
+        .place(&workloads, &PodHosts::new(&[], &[]))
+        .await;
     assert_eq!(placement.deferred, 3);
     assert!(
         placement

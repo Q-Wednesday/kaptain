@@ -14,7 +14,7 @@
 
 //! Select provisionable Pods and account for nominations from a single cache snapshot.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::Pod;
@@ -24,7 +24,7 @@ use kube::runtime::reflector::{ObjectRef, Store};
 
 use super::pod;
 use crate::controllers::nomination::{nominated_pods, reservation_until};
-use crate::model::pod::node_name;
+use crate::model::pod::{completed, node_name};
 
 pub(super) enum PlacementMode<'a> {
     Provision,
@@ -37,9 +37,12 @@ pub(super) struct Selection<'a> {
     pub(super) mode: PlacementMode<'a>,
     pub(super) pending: Vec<&'a Pod>,
     pub(super) nominated: usize,
+    pub(super) draining: HashSet<String>,
+    // The first reserved workloads belong to earlier drains.
+    pub(super) reserved: usize,
     // Account for pods outside the trigger batch using the very same snapshot.
     pub(super) pods: &'a [Arc<Pod>],
-    reservations: HashMap<(&'a str, &'a str), Option<&'a str>>,
+    reservations: HashMap<(&'a str, &'a str), Option<&'a NodeInstance>>,
 }
 
 fn pod_key(pod: &Pod) -> Option<(&str, &str)> {
@@ -50,20 +53,35 @@ fn pod_key(pod: &Pod) -> Option<(&str, &str)> {
 }
 
 impl Selection<'_> {
-    pub(super) fn sources(&self) -> &[&str] {
+    fn sources(&self) -> &[&str] {
         match self.mode {
             PlacementMode::Provision => &[],
             PlacementMode::Relocate { sources } => sources,
         }
     }
 
+    pub(super) fn excluded_nodes(&self) -> impl Iterator<Item = &str> {
+        self.sources()
+            .iter()
+            .copied()
+            .chain(self.draining.iter().map(String::as_str))
+    }
+
     // Moving pods are counted again only after the simulation finds a destination.
-    pub(super) fn residents(&self) -> impl Iterator<Item = (&Pod, Option<&str>)> + Clone {
+    pub(super) fn residents(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<Pod>, Option<&NodeInstance>)> + Clone {
         self.pods.iter().filter_map(|pod| {
-            if node_name(pod).is_some_and(|name| self.sources().contains(&name)) {
+            if completed(pod) {
                 return None;
             }
-            Some((pod.as_ref(), self.reservation(pod)))
+            match node_name(pod) {
+                Some(name) if self.sources().contains(&name) || self.draining.contains(name) => {
+                    None
+                }
+                Some(_) => Some((pod, None)),
+                None => Some((pod, Some(self.reservation(pod)?))),
+            }
         })
     }
 
@@ -72,7 +90,7 @@ impl Selection<'_> {
         pod_key(pod).is_some_and(|key| self.reservations.contains_key(&key))
     }
 
-    pub(super) fn reservation(&self, pod: &Pod) -> Option<&str> {
+    pub(super) fn reservation(&self, pod: &Pod) -> Option<&NodeInstance> {
         if pod.metadata.deletion_timestamp.is_some() {
             return None;
         }
@@ -128,6 +146,8 @@ pub(super) fn reservations<'a>(
         mode: PlacementMode::Provision,
         pending: Vec::new(),
         nominated: 0,
+        draining: HashSet::new(),
+        reserved: 0,
         pods: &[],
         reservations: HashMap::new(),
     };
@@ -140,8 +160,8 @@ pub(super) fn reservations<'a>(
         };
         for key in nominated_pods(instance).filter_map(|entry| entry.split_once('/')) {
             // Keep the key on conflicts, but do not charge a registered node arbitrarily.
-            let slot = result.reservations.entry(key).or_insert(Some(name));
-            if *slot != Some(name) {
+            let slot = result.reservations.entry(key).or_insert(Some(instance));
+            if slot.and_then(|ni| ni.metadata.name.as_deref()) != Some(name) {
                 *slot = None;
             }
         }

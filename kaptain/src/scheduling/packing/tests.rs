@@ -24,7 +24,7 @@ use crate::labels::{
 use crate::model::instance_type::{Capacity, CapacityType, HourlyPrice, InstanceType, Offering};
 use crate::model::requirements::satisfies;
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, RESOURCE_PODS};
-use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, required_anti_affinity};
+use crate::scheduling::{DaemonOverhead, DaemonPod, OfferingIndex, PodHosts};
 
 fn pool(name: &str, priority: i32) -> NodePool {
     let mut pool: NodePool = serde_saphyr::from_str(sample!("nodepool.yaml")).unwrap();
@@ -499,11 +499,14 @@ async fn new_nodes_follow_priority_then_known_cost_and_pool_name() {
 }
 
 fn exclude_web_from_east() -> AntiAffinity {
-    let node: Node =
-        serde_saphyr::from_str("metadata: {labels: {topology.kubernetes.io/zone: east}}").unwrap();
+    let node: Node = serde_saphyr::from_str(
+        "metadata: {name: worker, labels: {topology.kubernetes.io/zone: east}}",
+    )
+    .unwrap();
     let resident = pod(
         1,
         r#"
+nodeName: worker
 affinity:
   podAntiAffinity:
     requiredDuringSchedulingIgnoredDuringExecution:
@@ -513,11 +516,7 @@ affinity:
 "#,
     );
     let mut anti = AntiAffinity::default();
-    anti.record(
-        &resident,
-        &node,
-        required_anti_affinity(resident.spec.as_ref().unwrap()),
-    );
+    anti.record(&resident, &PodHosts::new(&[Arc::new(node)], &[]), None);
     anti
 }
 
