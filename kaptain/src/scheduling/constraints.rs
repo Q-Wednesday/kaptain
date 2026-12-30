@@ -133,8 +133,8 @@ impl<'a> PodConstraints<'a> {
         Some(constraints)
     }
 
-    // Anti-affinity counts residents independently of the incoming pod's node constraints.
-    pub(super) fn for_anti_affinity() -> Self {
+    // Pod (anti-)affinity counts peers regardless of the incoming pod's node constraints.
+    pub(super) fn for_pod_affinity() -> Self {
         Self {
             selector: Vec::new(),
             required: Vec::new(),

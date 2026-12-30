@@ -188,8 +188,9 @@ struct CursorKey<'a> {
 struct Allowed {
     key: usize,
     mask: Option<DomainMask>,
-    // Missing labels define no common domain for anti-affinity. Spread requires a label.
+    // Only spread and positive affinity require the target to have this label.
     allow_missing: bool,
+    allow_new_host: bool,
 }
 
 impl Allowed {

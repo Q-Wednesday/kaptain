@@ -277,9 +277,12 @@ impl<K: Eq + Hash> Topology<K> {
             group.domains.bits.insert(domain.index);
             if group.counts.len() <= domain.index {
                 group.counts.resize(domain.index + 1, 0);
+            } else if group.counts[domain.index] > 0 {
+                group.occupied.insert(domain.index);
             }
         } else {
             group.domains.bits.remove(domain.index);
+            group.occupied.remove(domain.index);
         }
         Ok(())
     }
@@ -296,6 +299,16 @@ impl<K: Eq + Hash> Topology<K> {
             }
         }
         Ok(())
+    }
+
+    /// Union the occupied domains of a single affinity term across its namespaces.
+    pub fn occupied_domains(&self, groups: &[GroupId]) -> Result<DomainMask, SnapshotMismatch> {
+        let mut mask = self.mask([])?;
+        for group in groups {
+            self.snapshot.check(group.snapshot)?;
+            mask.bits.union_with(&self.groups[group.index].occupied);
+        }
+        Ok(mask)
     }
 
     /// Intersect the empty domains of all excluded groups, using one bitmap.

@@ -22,7 +22,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bit_set::BitSet;
-use k8s_openapi::api::core::v1::{Pod, PodSpec};
+use k8s_openapi::api::core::v1::{Pod, PodAffinityTerm, PodSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_topology::{
@@ -37,9 +37,12 @@ use crate::labels::LABEL_HOSTNAME;
 use crate::model::Eligibility;
 use crate::model::pod::completed;
 use crate::scheduling::constraints::PodConstraints;
+use crate::scheduling::packing::PackingPolicy;
 use crate::scheduling::placement::Allowed;
 use crate::scheduling::placement::anti_affinity::{Rule, label_values, selector};
-use crate::scheduling::{CHECKS_PER_YIELD, PoolView, hard_spread, required_anti_affinity};
+use crate::scheduling::{
+    CHECKS_PER_YIELD, PoolView, hard_spread, required_affinity, required_anti_affinity,
+};
 
 #[derive(PartialEq, Eq)]
 struct Predicate<'a> {
@@ -111,6 +114,8 @@ pub(super) struct Dimension<'a> {
     owners: HashMap<GroupId, GroupId>,
     // Selected nominations whose provider has not pinned a domain yet.
     unresolved: HashSet<GroupId>,
+    // Nominations outside the candidate set still prevent a second first replica.
+    outside: HashSet<GroupId>,
     by_scope: HashMap<Arc<PodConstraints<'a>>, DomainMask>,
     pub(super) targets: Vec<Option<DomainId>>,
     pub(super) offerings: Vec<Vec<Option<DomainId>>>,
@@ -127,6 +132,7 @@ struct DynamicDomains {
 #[derive(Default)]
 pub(super) struct Rules {
     spread: Vec<(usize, Constraint)>,
+    affinity: Option<(usize, Vec<GroupId>)>,
     anti: Vec<(usize, GroupId)>,
 }
 
@@ -135,6 +141,7 @@ pub(super) struct Selection<'a> {
     pub(super) key: usize,
     pub(super) rule: Option<Constraint>,
     matches: Matches,
+    require: Vec<GroupId>,
     avoid: Vec<GroupId>,
     scopes: Vec<Arc<PodConstraints<'a>>>,
 }
@@ -159,12 +166,6 @@ impl<'a> Dimension<'a> {
 
     pub(super) fn unresolved(&self, selection: &Selection<'_>) -> bool {
         selection.avoid.iter().any(|g| self.unresolved.contains(g))
-    }
-
-    pub(super) fn permits(&self, filter: &Allowed, i: usize) -> bool {
-        self.dynamic
-            .as_ref()
-            .is_none_or(|state| filter.permits(Some(state.plans[i])))
     }
 
     fn domain(&self, host: Host<'_>) -> Option<DomainId> {
@@ -238,11 +239,86 @@ async fn index_offerings<T>(pools: &[PoolView<'_>], value: impl Fn(Host<'_>) -> 
     index
 }
 
-struct GroupSpec<'s> {
-    namespace: &'s str,
+#[derive(Clone, Copy)]
+enum GroupKind {
+    Spread { max_skew: usize, min_domains: usize },
+    Affinity,
+    AntiAffinity,
+}
+
+struct GroupSpec<'a> {
+    name: &'a str,
+    namespace: Cow<'a, str>,
     selector: Option<Selector>,
-    hint: Option<(&'s str, &'s str)>,
-    anti: bool,
+    hint: Option<(&'a str, &'a str)>,
+    scope: PodConstraints<'a>,
+    kind: GroupKind,
+}
+
+// Resolve the whole pod before registering any selectors in the shared index.
+fn resolve_groups<'a>(
+    pod: &'a Pod,
+    spec: &'a PodSpec,
+    relocating: bool,
+) -> Option<Vec<GroupSpec<'a>>> {
+    let mut groups = Vec::new();
+    for rule in hard_spread(spec) {
+        let min_domains = rule.min_domains.unwrap_or(1);
+        if rule.topology_key.is_empty() || rule.max_skew < 1 || min_domains < 1 {
+            return None;
+        }
+        let keys = rule.match_label_keys.as_deref();
+        let selector = rule
+            .label_selector
+            .as_ref()
+            .map(|labels| selector(pod, labels, keys, None))
+            .transpose()
+            .ok()?;
+        groups.push(GroupSpec {
+            name: &rule.topology_key,
+            namespace: Cow::Borrowed(pod.metadata.namespace.as_deref()?),
+            selector,
+            hint: hint(pod, rule.label_selector.as_ref(), keys),
+            scope: PodConstraints::for_spread(spec, rule)?,
+            kind: GroupKind::Spread {
+                max_skew: rule.max_skew as usize,
+                min_domains: min_domains as usize,
+            },
+        });
+    }
+
+    let mut add_affinity = |term: &'a PodAffinityTerm, kind| {
+        let labels = term.label_selector.as_ref()?;
+        if term.topology_key.is_empty() {
+            return None;
+        }
+        let (selector, namespaces) = Rule::new(pod, term, labels).resolve()?;
+        let hint = hint(pod, Some(labels), term.match_label_keys.as_deref());
+        for namespace in namespaces {
+            groups.push(GroupSpec {
+                name: &term.topology_key,
+                namespace: Cow::Owned(namespace),
+                selector: Some(selector.clone()),
+                hint,
+                scope: PodConstraints::for_pod_affinity(),
+                kind,
+            });
+        }
+        Some(())
+    };
+    match required_affinity(spec) {
+        [] => {}
+        [term] if !relocating => add_affinity(term, GroupKind::Affinity)?,
+        // Multiple terms must match the same peer. Relocation needs final-plan checks.
+        _ => return None,
+    }
+    for term in required_anti_affinity(spec) {
+        // A null selector matches nothing, so it excludes no peers.
+        if term.label_selector.is_some() {
+            add_affinity(term, GroupKind::AntiAffinity)?;
+        }
+    }
+    Some(groups)
 }
 
 impl<'a> Domains<'a> {
@@ -253,32 +329,75 @@ impl<'a> Domains<'a> {
         }
     }
 
-    // Rank by stable anti-affinity exclusions. Spread skew can change after every placement.
-    pub(super) fn allowed(
+    // Only anti-affinity exclusions are stable while ranking candidates.
+    pub(super) fn projection(
         &self,
         selection: &Selection<'_>,
-        spread: Option<&Constraint>,
     ) -> Result<Allowed, SnapshotMismatch> {
         let key = &self.keys[selection.key];
-        let mut mask = key.topology.empty_domains(&selection.avoid)?;
-        if let Some(rule) = spread {
+        Ok(Allowed {
+            key: selection.key,
+            mask: key.topology.empty_domains(&selection.avoid)?,
+            allow_missing: selection.rule.is_none() && selection.require.is_empty(),
+            allow_new_host: true,
+        })
+    }
+
+    pub(super) fn allowed(&self, selection: &Selection<'_>) -> Result<Allowed, SnapshotMismatch> {
+        let key = &self.keys[selection.key];
+        let mut filter = self.projection(selection)?;
+        let require = &selection.require;
+        if !require.is_empty() {
+            let mut occupied = key.topology.occupied_domains(require)?;
+            // A self-matching first replica can start only if there is no match
+            // anywhere, even in domains excluded by this pod's other constraints.
+            let first = occupied.is_empty()
+                && selection.matches.iter().any(|g| require.contains(&g))
+                && !require
+                    .iter()
+                    .any(|g| key.unresolved.contains(g) || key.outside.contains(g));
+            if !first {
+                if let Some(mask) = &filter.mask {
+                    occupied.intersect_with(mask)?;
+                }
+                filter.mask = Some(occupied);
+                filter.allow_new_host = key.fixed();
+            }
+        }
+        if let Some(rule) = &selection.rule {
             let mut simulation = key.topology.simulate();
             // Provisioning may open another hostname later in this batch.
             if !self.relocating && !key.fixed() {
                 simulation = simulation.with_empty_domain();
             }
-            mask = Some(match &mask {
+            filter.mask = Some(match &filter.mask {
                 Some(domains) => {
                     simulation.allowed(domains, std::slice::from_ref(rule), &selection.matches)?
                 }
                 None => simulation.allowed_domains(rule, &selection.matches)?,
             });
         }
-        Ok(Allowed {
-            key: selection.key,
-            mask,
-            allow_missing: selection.rule.is_none(),
-        })
+        Ok(filter)
+    }
+
+    // Fixed labels are pinned by Launch. Only the virtual hostname depends on the plan index.
+    pub(super) fn packing_policy(
+        &self,
+        allowed: &[Allowed],
+    ) -> PackingPolicy<impl Fn(usize) -> bool> {
+        let hostname = allowed.iter().find_map(|filter| {
+            let state = self.keys[filter.key].dynamic.as_ref()?;
+            Some((filter, &state.plans))
+        });
+        let eligible =
+            move |i: usize| hostname.is_none_or(|(filter, plans)| filter.permits(Some(plans[i])));
+        match hostname {
+            Some((filter, _)) if !filter.allow_new_host => PackingPolicy::ReuseOnly(eligible),
+            Some((filter, _)) if filter.mask.as_ref().is_some_and(DomainMask::is_empty) => {
+                PackingPolicy::NewOnly
+            }
+            _ => PackingPolicy::ReuseOrCreate(eligible),
+        }
     }
 
     pub(super) async fn rules<'h>(
@@ -288,64 +407,32 @@ impl<'a> Domains<'a> {
         hosts: impl Iterator<Item = Host<'h>> + Clone,
         sources: &[&str],
     ) -> Result<Option<Rules>, SnapshotMismatch> {
+        let Some(groups) = resolve_groups(pod, spec, self.relocating) else {
+            return Ok(None);
+        };
         let mut rules = Rules::default();
-        for rule in hard_spread(spec) {
-            let keys = rule.match_label_keys.as_deref();
-            let (Some(namespace), Some(scope), Ok(selector)) = (
-                pod.metadata.namespace.as_deref(),
-                PodConstraints::for_spread(spec, rule),
-                rule.label_selector
-                    .as_ref()
-                    .map(|l| selector(pod, l, keys, None))
-                    .transpose(),
-            ) else {
-                return Ok(None);
-            };
-            let min_domains = rule.min_domains.unwrap_or(1);
-            if rule.topology_key.is_empty() || rule.max_skew < 1 || min_domains < 1 {
-                return Ok(None);
-            }
-            let spec = GroupSpec {
-                namespace,
-                selector,
-                hint: hint(pod, rule.label_selector.as_ref(), keys),
-                anti: false,
-            };
-            let (key, group) = self
-                .group(&rule.topology_key, scope, spec, hosts.clone(), sources)
-                .await?;
-            rules.spread.push((
-                key,
-                Constraint {
-                    group,
-                    max_skew: rule.max_skew as usize,
-                    min_domains: min_domains as usize,
-                },
-            ));
-        }
-        for term in required_anti_affinity(spec) {
-            let Some(labels) = &term.label_selector else {
-                continue;
-            };
-            let Some((selector, namespaces)) = Rule::new(pod, term, labels).resolve() else {
-                return Ok(None);
-            };
-            if term.topology_key.is_empty() {
-                return Ok(None);
-            }
-            let hint = hint(pod, Some(labels), term.match_label_keys.as_deref());
-            for ns in namespaces {
-                let spec = GroupSpec {
-                    namespace: &ns,
-                    selector: Some(selector.clone()),
-                    hint,
-                    anti: true,
-                };
-                let scope = PodConstraints::for_anti_affinity();
-                rules.anti.push(
-                    self.group(&term.topology_key, scope, spec, hosts.clone(), sources)
-                        .await?,
-                );
+        for spec in groups {
+            let kind = spec.kind;
+            let (key, group) = self.group(spec, hosts.clone(), sources).await?;
+            match kind {
+                GroupKind::Spread {
+                    max_skew,
+                    min_domains,
+                } => {
+                    rules.spread.push((
+                        key,
+                        Constraint {
+                            group,
+                            max_skew,
+                            min_domains,
+                        },
+                    ));
+                }
+                GroupKind::Affinity => {
+                    let (_, peers) = rules.affinity.get_or_insert_with(|| (key, Vec::new()));
+                    peers.push(group);
+                }
+                GroupKind::AntiAffinity => rules.anti.push((key, group)),
             }
         }
         Ok(Some(rules))
@@ -353,12 +440,12 @@ impl<'a> Domains<'a> {
 
     async fn group<'h>(
         &mut self,
-        name: &'a str,
-        scope: PodConstraints<'a>,
-        spec: GroupSpec<'_>,
+        spec: GroupSpec<'a>,
         hosts: impl Iterator<Item = Host<'h>>,
         sources: &[&str],
     ) -> Result<(usize, GroupId), SnapshotMismatch> {
+        let name = spec.name;
+        let scope = spec.scope;
         let index = *self.indices.entry(name).or_insert_with(|| {
             let index = self.keys.len();
             self.keys.push(Dimension {
@@ -383,8 +470,8 @@ impl<'a> Domains<'a> {
         };
         let group = key
             .topology
-            .group(spec.namespace, predicate, spec.hint, mask)?;
-        if spec.anti
+            .group(&spec.namespace, predicate, spec.hint, mask)?;
+        if matches!(spec.kind, GroupKind::AntiAffinity)
             && let Entry::Vacant(entry) = key.owners.entry(group)
         {
             entry.insert(key.topology.unindexed_group(mask)?);
@@ -430,7 +517,7 @@ impl<'a> Domains<'a> {
     pub(super) fn selections(
         &self,
         pod: &Pod,
-        rules: &Rules,
+        mut rules: Rules,
     ) -> Result<Vec<Selection<'a>>, SnapshotMismatch> {
         let mut selections = Vec::new();
         for (key, dimension) in self.keys.iter().enumerate() {
@@ -446,6 +533,11 @@ impl<'a> Domains<'a> {
                 }
                 true
             });
+            let require = rules
+                .affinity
+                .take_if(|(i, _)| *i == key)
+                .map(|(_, peers)| peers)
+                .unwrap_or_default();
             let mut avoid: Vec<_> = matches
                 .iter()
                 .filter_map(|id| dimension.owners.get(&id).copied())
@@ -454,11 +546,12 @@ impl<'a> Domains<'a> {
                 avoid.push(group);
                 matches.insert(dimension.owners[&group])?;
             }
-            if rule.is_some() || !matches.is_empty() {
+            if rule.is_some() || !require.is_empty() || !matches.is_empty() {
                 selections.push(Selection {
                     key,
                     rule,
                     matches,
+                    require,
                     avoid,
                     scopes,
                 });
@@ -522,14 +615,14 @@ impl<'a> Domains<'a> {
                 if let Some(domain) = value.as_deref().and_then(|v| key.topology.lookup(v)) {
                     let matches = key.select(pod, |scope| host.included(scope));
                     key.topology.record(domain, &matches)?;
-                } else if value.is_none()
-                    && key.fixed()
-                    && !key.owners.is_empty()
-                    && matches!(target, Target::InFlight(..))
-                {
-                    let matches = key.select(pod, |_| true);
-                    key.unresolved
-                        .extend(matches.iter().filter(|g| key.owners.contains_key(g)));
+                } else if matches!(target, Target::InFlight(..)) {
+                    let matches = key.select(pod, |scope| scope.includes_all());
+                    if value.is_none() {
+                        key.unresolved.extend(matches.iter());
+                    } else {
+                        // A known, unreachable domain cannot conflict with anti-affinity.
+                        key.outside.extend(matches.iter());
+                    }
                 }
             }
         }
