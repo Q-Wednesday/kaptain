@@ -21,7 +21,7 @@ use kube::{CustomResource, KubeSchema};
 use schemars::{JsonSchema, Schema, generate::SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
-use super::common::{Requirement, ResourceRef, nonnegative_quantity, taint_list};
+use super::common::{Requirement, ResourceRef, list_map, nonnegative_quantity, taint_list};
 
 /// Controller-generated request for one instance. Labels record the selected
 /// instance type, zone and capacity type.
@@ -84,11 +84,11 @@ pub struct NodeInstanceSpec {
     pub requests: BTreeMap<String, Quantity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "taint_list")]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["key".into(), "effect".into()]))]
+    #[x_kube(merge_strategy = list_map(["key", "effect"]))]
     pub taints: Vec<Taint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(schema_with = "taint_list")]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["key".into(), "effect".into()]))]
+    #[x_kube(merge_strategy = list_map(["key", "effect"]))]
     pub startup_taints: Vec<Taint>,
 }
 
@@ -121,7 +121,7 @@ pub struct NodeInstanceStatus {
     #[schemars(schema_with = "resource_list")]
     pub allocatable: BTreeMap<String, Quantity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[x_kube(merge_strategy = ListMerge::Map(vec!["type".into()]))]
+    #[x_kube(merge_strategy = list_map(["type"]))]
     pub conditions: Vec<Condition>,
 }
 

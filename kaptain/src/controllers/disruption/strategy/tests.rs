@@ -39,9 +39,9 @@ fn empty_reclamation_requires_a_rule_and_uncoordinated_deletion() {
     let enabled = |pool: &NodePool| Strategy::active(Empty, pool).is_some();
     let mut pool = pool();
     assert!(enabled(&pool));
-    pool.spec.reuse_ttl = "6h".into();
+    pool.spec.reuse_ttl = Duration::from_hours(6);
     assert!(!enabled(&pool));
-    pool.spec.reuse_ttl = "0s".into();
+    pool.spec.reuse_ttl = Duration::ZERO;
     pool.spec.coordinated_disruption = true;
     assert!(!enabled(&pool));
     pool.spec.coordinated_disruption = false;

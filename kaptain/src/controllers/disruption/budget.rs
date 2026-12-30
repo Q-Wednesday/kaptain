@@ -26,7 +26,7 @@ use kaptain_api::core::v1alpha1::node_pool::{DisruptionReason, DisruptionRecord,
 use kube::ResourceExt;
 use thiserror::Error;
 
-use super::{Candidate, Snapshot, duration, elapsed, history, strategy};
+use super::{Candidate, Snapshot, elapsed, history, strategy};
 
 #[derive(Debug, Error)]
 pub(super) enum RuleError {
@@ -39,7 +39,7 @@ pub(super) enum RuleError {
 }
 
 fn active(rule: &DisruptionRule, now: Timestamp) -> Result<bool, RuleError> {
-    match (&rule.schedule, &rule.duration) {
+    match (&rule.schedule, rule.duration) {
         (None, None) => Ok(true),
         (Some(schedule), Some(length)) => {
             let tz = rule.time_zone.parse::<Tz>()?;
@@ -50,7 +50,6 @@ fn active(rule: &DisruptionRule, now: Timestamp) -> Result<bool, RuleError> {
             let start = cron.find_previous_occurrence(&local, true)?;
             let start = Timestamp::from_second(start.timestamp())
                 .map_err(|_| RuleError::Invalid("scheduled time"))?;
-            let length = duration(length).ok_or(RuleError::Invalid("duration"))?;
             Ok(!elapsed(start, now, length))
         }
         _ => Err(RuleError::Invalid("schedule and duration pair")),
@@ -64,18 +63,11 @@ pub(super) fn prune(
     in_progress: impl Fn(&str) -> bool,
     now: Timestamp,
 ) {
-    let mut windows = Vec::with_capacity(rules.len());
-    for rule in rules {
-        let Some(window) = duration(&rule.window) else {
-            return;
-        };
-        windows.push((rule, window));
-    }
     records.retain(|r| {
         in_progress(&r.provider_id)
-            || windows.iter().any(|(rule, window)| {
-                rule.applies_to(r.reason) && !elapsed(r.started_at.0, now, *window)
-            })
+            || rules
+                .iter()
+                .any(|rule| rule.applies_to(r.reason) && !elapsed(r.started_at.0, now, rule.window))
     });
 }
 
@@ -88,7 +80,6 @@ pub(super) fn remaining(
 ) -> Result<usize, (usize, RuleError)> {
     let mut remaining = None;
     for (index, rule) in rules.iter().enumerate() {
-        let window = duration(&rule.window).ok_or((index, RuleError::Invalid("window")))?;
         if !rule.applies_to(*reason) || !active(rule, now).map_err(|error| (index, error))? {
             continue;
         }
@@ -96,7 +87,7 @@ pub(super) fn remaining(
             .iter()
             .filter(|r| {
                 rule.applies_to(r.reason)
-                    && (!elapsed(r.started_at.0, now, window) || in_progress(&r.provider_id))
+                    && (!elapsed(r.started_at.0, now, rule.window) || in_progress(&r.provider_id))
             })
             .count();
         let available = (rule.node_budget as usize).saturating_sub(used);

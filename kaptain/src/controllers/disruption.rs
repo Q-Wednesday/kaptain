@@ -55,11 +55,6 @@ fn elapsed(start: Timestamp, now: Timestamp, duration: Duration) -> bool {
     now >= start && now.duration_since(start).unsigned_abs() >= duration
 }
 
-fn duration(value: &str) -> Option<Duration> {
-    let value = value.parse::<kube::core::Duration>().ok()?;
-    (!value.is_negative()).then(|| value.into())
-}
-
 fn history(pool: &NodePool) -> &[DisruptionRecord] {
     pool.status
         .as_ref()

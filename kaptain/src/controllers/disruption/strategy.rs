@@ -33,7 +33,7 @@ use super::budget;
 use super::candidate::ByPool;
 use super::planner::{Plan, Planner, Plans};
 use super::workload::EvictionLimits;
-use super::{Candidate, Controller, Snapshot, duration, elapsed};
+use super::{Candidate, Controller, Snapshot, elapsed};
 use crate::controllers::conditions::{READY, STATUS_TRUE, condition_status};
 use crate::controllers::provisioning::Simulator;
 use crate::providers::drift::{DRIFTED, DriftProvider};
@@ -78,7 +78,7 @@ impl Strategy {
         let spec = &pool.spec;
         if pool.metadata.deletion_timestamp.is_some()
             || spec.coordinated_disruption
-            || !duration(&spec.reuse_ttl)?.is_zero()
+            || !spec.reuse_ttl.is_zero()
             || !spec
                 .disruption_rules
                 .iter()
@@ -93,9 +93,9 @@ impl Strategy {
         match reason {
             DisruptionReason::Retiring => None,
             DisruptionReason::Drifted => pool_ready(pool).then_some(Self::Drifted),
-            DisruptionReason::Empty => Some(Self::Empty(duration(&spec.consolidate_after)?)),
+            DisruptionReason::Empty => Some(Self::Empty(spec.consolidate_after)),
             DisruptionReason::Cheaper => {
-                pool_ready(pool).then_some(Self::Cheaper(duration(&spec.consolidate_after)?))
+                pool_ready(pool).then_some(Self::Cheaper(spec.consolidate_after))
             }
         }
     }
