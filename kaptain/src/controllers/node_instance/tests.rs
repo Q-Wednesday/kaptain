@@ -49,7 +49,7 @@ use crate::labels::{LABEL_CAPACITY_TYPE, LABEL_INSTANCE_FAMILY, LABEL_REGISTERED
 use crate::model::instance_type::CapacityType::{OnDemand, Spot};
 use crate::providers::aws::AWSProvider;
 use crate::providers::instance::CloudInstance;
-use crate::providers::instance::LaunchFailure::{Capacity, Throttled, Unknown};
+use crate::providers::instance::LaunchFailure::{Capacity, Rejected, Retry, Unknown};
 use crate::runtime::{CONFLICT_RETRY_INTERVAL, ErrorPolicy, RETRY_INTERVAL, SharedStore};
 
 #[test]
@@ -602,7 +602,8 @@ fn only_confirmed_shortages_relax_preferences_or_switch_capacity() {
     let zone = preference(LABEL_ZONE, "us-east-1a");
     for (reason, current, preferences, expected) in [
         (Unknown, Spot, vec![], None),
-        (Throttled, Spot, vec![zone.clone()], Some((Spot, true))),
+        (Rejected, Spot, vec![], None),
+        (Retry, Spot, vec![zone.clone()], Some((Spot, true))),
         (Capacity, Spot, vec![], Some((OnDemand, false))),
         (Capacity, Spot, vec![spot.clone()], Some((OnDemand, false))),
         (Capacity, OnDemand, vec![on_demand], Some((Spot, false))),

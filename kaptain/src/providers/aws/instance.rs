@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use self::InstanceError::Invalid;
-pub(super) use self::error::InstanceError;
+pub(super) use self::error::{FleetFailure, InstanceError};
 use super::error_code::INSTANCE_NOT_FOUND;
 use super::fleet::single_offering;
 use super::launch_template::{CLUSTER_TAG, PreparedTemplates};
@@ -136,7 +136,7 @@ impl FleetIdentity {
     fn missing_templates(&self, errors: &[CreateFleetError]) -> Vec<&str> {
         let mut missing = Vec::new();
         for error in errors {
-            if LaunchFailure::from_code(error.error_code()) != LaunchFailure::TemplateNotFound {
+            if FleetFailure::from_code(error.error_code()) != FleetFailure::TemplateNotFound {
                 continue;
             }
             let id = error
@@ -199,7 +199,12 @@ impl InstanceProvider for AWSProvider {
         if replayed && !matches!(error, InstanceError::Rejected(_)) {
             return LaunchFailure::Unknown;
         }
-        error.failure().unwrap_or(LaunchFailure::Unknown)
+        match error.failure() {
+            Some(FleetFailure::TemplateNotFound | FleetFailure::Throttled) => LaunchFailure::Retry,
+            Some(FleetFailure::Capacity) => LaunchFailure::Capacity,
+            Some(FleetFailure::Rejected) => LaunchFailure::Rejected,
+            Some(FleetFailure::Unknown) | None => LaunchFailure::Unknown,
+        }
     }
 
     fn template_snapshot(template: &AWSNodeTemplate) -> String {
@@ -268,12 +273,12 @@ impl InstanceProvider for AWSProvider {
                 self.fleet_result(output, capacity, single.as_ref()).await
             }
             Err(e) => {
-                match (LaunchFailure::from_code(e.code()), single) {
-                    (LaunchFailure::TemplateNotFound, _) => {
+                match (FleetFailure::from_code(e.code()), single) {
+                    (FleetFailure::TemplateNotFound, _) => {
                         self.invalidate_launch_templates(&recorded.identity.template_ids())
                             .await;
                     }
-                    (LaunchFailure::Capacity, Some(offer)) => {
+                    (FleetFailure::Capacity, Some(offer)) => {
                         self.record_shortages(capacity, vec![offer]).await;
                     }
                     _ => {}
@@ -282,7 +287,7 @@ impl InstanceProvider for AWSProvider {
             }
         };
         let launch = match result {
-            Err(error) if error.failure() == Some(LaunchFailure::Unknown) => error,
+            Err(error) if error.failure() == Some(FleetFailure::Unknown) => error,
             other => return other,
         };
         match self.get_instance(&plan.uid, None).await {

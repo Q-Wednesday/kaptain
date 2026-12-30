@@ -52,7 +52,6 @@ pub(crate) trait InstanceProvider: Send + Sync + Sized + 'static {
         recorded: &LaunchAttempt<Self::Identity>,
     ) -> impl Future<Output = Result<CloudInstance, Self::Error>> + Send;
 
-    /// Unknown means the request may have succeeded. Keep its reservation.
     fn launch_failure(error: &Self::Error, replayed: bool) -> LaunchFailure;
 
     fn get_instance(
@@ -122,14 +121,12 @@ pub(crate) enum Termination {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LaunchFailure {
+    /// Retry with the same capacity type and placement preferences.
+    Retry,
+    /// A confirmed shortage allows the controller to reconsider placement.
     Capacity,
-    SubnetFull,
-    TemplateNotFound,
-    AccessDenied,
-    Throttled,
-    QuotaExceeded,
-    InvalidRequest,
-    /// The provider explicitly rejected the request without a single known cause.
+    /// The request failed definitively. Do not retry this NodeInstance.
     Rejected,
+    /// The request may have succeeded. Keep the reservation while recovering the original attempt.
     Unknown,
 }

@@ -23,11 +23,11 @@ use aws_sdk_ec2::types::{
 };
 use kaptain_api::core::v1alpha1::node_instance::PowerState;
 
-use super::instance::InstanceError;
+use super::instance::{FleetFailure, InstanceError};
 use super::launch_template::PreparedTemplates;
 use super::{AWSProvider, tag_specification};
 use crate::model::instance_type::CapacityType;
-use crate::providers::instance::{CloudInstance, LaunchFailure};
+use crate::providers::instance::CloudInstance;
 
 impl PreparedTemplates {
     pub(super) fn into_fleet(
@@ -83,7 +83,7 @@ fn capacity_shortages(
     errors
         .iter()
         .filter_map(|error| {
-            if LaunchFailure::from_code(error.error_code()) != LaunchFailure::Capacity
+            if FleetFailure::from_code(error.error_code()) != FleetFailure::Capacity
                 || error
                     .lifecycle()
                     .is_some_and(|l| l.as_str() != capacity.as_str())

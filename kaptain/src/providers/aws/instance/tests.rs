@@ -103,23 +103,28 @@ async fn replay_preserves_exclusions_after_the_shortage_expires() {
 }
 
 #[test]
-fn only_explicit_capacity_failures_allow_fallback() {
-    let failure = |code: &str| CreateFleetError::builder().error_code(code).build();
-    let errors = vec![
-        failure(error_code::INSUFFICIENT_INSTANCE_CAPACITY),
-        failure(error_code::UNFULFILLABLE_CAPACITY),
-    ];
-    let rejected = InstanceError::Rejected(errors);
+fn fleet_failures_only_allow_retry_or_fallback_for_consistent_reasons() {
+    let classify = |codes: &[&str]| {
+        let errors = codes
+            .iter()
+            .map(|&code| CreateFleetError::builder().error_code(code).build())
+            .collect();
+        AWSProvider::launch_failure(&InstanceError::Rejected(errors), true)
+    };
+    let shortage = error_code::INSUFFICIENT_INSTANCE_CAPACITY;
+    let subnet_full = error_code::INSUFFICIENT_FREE_ADDRESSES_IN_SUBNET;
+    let missing = error_code::TEMPLATE_ID_NOT_FOUND;
+    let throttled = error_code::THROTTLING;
     assert_eq!(
-        AWSProvider::launch_failure(&rejected, true),
+        classify(&[shortage, error_code::UNFULFILLABLE_CAPACITY]),
         LaunchFailure::Capacity
     );
+    assert_eq!(classify(&[missing]), LaunchFailure::Retry);
+    assert_eq!(classify(&[throttled]), LaunchFailure::Retry);
+    assert_eq!(classify(&[missing, throttled]), LaunchFailure::Rejected);
+    assert_eq!(classify(&[subnet_full]), LaunchFailure::Rejected);
+    assert_eq!(classify(&[shortage, subnet_full]), LaunchFailure::Rejected);
 
-    let mixed = InstanceError::Rejected(vec![
-        failure(error_code::INSUFFICIENT_INSTANCE_CAPACITY),
-        failure(error_code::INSUFFICIENT_FREE_ADDRESSES_IN_SUBNET),
-    ]);
-    assert_eq!(mixed.failure(), Some(LaunchFailure::Rejected));
     let timeout = SdkError::timeout_error(std::io::Error::other("lost response"));
     assert_eq!(
         AWSProvider::launch_failure(&InstanceError::Create(Box::new(timeout)), false),
