@@ -39,7 +39,6 @@ pub(super) use self::drift::still_drifted;
 use self::launch::Launch;
 use self::nodes::{LiveList, Registrations};
 pub(super) use self::registration::initialization_blocker;
-use super::conditions::{RELEASED, has_condition};
 use super::nomination::FINALIZER;
 use crate::providers::drift::DriftProvider;
 use crate::providers::instance::{InstanceProvider, Termination};
@@ -195,10 +194,7 @@ impl<P: InstanceProvider> Controller<P> {
     fn launch(&self, ni: &NodeInstance) -> Result<Option<Launch>, Error> {
         if let Some(provider_id) = ni.status.as_ref().and_then(|s| s.provider_id.as_deref()) {
             let id = P::instance_id(provider_id).ok_or(Error::Invalid("invalid providerID"))?;
-            return Ok(Some(Launch::Instance {
-                id: id.into(),
-                observed: true,
-            }));
+            return Ok(Some(Launch::Instance(id.into())));
         }
         Ok(self.launches().get(uid(ni)?).cloned())
     }
@@ -206,43 +202,27 @@ impl<P: InstanceProvider> Controller<P> {
     async fn cleanup(&self, ni: &NodeInstance) -> Result<Action, Error> {
         self.registrations.remove(ni);
         let uid = uid(ni)?;
-        if !has_condition(ni, RELEASED) {
-            self.terminate(ni, uid).await?;
+        // Only look up ownership when neither status nor the launch response supplied an ID.
+        let id = match self.launch(ni)? {
+            Some(Launch::Instance(id)) => Some(id),
+            _ => self.lookup(ni, None).await?.map(|instance| instance.id),
+        };
+        if let Some(id) = id {
+            self.terminate(ni, uid, &id).await?;
         }
         self.launches().remove(uid);
         Ok(Action::await_change())
     }
 
-    async fn terminate(&self, ni: &NodeInstance, uid: &str) -> Result<(), Error> {
-        let (id, observed) = match self.launch(ni)? {
-            Some(Launch::Instance { id, observed }) => (id, observed),
-            launch => match self
-                .provider
-                .get_instance(uid, None)
-                .await
-                .map_err(Error::instance)?
-            {
-                Some(instance) => (instance.id, true),
-                None if matches!(launch, Some(Launch::Pending { .. })) => {
-                    return Err(Error::Terminating);
-                }
-                None => return Ok(()),
-            },
-        };
+    async fn terminate(&self, ni: &NodeInstance, uid: &str, id: &str) -> Result<(), Error> {
         let node = self.drain_node(ni).await?;
         match self
             .provider
-            .terminate_instance(uid, &id)
+            .terminate_instance(uid, id)
             .await
             .map_err(Error::instance)?
         {
-            Termination::InProgress => {
-                self.launches()
-                    .insert(uid.into(), Launch::Instance { id, observed: true });
-                Err(Error::Terminating)
-            }
-            // A new instance ID may not be visible until the provider confirms it.
-            Termination::NotFound if !observed => Err(Error::Terminating),
+            Termination::InProgress => Err(Error::Terminating),
             Termination::Terminated | Termination::NotFound => {
                 if let Some(node) = node {
                     self.release_node(node).await?;

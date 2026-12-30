@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -684,6 +684,7 @@ struct Fleet {
     spot: LaunchFailure,
     on_demand: Result<(), LaunchFailure>,
     visible: Mutex<Result<bool, LaunchFailure>>,
+    terminating: AtomicBool,
     calls: Mutex<Vec<&'static str>>,
 }
 
@@ -753,6 +754,9 @@ impl InstanceProvider for Fleet {
     async fn terminate_instance(&self, _: &str, id: &str) -> Result<Termination, Failure> {
         assert_eq!(id, "i-test");
         self.calls.lock().unwrap().push("terminate");
+        if self.terminating.load(Ordering::Relaxed) {
+            return Ok(Termination::InProgress);
+        }
         Ok(Termination::Terminated)
     }
 
@@ -815,6 +819,7 @@ fn launch_controller(
             spot,
             on_demand,
             visible: Mutex::new(Ok(false)),
+            terminating: AtomicBool::new(false),
             calls: Mutex::default(),
         }),
     };
@@ -877,7 +882,7 @@ async fn uncertain_fallback_retries_only_on_demand_after_a_successful_empty_look
 }
 
 #[tokio::test(start_paused = true)]
-async fn restart_recovers_or_cleans_up_by_uid_without_creating_another_instance() {
+async fn cleanup_after_an_unknown_launch_retries_lookup_errors_and_accepts_an_empty_result() {
     let (controller, saved) = launch_controller(Unknown, Ok(()));
     let mut ni = saved.lock().unwrap().clone();
     controller.reconcile_launch(&ni).await.unwrap();
@@ -886,20 +891,52 @@ async fn restart_recovers_or_cleans_up_by_uid_without_creating_another_instance(
         ["by-uid", "spot"]
     );
     ni.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
+    let fleet = &controller.provider;
+    *fleet.visible.lock().unwrap() = Err(Unknown);
+    assert!(matches!(
+        controller.cleanup(&ni).await,
+        Err(Error::Instance(_))
+    ));
+    *fleet.visible.lock().unwrap() = Ok(false);
+    controller.cleanup(&ni).await.unwrap();
+    assert_eq!(
+        *fleet.calls.lock().unwrap(),
+        ["by-uid", "spot", "by-uid", "by-uid"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_keeps_the_unpublished_id_until_termination_completes() {
+    let (controller, saved) = launch_controller(Capacity, Ok(()));
+    let mut ni = saved.lock().unwrap().clone();
+    // The deletion event arrives before the watch sees the providerID update.
+    controller.reconcile_launch(&ni).await.unwrap();
+    ni.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
+    let fleet = &controller.provider;
+    fleet.calls.lock().unwrap().clear();
+    fleet.terminating.store(true, Ordering::Relaxed);
     assert!(matches!(
         controller.cleanup(&ni).await,
         Err(Error::Terminating)
     ));
 
+    fleet.terminating.store(false, Ordering::Relaxed);
+    controller.cleanup(&ni).await.unwrap();
+    assert_eq!(*fleet.calls.lock().unwrap(), ["terminate", "terminate"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_recovers_or_cleans_up_by_uid_without_creating_another_instance() {
     for deleting in [false, true] {
         let (restarted, saved) = launch_controller(Unknown, Ok(()));
         let fleet = &restarted.provider;
         *fleet.visible.lock().unwrap() = Ok(true);
+        let mut ni = saved.lock().unwrap().clone();
         if deleting {
+            ni.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
             restarted.cleanup(&ni).await.unwrap();
             assert_eq!(*fleet.calls.lock().unwrap(), ["by-uid", "terminate"]);
         } else {
-            let ni = saved.lock().unwrap().clone();
             restarted.reconcile_launch(&ni).await.unwrap();
             assert!(has_condition(&saved.lock().unwrap(), LAUNCHED));
             assert_eq!(*fleet.calls.lock().unwrap(), ["by-uid"]);
