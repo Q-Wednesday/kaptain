@@ -25,15 +25,24 @@ use crate::labels::LABEL_NODE_POOL;
 use crate::providers::instance::InstanceProvider;
 
 #[tokio::test]
-async fn one_target_keeps_only_real_type_zone_pairs() {
+async fn fleet_selects_the_most_free_ips_in_each_available_zone() {
     let capacity = CapacityType::OnDemand;
-    let (provider, ni, template) = cached_templates(
+    let (mut provider, ni, mut template) = cached_templates(
         &["c5.large", "m5.large"],
         &["us-east-1a", "us-east-1b"],
         capacity,
         40,
     )
     .await;
+    let subnets = &mut template.status.as_mut().unwrap().subnets;
+    let mut other = subnets[1].clone();
+    other.id = "subnet-c".into();
+    subnets.push(other);
+    provider.instance_types.get_mut().subnets.update([
+        ("subnet-a".into(), Some(10)),
+        ("subnet-b".into(), Some(2)),
+        ("subnet-c".into(), Some(50)),
+    ]);
     let request = provider
         .plan_instance(&ni, &template, capacity, 1, None)
         .await
@@ -71,8 +80,8 @@ async fn one_target_keeps_only_real_type_zone_pairs() {
     assert_eq!(
         pairs,
         [
-            ("c5.large", "us-east-1a", "subnet-a"),
-            ("m5.large", "us-east-1a", "subnet-a"),
+            ("c5.large", "us-east-1a", "subnet-c"),
+            ("m5.large", "us-east-1a", "subnet-c"),
             ("m5.large", "us-east-1b", "subnet-b"),
         ]
     );

@@ -27,3 +27,17 @@ fn filters_combine_subnet_id_and_tags() {
         &[("subnet-id", "subnet-aaaa"), ("tag:purpose", "batch")],
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn stale_ip_counts_expire_without_dropping_other_templates() {
+    let mut availability = SubnetAvailability::default();
+    let subnets = [Subnet {
+        id: "subnet-a".into(),
+        zone: "a".into(),
+    }];
+    availability.update([("subnet-a".into(), Some(0))]);
+    availability.update([("subnet-b".into(), Some(10))]);
+    assert_eq!(availability.select(&subnets, None)["a"], None);
+    tokio::time::advance(SUBNET_IP_TTL).await;
+    assert_eq!(availability.select(&subnets, None)["a"], Some("subnet-a"));
+}

@@ -91,14 +91,10 @@ fn build(
     t: &AWSNodeTemplate,
     capacity: CapacityType,
 ) -> Result<Vec<Plan>, LaunchTemplateError> {
-    plan::build(
-        &launch_catalog(),
-        ni,
-        t,
-        ready_status(ni, t)?,
-        &cluster(),
-        capacity,
-    )
+    let catalog = launch_catalog();
+    let subnets = catalog.subnets.select(&ready_status(ni, t)?.subnets, None);
+    let (plans, _) = plan::build(&catalog, ni, t, subnets, &cluster(), capacity)?;
+    Ok(plans)
 }
 
 #[test]

@@ -19,7 +19,7 @@ mod ec2;
 mod mime;
 mod plan;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use aws_config::SdkConfig;
@@ -50,6 +50,7 @@ use self::LaunchTemplateError::Invalid;
 use self::al2023::Cluster;
 use self::ec2::ImageRoot;
 use super::disk::DiskError;
+use super::instance::FleetIdentity;
 use super::{AWSProvider, sdk_error_message};
 use crate::model::instance_type::CapacityType;
 use crate::model::resources::ResourceError;
@@ -61,6 +62,8 @@ pub(super) const CLUSTER_TAG: &str = "kaptain.sh/cluster";
 pub(crate) enum LaunchTemplateError {
     #[error("all matching EC2 offerings are temporarily out of capacity")]
     InsufficientCapacity,
+    #[error("no free IP addresses in the matching EC2 subnets")]
+    SubnetExhausted,
     #[error("{0}")]
     Invalid(&'static str),
     #[error(transparent)]
@@ -142,6 +145,7 @@ impl LaunchSettings {
 }
 
 pub(super) struct PreparedTemplates {
+    pub(super) subnet_ids: BTreeSet<String>,
     pub(super) excluded_overrides: Vec<usize>,
     pub(super) configs: Vec<TemplateConfig>,
     pub(super) tags: BTreeMap<String, String>,
@@ -179,7 +183,7 @@ impl AWSProvider {
         instance: &NodeInstance,
         template: &AWSNodeTemplate,
         capacity: CapacityType,
-        replay: Option<&[usize]>,
+        replay: Option<&FleetIdentity>,
     ) -> Result<PreparedTemplates, LaunchTemplateError> {
         let status = ready_status(instance, template)?;
         let catalog = self
@@ -192,7 +196,11 @@ impl AWSProvider {
             .get_or_try_init(|| templates.describe_cluster())
             .await?;
         let settings = LaunchSettings::new(template, status, cluster)?;
-        let plans = plan::build(&catalog, instance, template, status, cluster, capacity)?;
+        let subnets = catalog
+            .subnets
+            .select(&status.subnets, replay.map(|r| &r.subnet_ids));
+        let (plans, subnet_ids) =
+            plan::build(&catalog, instance, template, subnets, cluster, capacity)?;
         let mut groups = Vec::with_capacity(plans.len());
         let mut excluded_overrides = Vec::new();
         let mut position = 0;
@@ -212,7 +220,7 @@ impl AWSProvider {
                 let index = position;
                 position += 1;
                 let skip = match replay {
-                    Some(recorded) => recorded.binary_search(&index).is_ok(),
+                    Some(recorded) => recorded.excluded_overrides.binary_search(&index).is_ok(),
                     None => offer
                         .instance_type()
                         .zip(offer.availability_zone())
@@ -250,6 +258,7 @@ impl AWSProvider {
             ));
         }
         Ok(PreparedTemplates {
+            subnet_ids,
             excluded_overrides,
             configs: groups,
             tags: settings.tags,

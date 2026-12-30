@@ -41,7 +41,7 @@ fn template_snapshot_only_replaces_user_data() {
 #[tokio::test]
 async fn replay_requires_the_recorded_fleet_parameters() {
     let capacity = CapacityType::OnDemand;
-    let (provider, ni, mut template) =
+    let (mut provider, ni, mut template) =
         cached_templates(&["m5.large"], &["us-east-1a"], capacity, 40).await;
     let plan = provider
         .plan_instance(&ni, &template, capacity, 1, None)
@@ -55,6 +55,11 @@ async fn replay_requires_the_recorded_fleet_parameters() {
     assert_eq!(record["clientToken"], "ni-uid-1");
     let recorded: LaunchAttempt<FleetIdentity> = serde_json::from_value(record).unwrap();
     provider
+        .instance_types
+        .get_mut()
+        .subnets
+        .update([("subnet-a".into(), Some(0))]);
+    provider
         .record_shortages(capacity, vec![("m5.large".into(), "us-east-1a".into())])
         .await;
     let replay = provider
@@ -64,12 +69,16 @@ async fn replay_requires_the_recorded_fleet_parameters() {
     assert_eq!(replay.attempt, recorded);
 
     template.status.as_mut().unwrap().subnets[1].id = "subnet-new".into();
-    let changed = provider
-        .plan_instance(&ni, &template, capacity, 1, Some(&recorded.identity))
-        .await
-        .unwrap();
+    assert!(
+        provider
+            .plan_instance(&ni, &template, capacity, 1, Some(&recorded.identity))
+            .await
+            .is_err()
+    );
+    let mut changed = recorded;
+    changed.number += 1;
     assert!(matches!(
-        provider.create_instance(changed, &recorded).await,
+        provider.create_instance(replay, &changed).await,
         Err(InstanceError::AttemptChanged)
     ));
 }
@@ -197,6 +206,27 @@ async fn mixed_errors_only_invalidate_the_missing_template() {
             .build(),
     ];
     assert_eq!(attempt.missing_templates(&errors), [ids[1]]);
+}
+
+#[tokio::test]
+async fn exhausted_subnets_reject_a_new_launch_without_changing_capacity_type() {
+    let spot = CapacityType::Spot;
+    let (mut provider, ni, template) =
+        cached_templates(&["m5.large"], &["us-east-1a"], spot, 40).await;
+    provider
+        .instance_types
+        .get_mut()
+        .subnets
+        .update([("subnet-a".into(), Some(0))]);
+    let error = provider
+        .plan_instance(&ni, &template, spot, 1, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        AWSProvider::launch_failure(&error, false),
+        LaunchFailure::Rejected
+    );
 }
 
 #[tokio::test]

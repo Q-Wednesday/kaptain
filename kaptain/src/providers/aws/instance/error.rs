@@ -113,6 +113,7 @@ impl InstanceError {
             Self::Prepare(LaunchTemplateError::InsufficientCapacity) => {
                 Some(FleetFailure::Capacity)
             }
+            Self::Prepare(LaunchTemplateError::SubnetExhausted) => Some(FleetFailure::Rejected),
             Self::Create(error) => Some(FleetFailure::from_code(error.code())),
             Self::Rejected(errors) => Some(FleetFailure::for_overrides(errors)),
             Self::Unknown | Self::Recovery { .. } => Some(FleetFailure::Unknown),
