@@ -26,7 +26,7 @@ use kube::ResourceExt;
 use crate::controllers::conditions::{RELEASED, has_condition};
 use crate::controllers::instance_type::PoolResources;
 use crate::labels::LABEL_NODE_POOL;
-use crate::model::node::provider_id;
+use crate::model::node::{NodeIndex, provider_id};
 use crate::model::resources::{RESOURCE_CPU, RESOURCE_MEMORY, ResourceList};
 
 pub(in crate::controllers::provisioning) const PLANNED_CAPACITY: &str =
@@ -71,21 +71,11 @@ pub(super) async fn account_machines<'a>(
     mut visit: impl FnMut(Option<&'a NodeInstance>, Option<&'a Node>),
 ) -> HashMap<String, PoolResources> {
     let mut pools = HashMap::new();
-    let mut by_provider = HashMap::new();
-    let mut by_name = HashMap::new();
-    for node in nodes {
-        let Some(name) = node.metadata.name.as_deref() else {
-            continue;
-        };
-        by_name.insert(name, node.as_ref());
-        if let Some(id) = provider_id(node) {
-            by_provider.insert(id, name);
-        }
-    }
+    let mut index = NodeIndex::new(nodes);
     for instance in instances {
         tokio::task::consume_budget().await;
         let status = instance.status.as_ref();
-        let node = take_node(instance, &mut by_name, &by_provider);
+        let node = index.take(instance);
         if has_condition(instance, RELEASED)
             || status.is_some_and(|s| s.power_state == Some(PowerState::Terminated))
         {
@@ -94,7 +84,7 @@ pub(super) async fn account_machines<'a>(
         charge(&mut pools, reservations, Some(instance), node);
         visit(Some(instance), node);
     }
-    for node in by_name.into_values() {
+    for node in index.remaining() {
         charge(&mut pools, reservations, None, Some(node));
         visit(None, Some(node));
     }
@@ -130,26 +120,6 @@ pub(in crate::controllers::provisioning) fn charge(
         PoolResources::from_machine(name, actual, registered)
     };
     pools.entry(pool.clone()).or_default().charge(machine);
-}
-
-// The Node may arrive before the controller has recorded status.nodeName.
-fn take_node<'a>(
-    instance: &NodeInstance,
-    by_name: &mut HashMap<&str, &'a Node>,
-    by_provider: &HashMap<&str, &str>,
-) -> Option<&'a Node> {
-    let status = instance.status.as_ref()?;
-    let id = status.provider_id.as_deref().filter(|s| !s.is_empty());
-    let name = id
-        .and_then(|id| by_provider.get(id).copied())
-        .or(status.node_name.as_deref())?;
-    if id
-        .zip(provider_id(by_name.get(name)?))
-        .is_some_and(|(a, b)| a != b)
-    {
-        return None;
-    }
-    by_name.remove(name)
 }
 
 pub(in crate::controllers::provisioning) fn same_node_usage(before: &Node, after: &Node) -> bool {

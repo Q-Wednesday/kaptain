@@ -52,6 +52,20 @@ fn worker(zone: &str) -> Arc<Node> {
     Arc::new(node)
 }
 
+fn launching(name: &str) -> Arc<NodeInstance> {
+    let mut ni: NodeInstance = serde_saphyr::from_str(
+        r#"
+metadata: {}
+spec:
+  templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}
+  requirements: [{key: topology.kubernetes.io/zone, operator: In, values: [east]}]
+"#,
+    )
+    .unwrap();
+    ni.metadata.name = Some(name.into());
+    Arc::new(ni)
+}
+
 fn slots(count: i64) -> HashMap<String, Allocatable> {
     ["east", "west"]
         .map(|name| (name.to_owned(), [(RESOURCE_PODS.into(), count)].into()))
@@ -151,16 +165,24 @@ async fn zone_spread_counts_nominations_and_ignores_other_revisions_and_namespac
     foreign.metadata.namespace = Some("other".into());
     foreign.spec.as_mut().unwrap().node_name = Some("west".into());
     let reserved = replica("nominated");
-    let ni: NodeInstance = serde_saphyr::from_str(
-        "metadata: {name: pending}\nspec:\n  templateRef: {group: aws.kaptain.sh, kind: AWSNodeTemplate, name: default}\n  requirements: [{key: topology.kubernetes.io/zone, operator: In, values: [east]}]",
-    ).unwrap();
+    // The node registered before status.nodeName. Only its provider ID
+    // identifies the zone of the nomination.
+    let mut east = worker("east");
+    Arc::make_mut(&mut east)
+        .spec
+        .get_or_insert_default()
+        .provider_id = Some("test://worker".into());
+    let mut pending = launching("pending");
+    let ni = Arc::make_mut(&mut pending);
+    ni.spec.requirements.clear();
+    ni.status.get_or_insert_default().provider_id = Some("test://worker".into());
     let mut job = replica("job");
     rule(&mut job).min_domains = Some(3);
     let mut hostname = replica("host");
     rule(&mut hostname).topology_key = LABEL_HOSTNAME.into();
     let batch = PlacementBatch {
-        nodes: &[worker("east"), worker("west")],
-        instances: &[Arc::new(ni)],
+        nodes: &[east, worker("west")],
+        instances: &[pending],
         ready: &mut slots(4),
         in_flight: &mut HashMap::from([("pending".to_owned(), [(RESOURCE_PODS.into(), 4)].into())]),
         anti_affinity: &AntiAffinity::default(),

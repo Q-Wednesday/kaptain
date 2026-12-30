@@ -25,6 +25,7 @@ pub(in crate::scheduling) use self::domains::Launch;
 use self::domains::{Domains, Host};
 use super::{Placement, PlacementBatch, Target, Targets, VolumeTopology};
 use crate::model::instance_type::HourlyPrice;
+use crate::model::node::NodeIndex;
 use crate::scheduling::packing::Packer;
 use crate::scheduling::{BatchMatches, Plan, PoolView, hard_spread};
 
@@ -40,6 +41,7 @@ impl PlacementBatch<'_> {
         let mut domains = Domains::default();
         let mut result = Placement::default();
         let mut items = Vec::new();
+        let snapshot = NodeIndex::new(self.nodes);
         let nodes = self.nodes.iter().map(|n| Target::Ready(n));
         let launching = self.instances.iter().filter_map(|i| {
             self.in_flight
@@ -49,7 +51,10 @@ impl PlacementBatch<'_> {
         let offerings = pools
             .iter()
             .flat_map(|&pool| (0..pool.indices.len()).map(move |id| Host::Offering(pool, id)));
-        let hosts = nodes.chain(launching).map(Host::Existing).chain(offerings);
+        let hosts = nodes
+            .chain(launching)
+            .map(|target| Host::existing(target, &snapshot))
+            .chain(offerings);
         'pods: for (pod, volumes) in pods {
             tokio::task::consume_budget().await;
             let Some(item) = result.prepare(pod, volumes, true, self.anti_affinity) else {
@@ -65,10 +70,13 @@ impl PlacementBatch<'_> {
             }
             items.push((item, rules));
         }
-        domains.count(residents, self.nodes, self.instances).await?;
+        domains.count(residents, &snapshot, self.instances).await?;
         let targets = Targets::new(self, budget);
-        domains.index_hosts(&targets.ordered, pools).await;
+        domains
+            .index_hosts(&snapshot, &targets.ordered, pools)
+            .await;
         Assignment {
+            hosts: snapshot,
             targets,
             batch: BatchMatches::new(pools, budget),
             packer: Packer::new(pools),
