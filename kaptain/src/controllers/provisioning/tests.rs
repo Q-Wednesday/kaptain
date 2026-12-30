@@ -264,14 +264,16 @@ fn competing_nominations_block_creation_but_have_no_unique_reservation() {
     let job = unschedulable("job-1");
     let current = instances.state();
     assert_eq!(select(&current), (keys[2..].to_vec(), 2));
-    assert_eq!(
-        selection::reservations(&current, &pools, Timestamp::UNIX_EPOCH).reservation(&job),
-        None
+    assert!(
+        selection::reservations(&current, &pools, Timestamp::UNIX_EPOCH)
+            .reservation(&job)
+            .is_none()
     );
     writer.apply_watcher_event(&Event::Delete(node));
     assert_eq!(
         selection::reservations(&instances.state(), &pools, Timestamp::UNIX_EPOCH)
-            .reservation(&job),
+            .reservation(&job)
+            .and_then(|ni| ni.metadata.name.as_deref()),
         Some("worker")
     );
     writer.apply_watcher_event(&Event::Init);
@@ -859,4 +861,20 @@ async fn zone_spread_relocation_excludes_the_source_replica_from_counts() {
         .find(|r| r.key == LABEL_ZONE)
         .unwrap();
     assert_eq!(zone.values, ["us-east-1a"]);
+}
+
+#[tokio::test]
+async fn relocation_respects_earlier_drains_without_launching_for_them() {
+    let mut deleting = in_flight("");
+    deleting.metadata.deletion_timestamp = Some(Time(Timestamp::now()));
+    deleting.status.get_or_insert_default().node_name = Some("draining".into());
+    let mut web = job();
+    web.spec.as_mut().unwrap().node_name = Some("draining".into());
+    let mut api = unschedulable("api");
+    let spec = api.spec.as_mut().unwrap();
+    spec.node_name = Some("source".into());
+    let mut scheduler = priced_scheduler(vec![web, api.clone()], &deleting);
+    // Without Ready capacity, even an otherwise viable new node cannot cover the earlier drain.
+    Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([]);
+    assert!(scheduler.simulate(&["source"], vec![api]).await.is_none());
 }

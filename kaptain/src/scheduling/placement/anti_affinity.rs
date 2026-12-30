@@ -14,17 +14,22 @@
 
 //! Required anti-affinity on resident pods also constrains incoming pods.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
-use k8s_openapi::api::core::v1::{Node, Pod, PodAffinityTerm};
+use k8s_openapi::api::core::v1::Pod;
+use kaptain_api::core::v1alpha1::NodeInstance;
+use kaptain_topology::ALL_NAMESPACES;
 use kube::ResourceExt;
 use kube::core::{Expression, ParseExpressionError, Selector, SelectorExt};
 
+use super::{PodHosts, Target};
 use crate::model::Eligibility;
+use crate::scheduling::required_anti_affinity;
 
 #[derive(Default)]
 pub(crate) struct AntiAffinity {
     label_keys: HashSet<String>,
+    unresolved: Vec<Rule>,
     // topology key -> domain value -> resident pod rules
     domains: HashMap<String, HashMap<String, Vec<Rule>>>,
 }
@@ -44,15 +49,28 @@ impl PodScope<'_> {
 struct Rule {
     selector: Result<Selector, ParseExpressionError>,
     namespaces: Vec<String>,
-    other_namespaces: Eligibility,
+    // Explicit names still apply when namespace labels are unavailable.
+    unresolved: bool,
 }
 
 impl AntiAffinity {
-    pub(crate) fn record(&mut self, owner: &Pod, node: &Node, terms: &[PodAffinityTerm]) {
+    pub(crate) fn record(
+        &mut self,
+        owner: &Pod,
+        hosts: &PodHosts<'_>,
+        nomination: Option<&NodeInstance>,
+    ) {
+        let Some(spec) = &owner.spec else {
+            return;
+        };
+        let terms = required_anti_affinity(spec);
+        if terms.is_empty() {
+            return;
+        }
+        let Some(host) = hosts.get(owner, nomination) else {
+            return;
+        };
         for term in terms {
-            let Some(value) = node.labels().get(&term.topology_key) else {
-                continue;
-            };
             let Some(labels) = &term.label_selector else {
                 continue; // A null labelSelector selects no pods.
             };
@@ -81,25 +99,30 @@ impl AntiAffinity {
             if namespaces.is_empty() && term.namespace_selector.is_none() {
                 namespaces.extend(owner.namespace());
             }
-            // A nonempty namespace selector needs namespace labels outside this snapshot.
-            let other_namespaces = match &term.namespace_selector {
-                None => Eligibility::Matched,
+            let unresolved = match &term.namespace_selector {
+                None => false,
                 Some(ns) if Selector::try_from(ns.clone()).is_ok_and(|s| s.selects_all()) => {
-                    Eligibility::Rejected
+                    namespaces = vec![ALL_NAMESPACES.into()];
+                    false
                 }
-                Some(_) => Eligibility::Deferred,
+                Some(_) => true,
             };
-            let domains = self.domains.entry(term.topology_key.clone()).or_default();
-            domains.entry(value.clone()).or_default().push(Rule {
+            let rule = Rule {
                 selector,
                 namespaces,
-                other_namespaces,
-            });
+                unresolved,
+            };
+            if let Some(value) = host.label(&term.topology_key) {
+                let domains = self.domains.entry(term.topology_key.clone()).or_default();
+                domains.entry(value.into_owned()).or_default().push(rule);
+            } else if matches!(host, Target::InFlight(..)) {
+                self.unresolved.push(rule);
+            }
         }
     }
 
     pub(in crate::scheduling) fn is_empty(&self) -> bool {
-        self.domains.is_empty()
+        self.domains.is_empty() && self.unresolved.is_empty()
     }
 
     // Only labels read by resident selectors can change placement for the same demand.
@@ -119,25 +142,31 @@ impl AntiAffinity {
         }
     }
 
-    pub(super) fn check(
-        &self,
-        pod: &Pod,
-        labels: &BTreeMap<String, String>,
-        launching: bool,
-    ) -> Eligibility {
-        self.evaluate(pod, |key| labels.get(key).map(String::as_str), launching)
+    pub(super) fn check(&self, pod: &Pod, host: Target<'_>) -> Eligibility {
+        self.evaluate(
+            pod,
+            |key| host.label(key),
+            matches!(host.registered(), Target::InFlight(..)),
+        )
     }
 
-    pub(in crate::scheduling) fn evaluate<'a>(
+    pub(in crate::scheduling) fn evaluate<V: AsRef<str>>(
         &self,
         pod: &Pod,
-        label: impl Fn(&str) -> Option<&'a str>,
+        label: impl Fn(&str) -> Option<V>,
         launching: bool,
     ) -> Eligibility {
         let mut state = Eligibility::Matched;
+        if self
+            .unresolved
+            .iter()
+            .any(|r| r.check(pod) != Eligibility::Matched)
+        {
+            state = Eligibility::Deferred;
+        }
         for (key, domains) in &self.domains {
             if let Some(value) = label(key) {
-                for rule in domains.get(value).into_iter().flatten() {
+                for rule in domains.get(value.as_ref()).into_iter().flatten() {
                     state = state.min(rule.check(pod));
                 }
             } else if launching
@@ -163,9 +192,16 @@ impl Rule {
             return Eligibility::Matched;
         }
         let namespace = pod.metadata.namespace.as_ref();
-        if namespace.is_some_and(|ns| self.namespaces.contains(ns)) {
-            return Eligibility::Rejected;
+        if self
+            .namespaces
+            .iter()
+            .any(|ns| ns == ALL_NAMESPACES || Some(ns) == namespace)
+        {
+            Eligibility::Rejected
+        } else if self.unresolved {
+            Eligibility::Deferred
+        } else {
+            Eligibility::Matched
         }
-        self.other_namespaces
     }
 }

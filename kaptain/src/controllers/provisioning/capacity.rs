@@ -29,7 +29,7 @@ use kube::runtime::reflector::ObjectRef;
 
 use self::quota::account_machines;
 pub(super) use self::quota::{
-    PLANNED_CAPACITY, ReservationCache, charge, pool_usage, same_node_usage,
+    PLANNED_CAPACITY, ReservationCache, charge, pool_usage, released, same_node_usage,
 };
 use super::MATCH_CACHE_BYTES;
 use super::selection::{PlacementMode, Selection};
@@ -40,13 +40,11 @@ use crate::controllers::node_instance::initialization_blocker;
 use crate::controllers::node_pool::in_retiring_pool;
 use crate::controllers::nomination::active_until;
 use crate::model::node::{disrupting, unregistered, unschedulable};
-use crate::model::pod::{self, completed};
+use crate::model::pod;
 use crate::model::resources::{
     Allocatable, Requests, ResourceError, ResourceList, ResourceRequests, units,
 };
-use crate::scheduling::{
-    AntiAffinity, DaemonPod, Placement, PlacementBatch, required_anti_affinity,
-};
+use crate::scheduling::{AntiAffinity, DaemonPod, Placement, PlacementBatch, PodHosts};
 
 #[derive(Default)]
 pub(super) struct PodRequests(HashMap<ObjectRef<Pod>, (Weak<Pod>, ResourceRequests<String>)>);
@@ -69,7 +67,6 @@ impl PodRequests {
 
 #[derive(Default)]
 pub(super) struct Capacity {
-    pub(super) draining: HashSet<String>,
     pub(super) nodes: HashMap<String, Allocatable>,
     pub(super) in_flight: HashMap<String, Allocatable>,
     pub(super) pools: HashMap<String, PoolResources>,
@@ -78,27 +75,17 @@ pub(super) struct Capacity {
 
 impl Capacity {
     pub(super) async fn snapshot(
-        nodes: &[Arc<Node>],
-        instances: &[Arc<NodeInstance>],
+        hosts: &PodHosts<'_>,
         selection: &Selection<'_>,
         sets: &[Arc<DaemonSet>],
         cache: &mut PodRequests,
     ) -> Self {
         let mut result = Self::default();
         let relocating = matches!(selection.mode, PlacementMode::Relocate { .. });
-        let mut registered = HashMap::new();
         let mut reservations = ReservationCache::default();
+        let (nodes, instances) = (hosts.nodes, hosts.instances);
         result.pools = account_machines(nodes, instances, &mut reservations, |instance, node| {
-            if let Some(ni) = instance
-                && ni.metadata.deletion_timestamp.is_some()
-            {
-                if relocating
-                    && let Some(name) = node
-                        .and_then(|n| n.metadata.name.as_ref())
-                        .or_else(|| ni.status.as_ref()?.node_name.as_ref())
-                {
-                    result.draining.insert(name.clone());
-                }
+            if instance.is_some_and(|ni| ni.metadata.deletion_timestamp.is_some()) {
                 return;
             }
             // account_machines has already charged quota, including instances still launching.
@@ -130,35 +117,25 @@ impl Capacity {
             }
             if let Some(node) = node {
                 result.registered(node);
-                if let (Some(id), Some(name)) = (
-                    instance.and_then(|i| i.metadata.name.as_deref()),
-                    node.metadata.name.as_deref(),
-                ) {
-                    registered.insert(id, name);
-                }
             }
         })
         .await;
         // Exclude every source from placement while still charging its full quota.
-        if let PlacementMode::Relocate { sources } = selection.mode {
-            for &source in sources {
-                result.nodes.remove(source);
-            }
+        for source in selection.excluded_nodes() {
+            result.nodes.remove(source);
         }
-        result
-            .reserve_pods(nodes, selection, &registered, sets, cache)
-            .await;
+        result.reserve_pods(hosts, selection, sets, cache).await;
         result
     }
 
-    pub(super) fn batch<'a>(
+    pub(super) fn batch<'a, 's>(
         &'a mut self,
-        nodes: &'a [Arc<Node>],
-        instances: &'a [Arc<NodeInstance>],
-    ) -> PlacementBatch<'a> {
+        hosts: &'a PodHosts<'s>,
+        reserved: usize,
+    ) -> PlacementBatch<'a, 's> {
         PlacementBatch {
-            nodes,
-            instances,
+            hosts,
+            reserved,
             ready: &mut self.nodes,
             in_flight: &mut self.in_flight,
             anti_affinity: &self.anti_affinity,
@@ -168,10 +145,9 @@ impl Capacity {
     pub(super) async fn place<'a>(
         &mut self,
         workloads: &'a [Workload<'a>],
-        nodes: &[Arc<Node>],
-        instances: &[Arc<NodeInstance>],
+        hosts: &PodHosts<'_>,
     ) -> Placement<'a> {
-        self.batch(nodes, instances)
+        self.batch(hosts, 0)
             .place(
                 workloads.iter().map(|w| (w.pod, w.volumes.as_ref())),
                 MATCH_CACHE_BYTES,
@@ -181,41 +157,25 @@ impl Capacity {
 
     async fn reserve_pods(
         &mut self,
-        nodes: &[Arc<Node>],
+        hosts: &PodHosts<'_>,
         selection: &Selection<'_>,
-        registered: &HashMap<&str, &str>,
         sets: &[Arc<DaemonSet>],
         cache: &mut PodRequests,
     ) {
         // The reflector replaces the Arc on every update. Do not keep deleted pods alive.
         cache.0.retain(|_, (pod, _)| pod.strong_count() > 0);
         let mut running = HashSet::new();
-        let mut topology = None;
-        for pod in selection.pods {
+        for (pod, reservation) in selection.residents() {
             tokio::task::consume_budget().await;
-            let name = pod::node_name(pod)
-                .or_else(|| registered.get(selection.reservation(pod)?).copied());
-            let Some(name) = name else {
+            let Some(spec) = &pod.spec else { continue };
+            // Cordoned nodes and active nominations still constrain their domains.
+            self.anti_affinity.record(pod, hosts, reservation);
+            // Unregistered nominations are already charged to their immutable launch plan.
+            let Some(name) =
+                pod::node_name(pod).or_else(|| hosts.index().registered_name(reservation?))
+            else {
                 continue;
             };
-            let Some(spec) = &pod.spec else { continue };
-            // Terminating pods occupy resources until they finish or disappear.
-            if completed(pod) {
-                continue;
-            }
-            // A cordoned node can still constrain other nodes in its topology domain.
-            let terms = required_anti_affinity(spec);
-            if !terms.is_empty() {
-                let hosts = topology.get_or_insert_with(|| {
-                    nodes
-                        .iter()
-                        .filter_map(|n| Some((n.metadata.name.as_deref()?, n.as_ref())))
-                        .collect::<HashMap<_, _>>()
-                });
-                if let Some(node) = hosts.get(name) {
-                    self.anti_affinity.record(pod, node, terms);
-                }
-            }
             let Some(free) = self.nodes.get_mut(name) else {
                 continue;
             };
@@ -241,7 +201,7 @@ impl Capacity {
             else {
                 continue;
             };
-            for node in nodes {
+            for node in hosts.nodes {
                 tokio::task::consume_budget().await;
                 let Some(name) = node.metadata.name.as_deref() else {
                     continue;

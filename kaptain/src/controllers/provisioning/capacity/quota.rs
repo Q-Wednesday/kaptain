@@ -62,6 +62,11 @@ pub(in crate::controllers::provisioning) async fn pool_usage(
     account_machines(nodes, instances, reservations, |_, _| {}).await
 }
 
+pub(in crate::controllers::provisioning) fn released(instance: &NodeInstance) -> bool {
+    has_condition(instance, RELEASED)
+        || instance.status.as_ref().and_then(|s| s.power_state) == Some(PowerState::Terminated)
+}
+
 // Pair each registered node with its instance once. Only the scheduling snapshot
 // needs to parse allocatable resources and track registration for nominated pods.
 pub(super) async fn account_machines<'a>(
@@ -74,11 +79,8 @@ pub(super) async fn account_machines<'a>(
     let mut index = NodeIndex::new(nodes);
     for instance in instances {
         tokio::task::consume_budget().await;
-        let status = instance.status.as_ref();
         let node = index.take(instance);
-        if has_condition(instance, RELEASED)
-            || status.is_some_and(|s| s.power_state == Some(PowerState::Terminated))
-        {
+        if released(instance) {
             continue;
         }
         charge(&mut pools, reservations, Some(instance), node);

@@ -17,11 +17,13 @@
 mod anti_affinity;
 pub(super) mod spread;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use k8s_openapi::api::core::v1::{Node, NodeSelector, Pod, PodSpec};
 use kaptain_api::core::v1alpha1::NodeInstance;
+use kaptain_api::core::v1alpha1::node_pool::RequirementOperator;
 use kaptain_topology::DomainMask;
 use kube::ResourceExt;
 
@@ -29,6 +31,9 @@ pub(crate) use self::anti_affinity::AntiAffinity;
 use self::anti_affinity::PodScope;
 use super::constraints::{PodConstraints, VolumeTopology, matches_volumes};
 use super::{CHECKS_PER_YIELD, Eligibility, needs_hostname, needs_workload_state};
+use crate::labels::LABEL_HOSTNAME;
+use crate::model::node::NodeIndex;
+use crate::model::pod::node_name;
 use crate::model::resources::{Allocatable, Requests, ResourceError};
 
 #[derive(Default)]
@@ -44,7 +49,39 @@ pub(crate) struct Placement<'a> {
 #[derive(Clone, Copy)]
 enum Target<'a> {
     Ready(&'a Node),
-    InFlight(&'a NodeInstance),
+    InFlight(&'a NodeInstance, Option<&'a Node>),
+}
+
+/// Resolve bindings and nominations identically for resident rules and incoming selectors.
+pub(crate) struct PodHosts<'a> {
+    pub(crate) nodes: &'a [Arc<Node>],
+    pub(crate) instances: &'a [Arc<NodeInstance>],
+    index: OnceLock<NodeIndex<'a>>,
+}
+
+impl<'a> PodHosts<'a> {
+    pub(crate) fn new(nodes: &'a [Arc<Node>], instances: &'a [Arc<NodeInstance>]) -> Self {
+        Self {
+            nodes,
+            instances,
+            index: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn index(&self) -> &NodeIndex<'a> {
+        self.index.get_or_init(|| NodeIndex::new(self.nodes))
+    }
+
+    fn get<'h>(&'h self, pod: &Pod, nomination: Option<&'h NodeInstance>) -> Option<Target<'h>> {
+        if let Some(name) = node_name(pod) {
+            return self.index().get(name).map(Target::Ready);
+        }
+        Some(self.launching(nomination?).registered())
+    }
+
+    fn launching<'h>(&'h self, instance: &'h NodeInstance) -> Target<'h> {
+        Target::InFlight(instance, self.index().registered(instance))
+    }
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -60,7 +97,7 @@ impl<'a> Demand<'a> {
     pub(super) fn prepare(
         spec: &'a PodSpec,
         volumes: Option<&'a VolumeTopology>,
-        spread_resolved: bool,
+        topology_resolved: bool,
         scope: PodScope<'a>,
     ) -> Result<Self, ResourceError> {
         let mut constraints = PodConstraints::new(spec);
@@ -71,7 +108,7 @@ impl<'a> Demand<'a> {
             scope,
             requests: Requests::from_pod(spec)?,
             constraints,
-            unresolved: needs_workload_state(spec, volumes.is_some(), spread_resolved),
+            unresolved: needs_workload_state(spec, volumes.is_some(), topology_resolved),
             launch: None,
         })
     }
@@ -94,14 +131,14 @@ impl<'a> Placement<'a> {
         &mut self,
         pod: &'a Pod,
         volumes: Option<&'a VolumeTopology>,
-        spread_resolved: bool,
+        topology_resolved: bool,
         anti_affinity: &AntiAffinity,
     ) -> Option<Prepared<'a>> {
         let Some(spec) = pod.spec.as_ref().filter(|s| !uses_host_ports(s)) else {
             self.deferred += 1;
             return None;
         };
-        match Demand::prepare(spec, volumes, spread_resolved, anti_affinity.scope(pod)) {
+        match Demand::prepare(spec, volumes, topology_resolved, anti_affinity.scope(pod)) {
             Ok(demand) if !demand.unresolved => Some(Prepared {
                 pod,
                 spec,
@@ -131,6 +168,13 @@ struct Prepared<'a> {
     spec: &'a PodSpec,
     volumes: &'a [NodeSelector],
     key: CursorKey<'a>,
+}
+
+impl Prepared<'_> {
+    // The cache key does not preserve CSI label aliases or node identity.
+    fn reusable(&self) -> bool {
+        self.volumes.is_empty() && !self.key.demand.constraints.needs_identity(self.spec)
+    }
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -168,15 +212,16 @@ impl<'a> CursorCache<'a> {
 }
 
 /// The full snapshot supplies topology. Only the free capacity maps allow placement.
-pub(crate) struct PlacementBatch<'h> {
-    pub(crate) nodes: &'h [Arc<Node>],
-    pub(crate) instances: &'h [Arc<NodeInstance>],
+pub(crate) struct PlacementBatch<'h, 's> {
+    pub(crate) hosts: &'h PodHosts<'s>,
+    // Earlier drains have first claim on Ready capacity and cannot trigger launches.
+    pub(crate) reserved: usize,
     pub(crate) ready: &'h mut HashMap<String, Allocatable>,
     pub(crate) in_flight: &'h mut HashMap<String, Allocatable>,
     pub(crate) anti_affinity: &'h AntiAffinity,
 }
 
-impl PlacementBatch<'_> {
+impl PlacementBatch<'_, '_> {
     pub(crate) async fn place<'a>(
         self,
         pods: impl ExactSizeIterator<Item = (&'a Pod, Option<&'a VolumeTopology>)>,
@@ -192,7 +237,7 @@ impl PlacementBatch<'_> {
             let Some(item) = result.prepare(pod, volumes, false, targets.anti_affinity) else {
                 continue;
             };
-            if let Search::Unplaced = targets.place(&item, &mut result, |_| true).await {
+            if let Search::Unplaced = targets.place(&item, &mut result, |_, _| true).await {
                 result.unplaced.push((pod, item.key.demand));
             }
         }
@@ -217,9 +262,9 @@ struct Targets<'h, 'a> {
 }
 
 impl<'h, 'a> Targets<'h, 'a> {
-    fn new(batch: PlacementBatch<'h>, budget: usize) -> Self {
+    fn new(batch: PlacementBatch<'h, '_>, budget: usize) -> Self {
         Self {
-            ordered: ordered_targets(batch.nodes, batch.instances, batch.ready, batch.in_flight),
+            ordered: ordered_targets(&batch),
             ready: batch.ready,
             in_flight: batch.in_flight,
             anti_affinity: batch.anti_affinity,
@@ -239,7 +284,7 @@ impl<'h, 'a> Targets<'h, 'a> {
             let (name, target) = self.ordered[i];
             match target {
                 Target::Ready(_) => self.ready.insert(name.to_owned(), free),
-                Target::InFlight(_) => self.in_flight.insert(name.to_owned(), free),
+                Target::InFlight(..) => self.in_flight.insert(name.to_owned(), free),
             };
         }
         self.cursors.positions.clear();
@@ -249,11 +294,10 @@ impl<'h, 'a> Targets<'h, 'a> {
         &mut self,
         item: &Prepared<'a>,
         result: &mut Placement<'a>,
-        eligible: impl Fn(usize) -> bool,
+        eligible: impl Fn(usize, Target<'h>) -> bool,
     ) -> Search<'h> {
-        // CSI label aliases and node identity are not preserved in the static cache key.
         let key = &item.key;
-        let reusable = item.volumes.is_empty() && !key.demand.constraints.needs_identity(item.spec);
+        let reusable = item.reusable();
         let start = if reusable {
             self.cursors.positions.get(key).copied().unwrap_or(0)
         } else {
@@ -265,12 +309,12 @@ impl<'h, 'a> Targets<'h, 'a> {
             if i > start && (i - start).is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
-            if !eligible(i) {
+            if !eligible(i, target) {
                 continue;
             }
             let Some(free) = (match target {
                 Target::Ready(_) => self.ready.get_mut(name),
-                Target::InFlight(_) => self.in_flight.get_mut(name),
+                Target::InFlight(..) => self.in_flight.get_mut(name),
             }) else {
                 continue;
             };
@@ -298,7 +342,7 @@ impl<'h, 'a> Targets<'h, 'a> {
                         result.ready_nodes.insert(name.to_owned());
                     }
                 }
-                Target::InFlight(_) => result.in_flight += 1,
+                Target::InFlight(..) => result.in_flight += 1,
             }
             Search::Placed(target)
         } else if uncertain {
@@ -310,33 +354,57 @@ impl<'h, 'a> Targets<'h, 'a> {
     }
 }
 
-fn ordered_targets<'a>(
-    nodes: &'a [Arc<Node>],
-    instances: &'a [Arc<NodeInstance>],
-    ready: &HashMap<String, Allocatable>,
-    in_flight: &HashMap<String, Allocatable>,
-) -> Vec<(&'a str, Target<'a>)> {
-    let mut targets = Vec::with_capacity(ready.len() + in_flight.len());
-    for node in nodes {
+fn ordered_targets<'a>(batch: &PlacementBatch<'a, '_>) -> Vec<(&'a str, Target<'a>)> {
+    let mut targets = Vec::with_capacity(batch.ready.len() + batch.in_flight.len());
+    for node in batch.hosts.nodes {
         if let Some(name) = node.metadata.name.as_deref()
-            && ready.contains_key(name)
+            && batch.ready.contains_key(name)
         {
             targets.push((name, Target::Ready(node)));
         }
     }
-    for instance in instances {
+    for instance in batch.hosts.instances {
         if let Some(name) = instance.metadata.name.as_deref()
-            && in_flight.contains_key(name)
+            && batch.in_flight.contains_key(name)
         {
-            targets.push((name, Target::InFlight(instance)));
+            targets.push((name, batch.hosts.launching(instance)));
         }
     }
     // Reflector iteration order is unstable. Prefer registered nodes, then break ties by name.
-    targets.sort_unstable_by_key(|(name, host)| (matches!(host, Target::InFlight(_)), *name));
+    targets.sort_unstable_by_key(|(name, host)| (matches!(host, Target::InFlight(..)), *name));
     targets
 }
 
-impl Target<'_> {
+impl<'a> Target<'a> {
+    // Use the real node as soon as it registers, even while capacity is initializing.
+    fn registered(self) -> Self {
+        match self {
+            Self::InFlight(_, Some(node)) => Self::Ready(node),
+            target => target,
+        }
+    }
+
+    fn label(self, key: &str) -> Option<Cow<'a, str>> {
+        match self.registered() {
+            Self::Ready(node) => node.labels().get(key).map(|v| Cow::Borrowed(v.as_str())),
+            Self::InFlight(instance, _) => {
+                if key == LABEL_HOSTNAME {
+                    // '/' cannot occur in a real Kubernetes label value.
+                    return Some(format!("instance/{}", instance.metadata.name.as_deref()?).into());
+                }
+                if let Some(value) = instance.labels().get(key) {
+                    return Some(Cow::Borrowed(value.as_str()));
+                }
+                instance.spec.requirements.iter().find_map(|r| {
+                    (r.key == key
+                        && matches!(r.operator, RequirementOperator::In)
+                        && r.values.len() == 1)
+                        .then(|| Cow::Borrowed(r.values[0].as_str()))
+                })
+            }
+        }
+    }
+
     fn check(
         &self,
         item: &Prepared<'_>,
@@ -358,10 +426,10 @@ impl Target<'_> {
                 if demand.constraints.matches_node(spec, node)
                     && matches_volumes(volumes, node) =>
             {
-                anti_affinity.check(pod, node.labels(), false)
+                anti_affinity.check(pod, *self)
             }
-            Self::InFlight(instance) if demand.constraints.matches_instance(spec, instance) => {
-                anti_affinity.check(pod, instance.labels(), true)
+            Self::InFlight(instance, _) if demand.constraints.matches_instance(spec, instance) => {
+                anti_affinity.check(pod, *self)
             }
             _ => Eligibility::Rejected,
         }

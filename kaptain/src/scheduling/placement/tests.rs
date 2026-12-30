@@ -67,8 +67,8 @@ async fn normalized_targets_accept_request_only_pods_up_to_available_cpu() {
     );
     let extra = pod("extra", 1, "");
     let result = PlacementBatch {
-        nodes: &[node],
-        instances: &[Arc::new(ni)],
+        hosts: &PodHosts::new(&[node], &[Arc::new(ni)]),
+        reserved: 0,
         ready: &mut HashMap::from([("worker".into(), free(600, 2))]),
         in_flight: &mut HashMap::from([("launching".into(), free(600, 2))]),
         anti_affinity: &AntiAffinity::default(),
@@ -96,8 +96,8 @@ async fn replicas_consume_only_remaining_capacity_in_a_stable_order() {
         let mut ready = HashMap::from([("y".into(), free(600, 2)), ("z".into(), free(1500, 1))]);
         let mut launching = HashMap::from([("launching".into(), free(1000, 3))]);
         let result = PlacementBatch {
-            nodes: &nodes,
-            instances: &instances,
+            hosts: &PodHosts::new(&nodes, &instances),
+            reserved: 0,
             ready: &mut ready,
             in_flight: &mut launching,
             anti_affinity: &AntiAffinity::default(),
@@ -135,8 +135,8 @@ async fn placement_prefers_ready_nodes_and_never_assumes_a_possible_zone() {
         &format!("{toleration}\nnodeSelector: {{kaptain.sh/nodepool: batch}}"),
     );
     let result = PlacementBatch {
-        nodes: &nodes,
-        instances: &instances,
+        hosts: &PodHosts::new(&nodes, &instances),
+        reserved: 0,
         ready: &mut ready,
         in_flight: &mut launching,
         anti_affinity: &AntiAffinity::default(),
@@ -179,8 +179,8 @@ affinity:
         "volumes: [{name: data, persistentVolumeClaim: {claimName: data}}]",
     );
     let result = PlacementBatch {
-        nodes: &nodes,
-        instances: &[],
+        hosts: &PodHosts::new(&nodes, &[]),
+        reserved: 0,
         ready: &mut ready,
         in_flight: &mut HashMap::new(),
         anti_affinity: &AntiAffinity::default(),
@@ -230,8 +230,8 @@ affinity:
     let family = constrained(7, 16, "t3, t4");
     let invalid = pod("bad", -1, "");
     let result = PlacementBatch {
-        nodes: &[],
-        instances: &[Arc::new(ni)],
+        hosts: &PodHosts::new(&[], &[Arc::new(ni)]),
+        reserved: 0,
         ready: &mut HashMap::new(),
         in_flight: &mut HashMap::from([("launching".into(), free(2000, 4))]),
         anti_affinity: &AntiAffinity::default(),

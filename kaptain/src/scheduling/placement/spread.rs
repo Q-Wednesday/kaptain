@@ -12,28 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Resolve hard topology spread constraints once for existing capacity and new-node packing.
+//! Resolve hard topology constraints once for existing capacity and new-node packing.
 
 mod assignment;
 mod domains;
 
 use k8s_openapi::api::core::v1::Pod;
+use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_topology::SnapshotMismatch;
 
 use self::assignment::Assignment;
 pub(in crate::scheduling) use self::domains::Launch;
 use self::domains::{Domains, Host};
-use super::{Placement, PlacementBatch, Target, Targets, VolumeTopology};
+use super::{Placement, PlacementBatch, PodHosts, Target, Targets, VolumeTopology};
 use crate::model::instance_type::HourlyPrice;
-use crate::model::node::NodeIndex;
 use crate::scheduling::packing::Packer;
 use crate::scheduling::{BatchMatches, Plan, PoolView, hard_spread};
 
-impl PlacementBatch<'_> {
-    pub(crate) async fn place_with_spread<'a, 'p>(
+impl PlacementBatch<'_, '_> {
+    pub(crate) async fn place_with_topology<'a, 'p>(
         self,
         pods: impl Iterator<Item = (&'a Pod, Option<&'a VolumeTopology>)>,
-        residents: impl Iterator<Item = (&'p Pod, Option<&'p str>)> + Clone,
+        residents: impl Iterator<Item = (&'p Pod, Option<&'p NodeInstance>)> + Clone,
         pools: &[PoolView<'_>],
         budget: usize,
         cheaper_than: Option<HourlyPrice>,
@@ -42,23 +42,28 @@ impl PlacementBatch<'_> {
         let mut domains = Domains::default();
         let mut result = Placement::default();
         let mut items = Vec::new();
-        let snapshot = NodeIndex::new(self.nodes);
-        let nodes = self.nodes.iter().map(|n| Target::Ready(n));
-        let launching = self.instances.iter().filter_map(|i| {
-            self.in_flight
-                .contains_key(i.metadata.name.as_ref()?)
-                .then_some(Target::InFlight(i))
-        });
+        let snapshot = self.hosts;
+        let reserved = self.reserved;
+        let targets = Targets::new(self, budget);
+        let nodes = snapshot.nodes.iter().map(|n| Target::Ready(n));
+        // Registered instances already contribute their Node's labels above.
+        let launching = targets
+            .ordered
+            .iter()
+            .filter_map(|&(_, target)| match target {
+                Target::InFlight(_, None) => Some(target),
+                _ => None,
+            });
         let offerings = pools
             .iter()
             .flat_map(|&pool| (0..pool.indices.len()).map(move |id| Host::Offering(pool, id)));
-        let hosts = nodes
-            .chain(launching)
-            .map(|target| Host::existing(target, &snapshot))
-            .chain(offerings);
-        'pods: for (pod, volumes) in pods {
+        let hosts = nodes.chain(launching).map(Host::Existing).chain(offerings);
+        'pods: for (i, (pod, volumes)) in pods.enumerate() {
             tokio::task::consume_budget().await;
-            let Some(item) = result.prepare(pod, volumes, true, self.anti_affinity) else {
+            let Some(item) = result.prepare(pod, volumes, true, targets.anti_affinity) else {
+                if i < reserved {
+                    return Ok(None);
+                }
                 continue;
             };
             let mut rules = Vec::new();
@@ -67,6 +72,9 @@ impl PlacementBatch<'_> {
                     .rule(pod, item.spec, rule, hosts.clone(), sources)
                     .await?
                 else {
+                    if i < reserved {
+                        return Ok(None);
+                    }
                     result.deferred += 1;
                     continue 'pods;
                 };
@@ -74,20 +82,15 @@ impl PlacementBatch<'_> {
             }
             items.push((item, rules));
         }
-        let instances = self.instances;
-        let targets = Targets::new(self, budget);
-        domains
-            .index_hosts(&snapshot, &targets.ordered, pools)
-            .await;
+        domains.index_hosts(&targets.ordered, pools).await;
         Assignment {
-            hosts: snapshot,
             targets,
             batch: BatchMatches::new(pools, budget),
             packer: Packer::new(pools),
             result,
             cheaper_than,
         }
-        .assign(items, &mut domains, residents, instances)
+        .assign(items, &mut domains, residents, snapshot, reserved)
         .await
     }
 }

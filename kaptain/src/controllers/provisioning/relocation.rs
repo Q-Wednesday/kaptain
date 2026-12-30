@@ -17,17 +17,17 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::{Node, Pod};
+use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::Timestamp;
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kube::ResourceExt;
 
-use super::volume::VolumeStores;
-use super::{Capacity, PlacementMode, PodRequests, Provisioner, selection, submission};
+use super::capacity::released;
+use super::{PlacementMode, PodRequests, Provisioner, selection, submission};
 use crate::controllers::instance_type::CandidateResolver;
 use crate::model::pod::bound;
 use crate::providers::catalog::InstanceCatalog;
-use crate::scheduling::{PlannedNode, PoolView};
+use crate::scheduling::{PlannedNode, PodHosts, PoolView};
 
 pub(in crate::controllers) trait Simulator: Send + 'static {
     /// Return all required NodeInstances, an empty list if the Pods fit on Ready nodes,
@@ -74,10 +74,6 @@ impl<C: InstanceCatalog> Scheduler<C> {
         if workloads.is_empty() {
             return Some(Vec::new());
         }
-        for pod in &mut workloads {
-            // A bound Pod carries the scheduler's decision, not a constraint on its successor.
-            pod.spec.as_mut()?.node_name = None;
-        }
         let provisioner = &self.provisioner;
         let instances = provisioner.instances().await?;
         let pools = provisioner.pools.ready().await.ok()?;
@@ -87,15 +83,44 @@ impl<C: InstanceCatalog> Scheduler<C> {
             return None;
         }
         let pods = provisioner.pods.ready().await.ok()?.state();
+        let nodes = provisioner.nodes.ready().await.ok()?.state();
+        let hosts = PodHosts::new(&nodes, &instances);
+        // Include retirements whose DELETE event has not reached the watch yet.
+        selection.draining = provisioner.activity.draining();
+        for instance in &instances {
+            if instance.metadata.deletion_timestamp.is_some()
+                && !released(instance)
+                && let Some(name) = hosts.index().registered_name(instance)
+            {
+                selection.draining.insert(name.to_owned());
+            }
+        }
+        for &source in sources {
+            selection.draining.remove(source);
+        }
+        let mut earlier = Vec::new();
+        if !selection.draining.is_empty() {
+            for pod in &pods {
+                tokio::task::consume_budget().await;
+                if bound(pod).is_some_and(|n| selection.draining.contains(n)) {
+                    earlier.push(pod.as_ref().clone());
+                }
+            }
+        }
         selection.mode = PlacementMode::Relocate { sources };
         selection.pods = &pods;
-        selection.pending = workloads.iter().collect();
+        selection.reserved = earlier.len();
+        for pod in earlier.iter_mut().chain(&mut workloads) {
+            // A binding is a previous decision, not a constraint on the successor.
+            pod.spec.as_mut()?.node_name = None;
+            selection.pending.push(pod);
+        }
         let workloads = provisioner.volumes.resolve(&selection.pending).await;
         let result = provisioner
             .schedule(
                 &selection,
                 &workloads,
-                &instances,
+                &hosts,
                 &mut PodRequests::default(),
                 &mut self.resolver,
                 cheaper_sources,
@@ -110,8 +135,10 @@ impl<C: InstanceCatalog> Scheduler<C> {
         {
             return None;
         }
-        if plan.nodes.is_empty() {
+        if plan.nodes.is_empty() || selection.reserved > 0 {
             provisioner.activity.nominate(placement.ready_nodes);
+        }
+        if plan.nodes.is_empty() {
             return Some(Vec::new());
         }
         tracing::debug!(
@@ -205,38 +232,5 @@ impl<C: InstanceCatalog> ReplacementWriter for Scheduler<C> {
         self.provisioner
             .submit_replacements::<C::Template>(sources, replacements)
             .await
-    }
-}
-
-impl Capacity {
-    // Earlier drains have first claim on Ready nodes. A partial placement
-    // cannot establish that there is spare capacity for another rotation.
-    pub(super) async fn reserve_draining(
-        &mut self,
-        nodes: &[Arc<Node>],
-        pods: &[Arc<Pod>],
-        volumes: &VolumeStores,
-    ) -> Option<HashSet<String>> {
-        if self.draining.is_empty() {
-            return Some(HashSet::new());
-        }
-        for name in &self.draining {
-            self.nodes.remove(name);
-        }
-        let moving: Vec<_> = pods
-            .iter()
-            .filter_map(|pod| {
-                if !self.draining.contains(bound(pod)?) {
-                    return None;
-                }
-                let mut workload = pod.as_ref().clone();
-                workload.spec.as_mut()?.node_name = None;
-                Some(workload)
-            })
-            .collect();
-        let pods: Vec<_> = moving.iter().collect();
-        let workloads = volumes.resolve(&pods).await;
-        let placed = self.place(&workloads, nodes, &[]).await;
-        (placed.ready == pods.len()).then_some(placed.ready_nodes)
     }
 }

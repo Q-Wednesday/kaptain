@@ -134,7 +134,7 @@ impl<'a> NodeIndex<'a> {
         self.by_name.get(name).copied()
     }
 
-    fn registered_name(&self, instance: &'a NodeInstance) -> Option<&'a str> {
+    pub(crate) fn registered_name(&self, instance: &'a NodeInstance) -> Option<&'a str> {
         let status = instance.status.as_ref()?;
         status
             .provider_id
