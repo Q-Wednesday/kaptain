@@ -33,13 +33,13 @@ impl PlacementBatch<'_, '_> {
     pub(crate) async fn place_with_topology<'a, 'p>(
         self,
         pods: impl Iterator<Item = (&'a Pod, Option<&'a VolumeTopology>)>,
-        residents: impl Iterator<Item = (&'p Pod, Option<&'p NodeInstance>)> + Clone,
+        residents: impl Iterator<Item = (&'p Pod, Option<&'p NodeInstance>)>,
         pools: &[PoolView<'_>],
         budget: usize,
         cheaper_than: Option<HourlyPrice>,
         sources: &[&str],
     ) -> Result<Option<(Placement<'a>, Plan<'a>)>, SnapshotMismatch> {
-        let mut domains = Domains::default();
+        let mut domains = Domains::new(!sources.is_empty() || cheaper_than.is_some());
         let mut result = Placement::default();
         let mut items = Vec::new();
         let snapshot = self.hosts;
@@ -79,6 +79,7 @@ impl PlacementBatch<'_, '_> {
             items.push((item, rules));
         }
         domains.index_hosts(&targets.ordered, pools).await;
+        domains.count(residents, snapshot).await?;
         Assignment {
             targets,
             batch: BatchMatches::new(pools, budget),
@@ -86,7 +87,7 @@ impl PlacementBatch<'_, '_> {
             result,
             cheaper_than,
         }
-        .assign(items, &mut domains, residents, snapshot, reserved)
+        .assign(items, &mut domains, reserved)
         .await
     }
 }

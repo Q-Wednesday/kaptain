@@ -486,14 +486,13 @@ fn with_zone(name: &str, minimum: Option<i32>) -> Pod {
 }
 
 #[tokio::test]
-async fn hostname_spread_opens_only_needed_nodes_and_keeps_cheaper_placements_separate() {
+async fn hostname_spread_uses_zero_for_launches_and_actual_domains_for_cheaper() {
     let mut pool = ZonePool::new("east", 10, 1);
     for (slots, minimum, quota, limit, expected, deferred) in [
-        (8, None, 4, None, &[4][..], 0),
-        (3, None, 2, None, &[2, 2], 0),
+        (8, None, 4, None, &[1, 1, 1, 1][..], 0),
+        (8, None, 2, None, &[1, 1], 2),
+        (8, None, 4, Some(HourlyPrice(3)), &[4], 0),
         (3, None, 2, Some(HourlyPrice(3)), &[2, 2], 0),
-        (8, Some(3), 4, None, &[2, 1, 1], 0),
-        (8, Some(3), 2, None, &[1, 1], 2),
         (8, Some(2), 4, Some(HourlyPrice(3)), &[2, 2], 0),
         (8, Some(2), 4, Some(HourlyPrice(2)), &[], 0),
     ] {
@@ -577,13 +576,16 @@ async fn hostname_spread_reuses_a_lower_priority_plan_when_skew_allows() {
     let mut west = ZonePool::new("west", 50, 6);
     west.machine.allocatable.insert(RESOURCE_PODS.into(), 2);
     let pools = [east.view(), west.view()];
-    for (minimum, limit, nodes) in [
-        (None, None, 1),
-        (Some(2), None, 2),
-        (Some(2), Some(HourlyPrice(20)), 2),
+    for (skew, minimum, limit, nodes) in [
+        (1, None, None, 2),
+        (2, None, None, 1),
+        (1, Some(2), Some(HourlyPrice(20)), 2),
     ] {
-        let [mut pinned, flexible] =
-            ["pinned", "flexible"].map(|name| spread_replica(name, minimum));
+        let [mut pinned, flexible] = ["pinned", "flexible"].map(|name| {
+            let mut pod = spread_replica(name, minimum);
+            rule(&mut pod).max_skew = skew;
+            pod
+        });
         pinned.spec.as_mut().unwrap().node_selector =
             Some([(LABEL_ZONE.into(), "west".into())].into());
         let (placement, plan) = plan_replicas(&[&flexible, &pinned], &pools, limit)
@@ -628,16 +630,21 @@ async fn cheaper_rechecks_hostname_spread_for_each_candidate() {
 }
 
 #[tokio::test]
-async fn hostname_spread_rechecks_ready_capacity_and_excludes_relocation_sources() {
+async fn hostname_spread_caps_ready_placements_and_excludes_relocation_sources() {
     let mut pool = ZonePool::new("east", 10, 1);
     pool.machine.allocatable.insert(RESOURCE_PODS.into(), 4);
     let node = worker("old");
-    let pods = ["a", "b", "c", "d"].map(|name| spread_replica(name, None));
+    let pods = ["a", "b", "c", "d"].map(|name| {
+        let mut pod = spread_replica(name, None);
+        rule(&mut pod).max_skew = 2;
+        pod
+    });
     let limit = Some(HourlyPrice(3));
-    // Provisioning first fills the ready node (3/1). Retry must restore its free
-    // capacity. In Cheaper, a full node still counts unless it is the source.
+    // Provisioning caps the ready node at two even before another host exists.
+    // A relocation counts the actual hosts remaining after its sources leave.
     for (slots, price, sources, expected) in [
         (3, None, &[][..], Some((2, 2))),
+        (0, None, &["old"], Some((0, 4))),
         (0, limit, &[], None),
         (0, limit, &["old"], Some((0, 4))),
     ] {

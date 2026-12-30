@@ -279,8 +279,6 @@ struct Targets<'h, 'a> {
     in_flight: &'h mut HashMap<String, Allocatable>,
     anti_affinity: &'h AntiAffinity,
     cursors: CursorCache<'a>,
-    // Save only touched targets when spread may need a second pass.
-    checkpoint: Option<HashMap<usize, Allocatable>>,
 }
 
 impl<'h, 'a> Targets<'h, 'a> {
@@ -290,26 +288,11 @@ impl<'h, 'a> Targets<'h, 'a> {
             ready: batch.ready,
             in_flight: batch.in_flight,
             anti_affinity: batch.anti_affinity,
-            checkpoint: None,
             cursors: CursorCache {
                 positions: HashMap::new(),
                 budget,
             },
         }
-    }
-
-    fn restore(&mut self) {
-        let Some(saved) = &mut self.checkpoint else {
-            return;
-        };
-        for (i, free) in saved.drain() {
-            let (name, target) = self.ordered[i];
-            match target {
-                Target::Ready(_) => self.ready.insert(name.to_owned(), free),
-                Target::InFlight(..) => self.in_flight.insert(name.to_owned(), free),
-            };
-        }
-        self.cursors.positions.clear();
     }
 
     async fn place(
@@ -344,9 +327,6 @@ impl<'h, 'a> Targets<'h, 'a> {
                 Eligibility::Rejected => continue,
                 Eligibility::Deferred => uncertain = true,
                 Eligibility::Matched => {
-                    if let Some(saved) = &mut self.checkpoint {
-                        saved.entry(i).or_insert_with(|| free.clone());
-                    }
                     key.demand.requests.subtract_from(free);
                     next = i;
                     break;

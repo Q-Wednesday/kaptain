@@ -17,17 +17,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::Pod;
-use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_topology::{DomainId, FirstFail, SnapshotMismatch};
 
 use super::domains::{Domains, Host, Rules, Selection};
 use crate::model::Eligibility;
 use crate::model::instance_type::HourlyPrice;
 use crate::scheduling::packing::Packer;
-use crate::scheduling::placement::{
-    Allowed, Placement, PodHosts, Prepared, Search, Target, Targets,
-};
+use crate::scheduling::placement::{Allowed, Placement, Prepared, Search, Target, Targets};
 use crate::scheduling::{BatchMatches, CHECKS_PER_YIELD, Plan};
 
 #[derive(Clone, Default)]
@@ -51,15 +47,12 @@ pub(super) struct Assignment<'h, 'p, 'a> {
 }
 
 impl<'a> Assignment<'_, '_, 'a> {
-    pub(super) async fn assign<'p>(
+    pub(super) async fn assign(
         mut self,
         items: Vec<(Prepared<'a>, Rules)>,
         domains: &mut Domains<'a>,
-        residents: impl Iterator<Item = (&'p Pod, Option<&'p NodeInstance>)> + Clone,
-        hosts: &PodHosts<'_>,
         reserved: usize,
     ) -> Result<Option<(Placement<'a>, Plan<'a>)>, SnapshotMismatch> {
-        domains.count(residents.clone(), hosts).await?;
         let mut pending = Vec::new();
         let mut ordinary = Vec::new();
         for (i, (item, rules)) in items.into_iter().enumerate() {
@@ -82,62 +75,33 @@ impl<'a> Assignment<'_, '_, 'a> {
                 candidates: Candidates::default(),
             });
         }
-        let mut retry = Some(Placement {
-            deferred: self.result.deferred,
-            invalid_requests: self.result.invalid_requests,
-            ..Default::default()
-        });
-        if self.cheaper_than.is_none() && domains.keys.iter().any(|k| !k.fixed()) {
-            self.targets.checkpoint = Some(HashMap::new());
-        }
-        loop {
-            // Replay earlier drains against Ready capacity before considering any new launch.
-            let (earlier, current) = pending.split_at_mut(reserved);
-            for pod in earlier {
-                tokio::task::consume_budget().await;
-                if !self.attempt(pod, domains, true).await? {
-                    return Ok(None);
-                }
-                pod.item.key.allowed.clear();
-            }
-            self.prepare_candidates(current, domains).await?;
-            self.place(current, &ordinary, domains).await?;
-            let pools = self.batch.pools;
-            if let Some(limit) = self.cheaper_than {
-                let pods = std::mem::take(&mut self.result.unplaced);
-                let anti = self.targets.anti_affinity;
-                let plan = self
-                    .batch
-                    .pack_cheaper_checked(pods, anti, limit, |plan, moves| {
-                        domains
-                            .validate(pools, plan, Some(moves))
-                            .map(|c| c.is_empty())
-                    })
-                    .await?;
-                return Ok(plan.map(|plan| (self.result, plan)));
-            }
-            let conflicts = domains.validate(pools, &mut self.packer.plan, None)?;
-            if conflicts.is_empty() {
-                return Ok(Some((self.result, self.packer.plan)));
-            }
-            self.targets.restore();
-            let Some(initial) = retry.take() else {
+        // Earlier drains must fit on Ready capacity before any new launch.
+        let (earlier, current) = pending.split_at_mut(reserved);
+        for pod in earlier {
+            tokio::task::consume_budget().await;
+            if !self.attempt(pod, domains, true).await? {
                 return Ok(None);
-            };
-            // A late domain can lower the minimum. Replay once using the number
-            // of eligible domains actually opened by each affected group.
-            for selection in pending.iter_mut().flat_map(|p| &mut p.selections) {
-                if let Some(rule) = &mut selection.rule
-                    && let Some(&count) = conflicts.get(&rule.group)
-                {
-                    rule.min_domains = rule.min_domains.max(count);
-                }
             }
-            domains.reset()?;
-            domains.count(residents.clone(), hosts).await?;
-            self.packer = Packer::new(pools);
-            self.result = initial;
         }
+        self.prepare_candidates(current, domains).await?;
+        self.place(current, &ordinary, domains).await?;
+        let pools = self.batch.pools;
+        let plan = if let Some(limit) = self.cheaper_than {
+            let pods = std::mem::take(&mut self.result.unplaced);
+            let anti = self.targets.anti_affinity;
+            self.batch
+                .pack_cheaper_checked(pods, anti, limit, |plan, moves| {
+                    domains.validate(pools, plan, Some(moves))
+                })
+                .await?
+        } else {
+            let mut plan = self.packer.plan;
+            if domains.relocating && !domains.validate(pools, &mut plan, None)? {
+                return Ok(None);
+            }
+            Some(plan)
+        };
+        Ok(plan.map(|plan| (self.result, plan)))
     }
 
     // Resident and reserved anti-affinity exclusions cannot reopen within a pass.
@@ -152,7 +116,7 @@ impl<'a> Assignment<'_, '_, 'a> {
             tokio::task::consume_budget().await;
             let item = &mut pod.item;
             for s in &pod.selections {
-                item.key.allowed.push(domains.keys[s.key].projection(s)?);
+                item.key.allowed.push(domains.allowed(s, None)?);
             }
             let reusable = item.reusable();
             if let Some(choice) = cached.get(&item.key).filter(|_| reusable) {
@@ -225,10 +189,18 @@ impl<'a> Assignment<'_, '_, 'a> {
         let item = &mut pending.item;
         let selections = &pending.selections;
         let replacement = self.cheaper_than.is_some();
+        let mut reuse = true;
         for selection in selections {
-            if !domains.keys[selection.key].filters(selection, &mut item.key.allowed)? {
-                return Ok(false);
+            let key = &domains.keys[selection.key];
+            let filter = domains.allowed(selection, selection.rule.as_ref())?;
+            let Some(mask) = &filter.mask else { continue };
+            if mask.is_empty() {
+                if key.fixed() && !filter.allow_missing {
+                    return Ok(false);
+                }
+                reuse &= key.fixed();
             }
+            item.key.allowed.push(filter);
         }
         let allowed = &item.key.allowed;
         match self
@@ -280,9 +252,6 @@ impl<'a> Assignment<'_, '_, 'a> {
             self.result.unplaced.push((item.pod, demand));
             (choice, None)
         } else {
-            let reuse = allowed.iter().all(|a| {
-                domains.keys[a.key].fixed() || a.mask.as_ref().is_none_or(|mask| !mask.is_empty())
-            });
             let eligible =
                 reuse.then_some(|i| allowed.iter().all(|a| domains.keys[a.key].permits(a, i)));
             let anti = self.targets.anti_affinity;

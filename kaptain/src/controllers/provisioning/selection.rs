@@ -68,9 +68,7 @@ impl Selection<'_> {
     }
 
     // Moving pods are counted again only after the simulation finds a destination.
-    pub(super) fn residents(
-        &self,
-    ) -> impl Iterator<Item = (&Arc<Pod>, Option<&NodeInstance>)> + Clone {
+    pub(super) fn residents(&self) -> impl Iterator<Item = (&Arc<Pod>, Option<&NodeInstance>)> {
         self.pods.iter().filter_map(|pod| {
             if completed(pod) {
                 return None;
