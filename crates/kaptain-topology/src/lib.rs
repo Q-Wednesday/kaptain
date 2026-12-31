@@ -448,8 +448,8 @@ impl Simulation<'_> {
         Ok(FirstFail::by_count(candidates, DomainMask::len))
     }
 
-    // An ineligible domain is neither an empty destination nor a source of peers.
-    fn count_in(
+    /// Matching pods including tentative placements, or None for an ineligible domain.
+    pub fn count_in(
         &self,
         group: GroupId,
         domain: DomainId,

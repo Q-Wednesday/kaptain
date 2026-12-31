@@ -32,13 +32,14 @@ use crate::scheduling::PoolView;
 // Each In list in the CRD allows up to 100 values.
 const MAX_VALUES: usize = 100;
 
-// Instance type names by (zone, capacity type), all with the same DaemonSet overhead.
-type Availability<'a> = BTreeMap<(&'a str, &'static str), BTreeSet<&'a str>>;
+// Offering IDs indexed by location and machine, all with the same DaemonSet overhead.
+type Availability<'a> = BTreeMap<(&'a str, &'static str), BTreeMap<&'a str, usize>>;
 
 pub(super) struct SpecOptions {
     requirements: Vec<Requirement>,
     overhead: Allocatable,
     planned_capacity: ResourceList,
+    projected: Vec<usize>,
 }
 
 impl PlannedNode<'_> {
@@ -46,6 +47,32 @@ impl PlannedNode<'_> {
         self.options
             .spec
             .get_or_init(|| SpecOptions::project_offerings(pool, &self.options))
+    }
+
+    pub(in crate::scheduling) fn projected_ids(&self, pool: PoolView<'_>) -> &[usize] {
+        &self.spec_options(pool).projected
+    }
+
+    // A placement preference must not consume the Spot to on-demand retry.
+    pub(in crate::scheduling) fn cheapest_domains<'p>(
+        &self,
+        pool: PoolView<'p>,
+        key: &str,
+    ) -> Option<BTreeSet<&'p str>> {
+        let best = self.options.price?;
+        let ids = self.projected_ids(pool);
+        let kind = pool.offering(*ids.first()?).1.capacity_type;
+        let mut values = BTreeSet::new();
+        for &id in ids {
+            let offer = pool.offering(id).1;
+            if offer.capacity_type != kind {
+                return None;
+            }
+            if offer.price? == best {
+                values.insert(pool.label(id, key)?);
+            }
+        }
+        (values.len() > 1).then_some(values)
     }
 
     pub(crate) fn to_spec(&self, pools: &[PoolView<'_>]) -> (NodeInstanceSpec, &ResourceList) {
@@ -59,7 +86,7 @@ impl PlannedNode<'_> {
             template_ref: pool.pool.spec.template_ref.clone(),
             cpu_normalization_baseline: None,
             requirements: options.requirements.clone(),
-            preferred_requirements: Vec::new(),
+            preferred_requirements: self.preference.iter().cloned().collect(),
             requests,
             taints: node.map(|n| n.taints.clone()).unwrap_or_default(),
             startup_taints: node.map(|n| n.startup_taints.clone()).unwrap_or_default(),
@@ -114,7 +141,7 @@ impl SpecOptions {
             available
                 .entry(key)
                 .or_default()
-                .insert(machine.name.as_str());
+                .insert(machine.name.as_str(), id);
             // For coupled choices, start with types available at the cheapest location.
             if couples_zones && key != first_key {
                 continue;
@@ -139,10 +166,19 @@ impl SpecOptions {
         };
 
         let planned_capacity = planned_capacity(pool, &types);
-        let types = types
+        let types: Vec<_> = types
             .into_iter()
             .map(|machine| machine.name.as_str())
             .collect();
+        // Keep the actual IDs for the final lists. Independent types may be
+        // unavailable in some zones even when both appear in the spec.
+        let mut projected = Vec::new();
+        for &zone in &zones {
+            for &kind in &kinds {
+                let ids = &available[&(zone, kind)];
+                projected.extend(types.iter().filter_map(|name| ids.get(name).copied()));
+            }
+        }
         let mut requirements = Self::pool_requirements(pool);
         for (key, values) in [
             (LABEL_INSTANCE_TYPE, types),
@@ -159,6 +195,7 @@ impl SpecOptions {
             requirements,
             overhead,
             planned_capacity,
+            projected,
         }
     }
 
@@ -188,7 +225,7 @@ fn independent_offerings<'a>(
     let kind = first.capacity_type.as_str();
     let mut zones = vec![first.zone.as_str()];
     for (&(zone, _), names) in available {
-        if zone != first.zone && types.iter().any(|m| names.contains(m.name.as_str())) {
+        if zone != first.zone && types.iter().any(|m| names.contains_key(m.name.as_str())) {
             zones.push(zone);
         }
     }
@@ -197,7 +234,7 @@ fn independent_offerings<'a>(
         types.retain(|m| {
             zones
                 .iter()
-                .any(|&z| available[&(z, kind)].contains(m.name.as_str()))
+                .any(|&z| available[&(z, kind)].contains_key(m.name.as_str()))
         });
     }
     (zones, vec![kind])
@@ -214,7 +251,7 @@ fn compatible_offerings<'a>(
     let supports = |az, capacity| {
         available
             .get(&(az, capacity))
-            .is_some_and(|names| types.iter().all(|m| names.contains(m.name.as_str())))
+            .is_some_and(|names| types.iter().all(|m| names.contains_key(m.name.as_str())))
     };
     let mut zones = vec![zone];
     for &(az, capacity) in available.keys() {
