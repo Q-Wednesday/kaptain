@@ -255,12 +255,9 @@ impl<'a> Packer<'a> {
         self.quotas[pool]
             .open(batch.pools[pool], &mut self.plan.nodes, &options)
             .await;
-        self.plan.nodes.push(PlannedNode {
-            pool,
-            pods: vec![pod],
-            requests,
-            options,
-        });
+        self.plan
+            .nodes
+            .push(PlannedNode::new(pool, vec![pod], requests, options));
         Ok((key, self.plan.nodes.len() - 1))
     }
 }
@@ -332,6 +329,15 @@ impl<'a> BatchMatches<'_, 'a> {
 }
 
 impl<'a> PlannedNode<'a> {
+    fn new(pool: usize, pods: Vec<&'a Pod>, requests: Requests<'a>, options: Arc<Options>) -> Self {
+        Self {
+            pool,
+            pods,
+            requests,
+            options,
+        }
+    }
+
     async fn try_add(
         &mut self,
         batch: &mut BatchMatches<'_, 'a>,

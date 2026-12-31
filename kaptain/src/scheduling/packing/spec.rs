@@ -42,13 +42,15 @@ pub(super) struct SpecOptions {
 }
 
 impl PlannedNode<'_> {
+    fn spec_options(&self, pool: PoolView<'_>) -> &SpecOptions {
+        self.options
+            .spec
+            .get_or_init(|| SpecOptions::project_offerings(pool, &self.options))
+    }
+
     pub(crate) fn to_spec(&self, pools: &[PoolView<'_>]) -> (NodeInstanceSpec, &ResourceList) {
         let pool = pools[self.pool];
-        // Replicas share the same options, but each node has its own workload sum.
-        let options = self
-            .options
-            .spec
-            .get_or_init(|| SpecOptions::new(pool, &self.options));
+        let options = self.spec_options(pool);
         let mut total = options.overhead.clone();
         self.requests.add_to(&mut total);
         let requests = resource_list(total);
@@ -67,22 +69,6 @@ impl PlannedNode<'_> {
 }
 
 impl SpecOptions {
-    fn new(pool: PoolView<'_>, options: &Options) -> Self {
-        let first = Self::cheapest_offering(pool, &options.ids);
-        let overhead = pool
-            .overhead
-            .and_then(|ds| ds.get(first))
-            .map(|(requests, _)| requests.clone())
-            .unwrap_or_default();
-
-        let (requirements, planned_capacity) = Self::project_offerings(pool, options, first);
-        Self {
-            requirements,
-            overhead,
-            planned_capacity,
-        }
-    }
-
     pub(super) fn cheapest_offering(pool: PoolView<'_>, ids: &BitSet) -> usize {
         ids.iter()
             .min_by_key(|&id| {
@@ -98,11 +84,14 @@ impl SpecOptions {
             .expect("a planned node has at least one confirmed offering")
     }
 
-    fn project_offerings(
-        pool: PoolView<'_>,
-        options: &Options,
-        first: usize,
-    ) -> (Vec<Requirement>, ResourceList) {
+    fn project_offerings(pool: PoolView<'_>, options: &Options) -> Self {
+        let first = Self::cheapest_offering(pool, &options.ids);
+        let overhead = pool
+            .overhead
+            .and_then(|ds| ds.get(first))
+            .map(|(requests, _)| requests.clone())
+            .unwrap_or_default();
+
         let (_, offer) = pool.offering(first);
         let first_key = (offer.zone.as_str(), offer.capacity_type.as_str());
         let couples_zones = options.couples_zones
@@ -166,7 +155,11 @@ impl SpecOptions {
                 values: values.into_iter().map(String::from).collect(),
             });
         }
-        (requirements, planned_capacity)
+        Self {
+            requirements,
+            overhead,
+            planned_capacity,
+        }
     }
 
     fn pool_requirements(pool: PoolView<'_>) -> Vec<Requirement> {

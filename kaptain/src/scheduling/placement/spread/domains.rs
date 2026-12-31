@@ -22,7 +22,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bit_set::BitSet;
-use k8s_openapi::api::core::v1::{Pod, PodAffinityTerm, PodSpec};
+use k8s_openapi::api::core::v1::{Pod, PodAffinityTerm, PodSpec, TopologySpreadConstraint};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_topology::{
@@ -261,32 +261,40 @@ struct GroupSpec<'a> {
     kind: GroupKind,
 }
 
+fn spread_group<'a>(
+    pod: &'a Pod,
+    spec: &'a PodSpec,
+    rule: &'a TopologySpreadConstraint,
+) -> Option<GroupSpec<'a>> {
+    let min_domains = rule.min_domains.unwrap_or(1);
+    if rule.topology_key.is_empty() || rule.max_skew < 1 || min_domains < 1 {
+        return None;
+    }
+    let keys = rule.match_label_keys.as_deref();
+    let selector = rule
+        .label_selector
+        .as_ref()
+        .map(|labels| selector(pod, labels, keys, None))
+        .transpose()
+        .ok()?;
+    Some(GroupSpec {
+        name: &rule.topology_key,
+        namespace: Cow::Borrowed(pod.metadata.namespace.as_deref()?),
+        selector: selector.map(Arc::new),
+        hint: hint(pod, rule.label_selector.as_ref(), keys),
+        scope: PodConstraints::for_spread(spec, rule)?,
+        kind: GroupKind::Spread {
+            max_skew: rule.max_skew as usize,
+            min_domains: min_domains as usize,
+        },
+    })
+}
+
 // Resolve the whole pod before registering any selectors in the shared index.
 fn resolve_groups<'a>(pod: &'a Pod, spec: &'a PodSpec) -> Option<Vec<GroupSpec<'a>>> {
     let mut groups = Vec::new();
     for rule in hard_spread(spec) {
-        let min_domains = rule.min_domains.unwrap_or(1);
-        if rule.topology_key.is_empty() || rule.max_skew < 1 || min_domains < 1 {
-            return None;
-        }
-        let keys = rule.match_label_keys.as_deref();
-        let selector = rule
-            .label_selector
-            .as_ref()
-            .map(|labels| selector(pod, labels, keys, None))
-            .transpose()
-            .ok()?;
-        groups.push(GroupSpec {
-            name: &rule.topology_key,
-            namespace: Cow::Borrowed(pod.metadata.namespace.as_deref()?),
-            selector: selector.map(Arc::new),
-            hint: hint(pod, rule.label_selector.as_ref(), keys),
-            scope: PodConstraints::for_spread(spec, rule)?,
-            kind: GroupKind::Spread {
-                max_skew: rule.max_skew as usize,
-                min_domains: min_domains as usize,
-            },
-        });
+        groups.push(spread_group(pod, spec, rule)?);
     }
 
     let terms = required_affinity(spec);
@@ -684,27 +692,37 @@ impl<'a> Domains<'a> {
             let Some(target) = hosts.get(pod, nomination) else {
                 continue;
             };
-            let host = Host::Existing(target);
-            for key in &mut self.keys {
-                if self.relocating && nomination.is_some() {
-                    // A nomination can prevent a second first replica, but cannot satisfy affinity.
-                    let pending = key.select(pod, |p| p.require_binding);
-                    key.unresolved.extend(pending.iter());
-                }
-                let value = target.label(key.name);
-                if let Some(domain) = value.as_deref().and_then(|v| key.topology.lookup(v)) {
-                    let matches = key.select(pod, |p| {
-                        (nomination.is_none() || !p.require_binding) && host.included(&p.scope)
-                    });
-                    key.topology.record(domain, &matches)?;
-                } else if matches!(target, Target::InFlight(..)) {
-                    let matches = key.select(pod, |p| p.scope.includes_all());
-                    if value.is_none() {
-                        key.unresolved.extend(matches.iter());
-                    } else {
-                        // A known, unreachable domain cannot conflict with anti-affinity.
-                        key.outside.extend(matches.iter());
-                    }
+            self.count_on(pod, target, nomination.is_some())?;
+        }
+        Ok(())
+    }
+
+    fn count_on(
+        &mut self,
+        pod: &Pod,
+        target: Target<'_>,
+        nominated: bool,
+    ) -> Result<(), SnapshotMismatch> {
+        let host = Host::Existing(target);
+        for key in &mut self.keys {
+            if self.relocating && nominated {
+                // A nomination can prevent a second first replica, but cannot satisfy affinity.
+                let pending = key.select(pod, |p| p.require_binding);
+                key.unresolved.extend(pending.iter());
+            }
+            let value = target.label(key.name);
+            if let Some(domain) = value.as_deref().and_then(|v| key.topology.lookup(v)) {
+                let matches = key.select(pod, |p| {
+                    (!nominated || !p.require_binding) && host.included(&p.scope)
+                });
+                key.topology.record(domain, &matches)?;
+            } else if matches!(target, Target::InFlight(..)) {
+                let matches = key.select(pod, |p| p.scope.includes_all());
+                if value.is_none() {
+                    key.unresolved.extend(matches.iter());
+                } else {
+                    // A known, unreachable domain cannot conflict with anti-affinity.
+                    key.outside.extend(matches.iter());
                 }
             }
         }
