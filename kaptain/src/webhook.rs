@@ -14,7 +14,7 @@
 
 //! Stateless HTTPS endpoint for Node status admission.
 
-mod cpu;
+mod cpu_normalization;
 
 use std::error::Error;
 use std::time::Duration;
@@ -81,7 +81,7 @@ async fn handle(req: Request<Incoming>) -> http::Result<Response<Full<Bytes>>> {
         return error(StatusCode::BAD_REQUEST);
     };
     // AdmissionReview encodes patch bytes as a base64 string.
-    let mut response = cpu::admit(review);
+    let mut response = cpu_normalization::admit(review);
     let patch = response.patch.take();
     let mut review = json!(response.into_review());
     if let Some(bytes) = patch {
