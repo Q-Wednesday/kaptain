@@ -50,6 +50,11 @@ pub struct AWSCommitmentSpec {
 pub struct ComputeSavingsPlan {
     #[schemars(schema_with = "positive_decimal")]
     pub hourly_commitment: String,
+    /// Maximum excess over hourlyCommitment, in percent at plan rates, when
+    /// preferring a node. Zero requires full coverage. Omit for no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<i32>", range(min = 0, max = 100))]
+    pub max_overage_percent: Option<u8>,
     /// Original purchase term used for pricing, not remaining validity.
     pub term: SavingsPlanTerm,
     pub payment_option: PaymentOption,
@@ -65,6 +70,11 @@ pub struct EC2InstanceSavingsPlan {
     pub instance_family: String,
     #[schemars(schema_with = "positive_decimal")]
     pub hourly_commitment: String,
+    /// Maximum excess over hourlyCommitment, in percent at plan rates, when
+    /// preferring a node. Zero requires full coverage. Omit for no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<i32>", range(min = 0, max = 100))]
+    pub max_overage_percent: Option<u8>,
     pub term: SavingsPlanTerm,
     pub payment_option: PaymentOption,
 }

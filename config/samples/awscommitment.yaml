@@ -7,6 +7,8 @@ spec:
   expiresAt: "2027-12-09T00:00:00+08:00"
   computeSavingsPlan:
     hourlyCommitment: "5"
+    # Allow up to 110% of the hourly commitment at plan rates when selecting a node.
+    maxOveragePercent: 10
     term: 1y
     paymentOption: NoUpfront
 ---
@@ -20,6 +22,8 @@ spec:
     region: us-east-1
     instanceFamily: m7i
     hourlyCommitment: "5"
+    # Require full coverage to prefer a node. Omit this field for no limit.
+    maxOveragePercent: 0
     term: 1y
     paymentOption: NoUpfront
 ---

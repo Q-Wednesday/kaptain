@@ -281,6 +281,26 @@ fn commitments_require_one_nonnull_variant_and_positive_amounts() {
 }
 
 #[test]
+fn only_savings_plans_allow_an_optional_overage_percentage() {
+    let definition = schema(&AWSCommitment::crd());
+    let spec = &definition["properties"]["spec"]["properties"];
+    let key = "maxOveragePercent";
+    assert!(spec.get(key).is_none());
+    assert!(spec["reservedInstance"]["properties"].get(key).is_none());
+    for plan in ["computeSavingsPlan", "ec2InstanceSavingsPlan"] {
+        let validator = jsonschema::validator_for(&spec[plan]["properties"][key]).unwrap();
+        let required = spec[plan]["required"].as_array().unwrap();
+        assert!(!required.contains(&json!(key)));
+        for value in [json!(0), json!(100)] {
+            assert!(validator.is_valid(&value), "{plan}: {value}");
+        }
+        for value in [json!(-1), json!(101), json!(1.5)] {
+            assert!(!validator.is_valid(&value), "{plan}: {value}");
+        }
+    }
+}
+
+#[test]
 fn reserved_instance_zone_and_count_follow_scope() {
     let crd = AWSCommitment::crd();
     let original = sample::<AWSCommitment>(COMMITMENTS.split("\n---\n").last().unwrap());
