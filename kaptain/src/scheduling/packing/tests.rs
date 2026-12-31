@@ -118,12 +118,8 @@ impl InstanceType {
 
 impl<'a> PlannedNode<'a> {
     pub(crate) fn single_pod(pool: PoolView<'_>, pod: &'a Pod) -> Self {
-        Self {
-            pool: 0,
-            pods: vec![pod],
-            requests: demand(pod).1.requests,
-            options: Arc::new(Options::new(pool, [0].into_iter().collect(), false)),
-        }
+        let options = Options::new(pool, [0].into_iter().collect(), false);
+        Self::new(0, vec![pod], demand(pod).1.requests, Arc::new(options))
     }
 }
 

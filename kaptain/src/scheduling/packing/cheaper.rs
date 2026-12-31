@@ -335,12 +335,12 @@ async fn finalize<'a>(
             })?;
             // Spot prices vary by zone; zone-coupled projection keeps every combination within budget.
             let options = Arc::new(Options::new(pools[best.pool], best.ids.clone(), true));
-            vec![PlannedNode {
-                pool: best.pool,
-                pods: grouped.remove(0),
-                requests: single.state.requests.clone(),
+            vec![PlannedNode::new(
+                best.pool,
+                grouped.remove(0),
+                single.state.requests.clone(),
                 options,
-            }]
+            )]
         }
         [first, second] => {
             let second_pods = grouped.pop()?;
@@ -410,18 +410,8 @@ async fn finalize_pair<'a>(
             continue;
         }
         return Some(vec![
-            PlannedNode {
-                pool: c0.pool,
-                pods: first.1,
-                requests: first.0.requests.clone(),
-                options: opt0,
-            },
-            PlannedNode {
-                pool: c1.pool,
-                pods: second.1,
-                requests: second.0.requests.clone(),
-                options: opt1,
-            },
+            PlannedNode::new(c0.pool, first.1, first.0.requests.clone(), opt0),
+            PlannedNode::new(c1.pool, second.1, second.0.requests.clone(), opt1),
         ]);
     }
     None
@@ -451,19 +441,19 @@ async fn reserve_same_pool<'a>(
     let fit0 = quota.fit(pool, &opt0)?;
     let mut nodes = Vec::with_capacity(2);
     quota.open(pool, &mut nodes, &fit0).await;
-    nodes.push(PlannedNode {
-        pool: pool_idx,
-        pods: first.1.clone(),
-        requests: first.0.requests.clone(),
-        options: fit0,
-    });
+    nodes.push(PlannedNode::new(
+        pool_idx,
+        first.1.clone(),
+        first.0.requests.clone(),
+        fit0,
+    ));
     let fit1 = quota.fit(pool, &opt1)?;
     quota.open(pool, &mut nodes, &fit1).await;
-    nodes.push(PlannedNode {
-        pool: pool_idx,
-        pods: second.1.clone(),
-        requests: second.0.requests.clone(),
-        options: fit1,
-    });
+    nodes.push(PlannedNode::new(
+        pool_idx,
+        second.1.clone(),
+        second.0.requests.clone(),
+        fit1,
+    ));
     Some(nodes)
 }
