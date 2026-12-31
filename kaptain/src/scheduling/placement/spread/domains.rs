@@ -48,12 +48,15 @@ use crate::scheduling::{
 struct Predicate<'a> {
     selector: Option<Selector>,
     scope: Arc<PodConstraints<'a>>,
+    // Relocation cannot rely on an unbound peer, even when its nomination pins a zone.
+    require_binding: bool,
 }
 
 impl Hash for Predicate<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.selector.as_ref().map(Selector::to_string).hash(state);
         self.scope.hash(state);
+        self.require_binding.hash(state);
     }
 }
 
@@ -112,7 +115,7 @@ pub(super) struct Dimension<'a> {
     topology: Topology<Predicate<'a>>,
     // A selector and its rule owners must avoid one another in either placement order.
     owners: HashMap<GroupId, GroupId>,
-    // Selected nominations whose provider has not pinned a domain yet.
+    // Nominations that cannot establish a matching domain.
     unresolved: HashSet<GroupId>,
     // Nominations outside the candidate set still prevent a second first replica.
     outside: HashSet<GroupId>,
@@ -205,11 +208,7 @@ impl<'a> Dimension<'a> {
         self.topology.mask(eligible)
     }
 
-    fn select(
-        &self,
-        pod: &Pod,
-        mut include: impl FnMut(&Arc<PodConstraints<'a>>) -> bool,
-    ) -> Matches {
+    fn select(&self, pod: &Pod, mut include: impl FnMut(&Predicate<'a>) -> bool) -> Matches {
         self.topology.matching(
             pod.metadata.namespace.as_deref().unwrap_or_default(),
             pod.labels(),
@@ -217,7 +216,7 @@ impl<'a> Dimension<'a> {
                 key.selector
                     .as_ref()
                     .is_some_and(|s| s.matches(pod.labels()))
-                    && include(&key.scope)
+                    && include(key)
             },
         )
     }
@@ -259,7 +258,7 @@ struct GroupSpec<'a> {
 fn resolve_groups<'a>(
     pod: &'a Pod,
     spec: &'a PodSpec,
-    relocating: bool,
+    repacking: bool,
 ) -> Option<Vec<GroupSpec<'a>>> {
     let mut groups = Vec::new();
     for rule in hard_spread(spec) {
@@ -308,8 +307,8 @@ fn resolve_groups<'a>(
     };
     match required_affinity(spec) {
         [] => {}
-        [term] if !relocating => add_affinity(term, GroupKind::Affinity)?,
-        // Multiple terms must match the same peer. Relocation needs final-plan checks.
+        [term] if !repacking => add_affinity(term, GroupKind::Affinity)?,
+        // Multiple terms must match the same peer. Cheaper can change the final hosts.
         _ => return None,
     }
     for term in required_anti_affinity(spec) {
@@ -406,8 +405,9 @@ impl<'a> Domains<'a> {
         spec: &'a PodSpec,
         hosts: impl Iterator<Item = Host<'h>> + Clone,
         sources: &[&str],
+        repacking: bool,
     ) -> Result<Option<Rules>, SnapshotMismatch> {
-        let Some(groups) = resolve_groups(pod, spec, self.relocating) else {
+        let Some(groups) = resolve_groups(pod, spec, repacking) else {
             return Ok(None);
         };
         let mut rules = Rules::default();
@@ -467,6 +467,7 @@ impl<'a> Domains<'a> {
         let predicate = Predicate {
             selector: spec.selector,
             scope: Arc::clone(&scope),
+            require_binding: self.relocating && matches!(spec.kind, GroupKind::Affinity),
         };
         let group = key
             .topology
@@ -527,9 +528,9 @@ impl<'a> Domains<'a> {
                 .iter()
                 .find_map(|&(i, rule)| (i == key).then_some(rule));
             let mut scopes = Vec::new();
-            let mut matches = dimension.select(pod, |scope| {
-                if dimension.fixed() && !scope.includes_all() {
-                    scopes.push(Arc::clone(scope));
+            let mut matches = dimension.select(pod, |predicate| {
+                if dimension.fixed() && !predicate.scope.includes_all() {
+                    scopes.push(Arc::clone(&predicate.scope));
                 }
                 true
             });
@@ -578,7 +579,7 @@ impl<'a> Domains<'a> {
             let matches = if selection.scopes.iter().all(|scope| host.included(scope)) {
                 &selection.matches
             } else {
-                filtered = key.select(pod, |scope| host.included(scope));
+                filtered = key.select(pod, |predicate| host.included(&predicate.scope));
                 for group in &selection.avoid {
                     if let Some(&owners) = key.owners.get(group) {
                         filtered.insert(owners)?;
@@ -611,12 +612,19 @@ impl<'a> Domains<'a> {
             };
             let host = Host::Existing(target);
             for key in &mut self.keys {
+                if self.relocating && nomination.is_some() {
+                    // A nomination can prevent a second first replica, but cannot satisfy affinity.
+                    let pending = key.select(pod, |p| p.require_binding);
+                    key.unresolved.extend(pending.iter());
+                }
                 let value = target.label(key.name);
                 if let Some(domain) = value.as_deref().and_then(|v| key.topology.lookup(v)) {
-                    let matches = key.select(pod, |scope| host.included(scope));
+                    let matches = key.select(pod, |p| {
+                        (nomination.is_none() || !p.require_binding) && host.included(&p.scope)
+                    });
                     key.topology.record(domain, &matches)?;
                 } else if matches!(target, Target::InFlight(..)) {
-                    let matches = key.select(pod, |scope| scope.includes_all());
+                    let matches = key.select(pod, |p| p.scope.includes_all());
                     if value.is_none() {
                         key.unresolved.extend(matches.iter());
                     } else {
