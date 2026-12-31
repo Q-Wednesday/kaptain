@@ -18,11 +18,9 @@ use serde_json::json;
 use super::*;
 
 #[test]
-fn matches_used_capacity_and_keeps_the_original_hourly_rate() {
-    let mut prices: Prices = serde_json::from_value(json!({
-        "m1.small": {"onDemand": 0.044}
-    }))
-    .unwrap();
+fn savings_plan_rates_match_regional_usage_and_preserve_hourly_precision() {
+    let mut prices = SavingsPlanPrices::new();
+    let region = "us-west-2";
     let mut rate = SavingsPlanOfferingRate::builder()
         .savings_plan_offering(
             ParentSavingsPlanOffering::builder()
@@ -38,34 +36,32 @@ fn matches_used_capacity_and_keeps_the_original_hourly_rate() {
                 .value("m1.small")
                 .build(),
         )
+        .properties(
+            SavingsPlanOfferingRateProperty::builder()
+                .name("region")
+                .value(region)
+                .build(),
+        )
         .unit(SavingsPlanRateUnit::Hours)
-        .rate("0.019")
+        .rate("0.0192345")
         .usage_type("BoxUsage")
         .build();
-    add_rate(&mut prices, &rate).unwrap();
+    add_rate(&mut prices, &rate, "us-east-1", |_| true).unwrap();
+    assert!(prices.is_empty());
+    add_rate(&mut prices, &rate, region, |_| true).unwrap();
     assert_eq!(
         json!(prices)["m1.small"],
-        json!({"onDemand": 0.044, "computeSavingsPlan": {"3y": {"PartialUpfront": 0.019}}})
+        json!({"computeSavingsPlan": {"3y": {"PartialUpfront": 0.0192345}}})
     );
 
     rate.rate = Some("0.022".into());
     for usage in ["UnusedBox", "DedicatedUsage"] {
         rate.usage_type = Some(usage.into());
-        add_rate(&mut prices, &rate).unwrap();
+        add_rate(&mut prices, &rate, region, |_| true).unwrap();
     }
     rate.usage_type = Some("BoxUsage".into());
-    assert!(add_rate(&mut prices, &rate).is_err());
-}
-
-#[test]
-fn counts_each_instance_type_with_any_plan_once() {
-    let plan = json!({"1y": {"NoUpfront": 0.12}});
-    let prices = serde_json::from_value(json!({
-        "none": {"onDemand": 0.2},
-        "compute": {"onDemand": 0.2, "computeSavingsPlan": plan},
-        "ec2": {"onDemand": 0.2, "ec2InstanceSavingsPlan": plan},
-        "both": {"onDemand": 0.2, "computeSavingsPlan": plan, "ec2InstanceSavingsPlan": plan}
-    }))
-    .unwrap();
-    assert_eq!(covered_instance_types(&prices), 3);
+    // The generator skips conflicts for types outside its On-Demand snapshot.
+    add_rate(&mut prices, &rate, region, |name| name != "m1.small").unwrap();
+    let error = add_rate(&mut prices, &rate, region, |_| true).unwrap_err();
+    assert!(error.to_string().contains("conflicting rates for m1.small"));
 }

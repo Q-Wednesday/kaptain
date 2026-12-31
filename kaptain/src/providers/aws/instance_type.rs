@@ -32,6 +32,7 @@ use aws_sdk_ec2::types::{
     ArchitectureType, Filter, InstanceTypeInfo, InstanceTypeOffering, LocationType, UsageClassType,
     VirtualizationType,
 };
+use kaptain_pricing::aws::{SavingsPlanError, SavingsPlanPrices};
 use thiserror::Error;
 
 pub(crate) use resolver::ResolvedTemplate;
@@ -56,8 +57,19 @@ pub(super) enum DiscoveryError {
     Offerings(#[source] Box<SdkError<DescribeInstanceTypeOfferingsError>>),
     #[error("failed to describe EC2 Spot price history: {}", sdk_error_message(.0.as_ref()))]
     SpotPrices(#[source] Box<SdkError<DescribeSpotPriceHistoryError>>),
+    #[error("{}", savings_plan_error_message(.0))]
+    SavingsPlans(#[from] SavingsPlanError),
     #[error("{0}")]
     InvalidResponse(&'static str),
+}
+
+fn savings_plan_error_message(error: &SavingsPlanError) -> String {
+    match error {
+        SavingsPlanError::Request(source) => {
+            format!("{error}: {}", sdk_error_message(source.as_ref()))
+        }
+        SavingsPlanError::InvalidResponse(_) => error.to_string(),
+    }
 }
 
 type InstanceTypes = BTreeMap<String, InstanceSpec>;
@@ -71,6 +83,7 @@ pub(crate) struct InstanceTypeCatalog {
     cpu_baseline: Option<f64>,
     types: Arc<InstanceTypes>,
     spot: Arc<pricing::SpotPrices>,
+    savings_plans: Arc<SavingsPlanPrices>,
     unavailable: UnavailableOfferings,
     pub(super) subnets: SubnetAvailability,
 }
@@ -144,11 +157,14 @@ impl AWSProvider {
         mut zones: Zones,
         started: Instant,
     ) -> Result<(), DiscoveryError> {
-        let prices =
-            pricing::regional_prices(pricing::SNAPSHOT, self.region()).unwrap_or_else(|error| {
-                tracing::warn!(region = self.region(), %error, "Failed to load bundled EC2 prices");
-                Default::default()
-            });
+        let prices = pricing::regional_prices::<pricing::OnDemandPrices>(
+            pricing::SNAPSHOT,
+            self.region(),
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(region = self.region(), %error, "Failed to load bundled EC2 prices");
+            Default::default()
+        });
         let mut type_zones = 0;
         let mut offerings = 0;
         let mut unknown_usage = 0;
@@ -276,6 +292,7 @@ impl InstanceTypeCatalog {
             cpu_baseline: None,
             types: Arc::default(),
             spot: Arc::default(),
+            savings_plans: Arc::new(pricing::bundled_savings_plans(region)),
             unavailable: UnavailableOfferings::default(),
             subnets: SubnetAvailability::default(),
         }

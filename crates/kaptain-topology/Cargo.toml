@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 bit-set = "0.8"
-thiserror = "2.0"
+thiserror.workspace = true
 
 [lints]
 workspace = true

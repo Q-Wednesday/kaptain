@@ -29,12 +29,13 @@ use crate::providers::NodeTemplate;
 use crate::providers::catalog::InstanceCatalog;
 use crate::runtime::{Manager, RETRY_INTERVAL};
 
-const INSTANCE_TYPE_INTERVAL: Duration = Duration::from_hours(12);
+const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_hours(12);
 
 impl AWSProvider {
     pub(crate) fn register_catalog(self: Arc<Self>, manager: &mut Manager) {
         manager.add(run(self.clone(), Self::refresh_instance_types));
-        manager.add(run(self, Self::refresh_spot_prices));
+        manager.add(run(self.clone(), Self::refresh_spot_prices));
+        manager.add(run(self, Self::refresh_savings_plans));
     }
 }
 
@@ -106,11 +107,10 @@ async fn run(
 ) {
     loop {
         let delay = if let Err(error) = refresh(&provider).await {
-            let types_cached = provider.instance_types().await.is_some();
-            tracing::warn!(region = provider.region(), %error, types_cached, "EC2 catalog refresh failed");
+            tracing::warn!(region = provider.region(), %error, "EC2 catalog refresh failed");
             RETRY_INTERVAL
         } else {
-            INSTANCE_TYPE_INTERVAL
+            CATALOG_REFRESH_INTERVAL
         };
         sleep(delay).await;
     }

@@ -336,14 +336,39 @@ fn skips_unrelated_price_tables_and_preserves_usd_units() {
             "large": {"onDemand": 0.2}
         }
     }"#;
-    let prices = pricing::regional_prices(data, "here").unwrap();
+    let prices = pricing::regional_prices::<pricing::OnDemandPrices>(data, "here").unwrap();
     assert_eq!(prices.len(), 2);
     assert_eq!(
         pricing::hourly_price(prices["tiny"].on_demand),
         Some(HourlyPrice(12_345))
     );
     assert_eq!(prices["large"].on_demand, 0.2);
-    assert!(pricing::regional_prices(data, "absent").unwrap().is_empty());
+    assert!(
+        pricing::regional_prices::<pricing::OnDemandPrices>(data, "absent")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn savings_plan_refresh_keeps_regional_snapshot_on_failure() {
+    let provider = provider();
+    let bundled = provider.instance_types.read().await.savings_plans.clone();
+    assert!(!bundled.is_empty());
+    assert!(pricing::bundled_savings_plans("absent").is_empty());
+
+    // The test SDK config has no credentials, so the request fails before dispatch.
+    let error = provider.refresh_savings_plans().await.unwrap_err();
+    let DiscoveryError::SavingsPlans(SavingsPlanError::Request(source)) = &error else {
+        panic!("expected a Savings Plans request failure, got {error}");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains(&sdk_error_message(source.as_ref()))
+    );
+    let catalog = provider.instance_types.read().await;
+    assert!(Arc::ptr_eq(&bundled, &catalog.savings_plans));
 }
 
 #[test]

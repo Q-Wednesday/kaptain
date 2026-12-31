@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::{Filter, ResourceType, Tag, TagSpecification};
+use kaptain_pricing::aws::SavingsPlansClient;
 use thiserror::Error;
 use tokio::sync::RwLock;
 
@@ -150,6 +151,7 @@ pub struct AWSProvider {
     instance_types: RwLock<InstanceTypeCatalog>,
     launch_templates: LaunchTemplates,
     ec2: aws_sdk_ec2::Client,
+    savings_plans: SavingsPlansClient,
     ssm: aws_sdk_ssm::Client,
     iam: aws_sdk_iam::Client,
 }
@@ -176,6 +178,7 @@ impl AWSProvider {
             instance_types: RwLock::new(InstanceTypeCatalog::new(region.as_ref())),
             launch_templates: LaunchTemplates::new(config),
             ec2: aws_sdk_ec2::Client::new(config),
+            savings_plans: SavingsPlansClient::new(config),
             ssm: aws_sdk_ssm::Client::new(config),
             iam: aws_sdk_iam::Client::new(config),
         })
