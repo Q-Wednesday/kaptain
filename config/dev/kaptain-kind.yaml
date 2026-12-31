@@ -198,11 +198,49 @@ spec:
       tolerations:
         - operator: Exists
       containers:
-        - name: kaptain-node-agent
+        - name: spot-interruption
           image: rko://crates/kaptain-node-agent
           imagePullPolicy: Never
           args:
-            - --config=/etc/kaptain/config.yaml
+            - --component=spot-interruption
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: AWS_EC2_METADATA_SERVICE_ENDPOINT
+              value: http://kaptain-dev-imds.kaptain-system.svc:1338
+            - name: RUST_LOG
+              value: kaptain_node_agent=debug
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kaptain
+              readOnly: true
+        - name: cpu-normalization
+          image: rko://crates/kaptain-node-agent
+          imagePullPolicy: Never
+          args:
+            - --component=cpu-normalization
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
           env:
             - name: NODE_NAME
               valueFrom:
@@ -216,10 +254,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
-            - name: AWS_EC2_METADATA_SERVICE_ENDPOINT
-              value: http://kaptain-dev-imds.kaptain-system.svc:1338
-            - name: RUST_LOG
-              value: kaptain_node_agent=debug
           resources:
             requests:
               cpu: 5m
@@ -240,4 +274,4 @@ spec:
         - name: nri
           hostPath:
             path: /var/run/nri
-            type: Directory
+            type: DirectoryOrCreate

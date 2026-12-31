@@ -42,7 +42,12 @@ const UPDATE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     init_logging();
-    let config = Config::load(args.config)?;
+    let config = Config::load(args.config, args.component)?;
+    if config.cloud_provider.is_none() && config.cpu_normalization_baseline.is_none() {
+        tracing::info!("CPU normalization is disabled; waiting for shutdown");
+        shutdown_signal().await;
+        return Ok(());
+    }
     let node_name = std::env::var(NODE_NAME_ENV)
         .ok()
         .filter(|value| !value.is_empty())
@@ -51,6 +56,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         node = %node_name,
+        component = ?args.component,
         cloud_provider = ?config.cloud_provider,
         "Starting kaptain-node-agent"
     );
@@ -72,19 +78,20 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         biased;
         () = shutdown_signal() => {}
         () = run_provider(&nodes, &node_name, config.cloud_provider) => {}
-        () = cpu, if config.normalize_cpu() => {}
+        () = cpu, if config.cpu_normalization_baseline.is_some() => {}
     }
 
     tracing::info!("Shutting down kaptain-node-agent");
     Ok(())
 }
 
-async fn run_provider(nodes: &Api<Node>, node_name: &str, cloud_provider: CloudProvider) {
+async fn run_provider(nodes: &Api<Node>, node_name: &str, cloud_provider: Option<CloudProvider>) {
     match cloud_provider {
-        CloudProvider::AWS => {
+        Some(CloudProvider::AWS) => {
             let mut provider = AWSProvider::load();
             watch_and_annotate(nodes, node_name, &mut provider, UPDATE_RETRY_INTERVAL).await;
         }
+        None => {}
     }
     // Stay idle until the node or pod terminates to avoid unnecessary restarts.
     std::future::pending::<()>().await;
