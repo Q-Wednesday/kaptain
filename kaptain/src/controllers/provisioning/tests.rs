@@ -872,6 +872,7 @@ async fn relocation_follows_the_peers_new_zone_and_rechecks_ready_capacity() {
     let source = priced_source();
     let mut web = job();
     web.labels_mut().insert("app".into(), "web".into());
+    web.labels_mut().insert("team".into(), "blue".into());
     let spec = web.spec.as_mut().unwrap();
     spec.node_name = Some("source".into());
     spec.node_selector = Some([(LABEL_ZONE.into(), "us-east-1a".into())].into());
@@ -885,6 +886,8 @@ podAffinity:
   requiredDuringSchedulingIgnoredDuringExecution:
     - topologyKey: topology.kubernetes.io/zone
       labelSelector: {matchLabels: {app: web}}
+    - topologyKey: topology.kubernetes.io/zone
+      labelSelector: {matchLabels: {team: blue}}
 "#,
         )
         .unwrap(),
@@ -898,8 +901,18 @@ podAffinity:
     old.spec.as_mut().unwrap().provider_id = Some("test://source".into());
     Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([old, ready.clone()]);
 
-    // The old zone has room for API, but its only Web peer is moving away.
     let sources = [(&source, "source")];
+    // A partial match in the replacement batch cannot borrow the old binding.
+    let mut partial = pods.clone();
+    partial[1].labels_mut().remove("team");
+    for plan in [
+        scheduler.simulate(&["source"], partial.clone()).await,
+        scheduler.simulate_cheaper(&sources, partial).await,
+    ] {
+        assert!(plan.is_none());
+    }
+
+    // The old zone has room for API, but its only Web peer is moving away.
     for plan in [
         scheduler.simulate(&["source"], pods.clone()).await,
         scheduler.simulate_cheaper(&sources, pods.clone()).await,
@@ -916,10 +929,12 @@ podAffinity:
         .labels_mut()
         .insert(LABEL_ZONE.into(), "us-east-1a".into());
     Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([ready]);
-    let plan = scheduler.simulate(&["source"], pods.clone()).await.unwrap();
-    assert!(plan.is_empty());
-    let plan = scheduler.simulate_cheaper(&sources, pods).await.unwrap();
-    assert!(plan.is_empty());
+    for plan in [
+        scheduler.simulate(&["source"], pods.clone()).await,
+        scheduler.simulate_cheaper(&sources, pods).await,
+    ] {
+        assert!(plan.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

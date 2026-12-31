@@ -17,7 +17,7 @@
 mod plans;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ use k8s_openapi::api::core::v1::{Pod, PodAffinityTerm, PodSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kaptain_api::core::v1alpha1::NodeInstance;
 use kaptain_topology::{
-    Constraint, DomainId, DomainMask, GroupId, Matches, SnapshotMismatch, Topology,
+    ALL_NAMESPACES, Constraint, DomainId, DomainMask, GroupId, Matches, SnapshotMismatch, Topology,
 };
 use kube::ResourceExt;
 use kube::core::{Selector, SelectorExt};
@@ -46,7 +46,7 @@ use crate::scheduling::{
 
 #[derive(PartialEq, Eq)]
 struct Predicate<'a> {
-    selector: Option<Selector>,
+    selector: Option<Arc<Selector>>,
     scope: Arc<PodConstraints<'a>>,
     // Relocation cannot rely on an unbound peer, even when its nomination pins a zone.
     require_binding: bool,
@@ -54,7 +54,10 @@ struct Predicate<'a> {
 
 impl Hash for Predicate<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.selector.as_ref().map(Selector::to_string).hash(state);
+        self.selector
+            .as_deref()
+            .map(Selector::to_string)
+            .hash(state);
         self.scope.hash(state);
         self.require_binding.hash(state);
     }
@@ -138,7 +141,7 @@ struct DynamicDomains {
 #[derive(Default)]
 pub(super) struct Rules {
     spread: Vec<(usize, Constraint)>,
-    affinity: Option<(usize, Vec<GroupId>)>,
+    affinity: Vec<(usize, GroupId)>,
     anti: Vec<(usize, GroupId)>,
 }
 
@@ -252,7 +255,7 @@ enum GroupKind {
 struct GroupSpec<'a> {
     name: &'a str,
     namespace: Cow<'a, str>,
-    selector: Option<Selector>,
+    selector: Option<Arc<Selector>>,
     hint: Option<(&'a str, &'a str)>,
     scope: PodConstraints<'a>,
     kind: GroupKind,
@@ -276,7 +279,7 @@ fn resolve_groups<'a>(pod: &'a Pod, spec: &'a PodSpec) -> Option<Vec<GroupSpec<'
         groups.push(GroupSpec {
             name: &rule.topology_key,
             namespace: Cow::Borrowed(pod.metadata.namespace.as_deref()?),
-            selector,
+            selector: selector.map(Arc::new),
             hint: hint(pod, rule.label_selector.as_ref(), keys),
             scope: PodConstraints::for_spread(spec, rule)?,
             kind: GroupKind::Spread {
@@ -286,38 +289,69 @@ fn resolve_groups<'a>(pod: &'a Pod, spec: &'a PodSpec) -> Option<Vec<GroupSpec<'
         });
     }
 
-    let mut add_affinity = |term: &'a PodAffinityTerm, kind| {
-        let labels = term.label_selector.as_ref()?;
-        if term.topology_key.is_empty() {
-            return None;
-        }
-        let (selector, namespaces) = Rule::new(pod, term, labels).resolve()?;
-        let hint = hint(pod, Some(labels), term.match_label_keys.as_deref());
-        for namespace in namespaces {
-            groups.push(GroupSpec {
-                name: &term.topology_key,
-                namespace: Cow::Owned(namespace),
-                selector: Some(selector.clone()),
-                hint,
-                scope: PodConstraints::for_pod_affinity(),
-                kind,
-            });
-        }
-        Some(())
-    };
-    match required_affinity(spec) {
-        [] => {}
-        [term] => add_affinity(term, GroupKind::Affinity)?,
-        // Multiple terms must match the same peer.
-        _ => return None,
+    let terms = required_affinity(spec);
+    if !terms.is_empty() {
+        add_affinity(&mut groups, pod, terms, GroupKind::Affinity)?;
     }
     for term in required_anti_affinity(spec) {
         // A null selector matches nothing, so it excludes no peers.
         if term.label_selector.is_some() {
-            add_affinity(term, GroupKind::AntiAffinity)?;
+            add_affinity(
+                &mut groups,
+                pod,
+                std::slice::from_ref(term),
+                GroupKind::AntiAffinity,
+            )?;
         }
     }
     Some(groups)
+}
+
+// One peer must match all positive terms. Each anti-affinity term is independent.
+fn add_affinity<'a>(
+    groups: &mut Vec<GroupSpec<'a>>,
+    pod: &'a Pod,
+    terms: &'a [PodAffinityTerm],
+    kind: GroupKind,
+) -> Option<()> {
+    let mut keys = BTreeSet::new();
+    let mut index_hint = None;
+    let mut selector = Selector::default();
+    let mut namespaces = Vec::new();
+    for term in terms {
+        if term.topology_key.is_empty() {
+            return None;
+        }
+        keys.insert(term.topology_key.as_str());
+        let labels = term.label_selector.as_ref()?;
+        index_hint =
+            index_hint.or_else(|| hint(pod, Some(labels), term.match_label_keys.as_deref()));
+        let (part, mut scope) = Rule::new(pod, term, labels).resolve()?;
+        selector.extend(part);
+        if namespaces.is_empty() || namespaces == [ALL_NAMESPACES] {
+            namespaces = scope;
+        } else if scope != [ALL_NAMESPACES] {
+            scope.sort_unstable();
+            namespaces.retain(|ns| scope.binary_search(ns).is_ok());
+            if namespaces.is_empty() {
+                return None;
+            }
+        }
+    }
+    let selector = Arc::new(selector);
+    for name in keys {
+        for namespace in &namespaces {
+            groups.push(GroupSpec {
+                name,
+                namespace: Cow::Owned(namespace.clone()),
+                selector: Some(Arc::clone(&selector)),
+                hint: index_hint,
+                scope: PodConstraints::for_pod_affinity(),
+                kind,
+            });
+        }
+    }
+    Some(())
 }
 
 impl<'a> Domains<'a> {
@@ -344,8 +378,34 @@ impl<'a> Domains<'a> {
 
     pub(super) fn allowed(
         &self,
-        selection: &mut Selection<'_>,
-    ) -> Result<Allowed, SnapshotMismatch> {
+        selections: &mut [Selection<'_>],
+        filters: &mut Vec<Allowed>,
+    ) -> Result<bool, SnapshotMismatch> {
+        let mut first_replica = None;
+        for selection in selections {
+            let filter = self.allowed_for_key(selection)?;
+            // Self-affinity can bootstrap only when every required key has no peer.
+            if !selection.require.is_empty() {
+                if first_replica.is_some_and(|first| first != selection.first_replica) {
+                    return Ok(false);
+                }
+                first_replica = Some(selection.first_replica);
+            }
+            if filter.mask.is_none() && filter.allow_missing {
+                continue;
+            }
+            if filter.mask.as_ref().is_some_and(DomainMask::is_empty)
+                && (!filter.allow_new_host
+                    || (self.keys[selection.key].fixed() && !filter.allow_missing))
+            {
+                return Ok(false);
+            }
+            filters.push(filter);
+        }
+        Ok(true)
+    }
+
+    fn allowed_for_key(&self, selection: &mut Selection<'_>) -> Result<Allowed, SnapshotMismatch> {
         let key = &self.keys[selection.key];
         let mut filter = self.projection(selection)?;
         let require = &selection.require;
@@ -437,8 +497,7 @@ impl<'a> Domains<'a> {
                 }
                 GroupKind::Affinity => {
                     self.fixed_affinity |= self.keys[key].fixed();
-                    let (_, peers) = rules.affinity.get_or_insert_with(|| (key, Vec::new()));
-                    peers.push(group);
+                    rules.affinity.push((key, group));
                 }
                 GroupKind::AntiAffinity => rules.anti.push((key, group)),
             }
@@ -526,7 +585,7 @@ impl<'a> Domains<'a> {
     pub(super) fn selections(
         &self,
         pod: &Pod,
-        mut rules: Rules,
+        rules: Rules,
     ) -> Result<Vec<Selection<'a>>, SnapshotMismatch> {
         let mut selections = Vec::new();
         for (key, dimension) in self.keys.iter().enumerate() {
@@ -542,11 +601,11 @@ impl<'a> Domains<'a> {
                 }
                 true
             });
-            let require = rules
+            let require: Vec<_> = rules
                 .affinity
-                .take_if(|(i, _)| *i == key)
-                .map(|(_, peers)| peers)
-                .unwrap_or_default();
+                .iter()
+                .filter_map(|&(i, group)| (i == key).then_some(group))
+                .collect();
             let mut avoid: Vec<_> = matches
                 .iter()
                 .filter_map(|id| dimension.owners.get(&id).copied())

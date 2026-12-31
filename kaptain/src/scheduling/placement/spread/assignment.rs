@@ -190,18 +190,8 @@ impl<'a> Assignment<'_, '_, 'a> {
         let pod = item.pod;
         let selections = &mut pending.selections;
         let replacement = self.cheaper_than.is_some();
-        for selection in selections.iter_mut() {
-            let key = &domains.keys[selection.key];
-            let filter = domains.allowed(selection)?;
-            if filter.mask.is_none() && filter.allow_missing {
-                continue;
-            }
-            if filter.mask.as_ref().is_some_and(|m| m.is_empty())
-                && (!filter.allow_new_host || (key.fixed() && !filter.allow_missing))
-            {
-                return Ok(false);
-            }
-            item.key.allowed.push(filter);
+        if !domains.allowed(selections, &mut item.key.allowed)? {
+            return Ok(false);
         }
         let allowed = &item.key.allowed;
         match self

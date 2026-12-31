@@ -15,22 +15,49 @@
 use super::*;
 use crate::model::resources::RESOURCE_CPU;
 
-fn affinity_pod(app: &str, peer: &str, topology: &str, extra: &str) -> Pod {
+const TWO_NODES: PoolBudget = PoolBudget {
+    nodes: 2,
+    cores: 2,
+    memory_mib: 2048,
+};
+
+fn with_affinity(app: &str, terms: &str) -> Pod {
     let mut pod = web_pod(app);
     pod.labels_mut().insert("app".into(), app.into());
-    pod.spec.as_mut().unwrap().affinity = Some(
-        serde_saphyr::from_str(&format!(
-            r#"
-podAffinity:
-  requiredDuringSchedulingIgnoredDuringExecution:
-    - topologyKey: {topology}
-      labelSelector: {{matchLabels: {{app: {peer}}}}}
-      {extra}
-"#
-        ))
-        .unwrap(),
-    );
+    let affinity = pod.spec.as_mut().unwrap().affinity.get_or_insert_default();
+    affinity
+        .pod_affinity
+        .get_or_insert_default()
+        .required_during_scheduling_ignored_during_execution =
+        Some(serde_saphyr::from_str(terms).unwrap());
     pod
+}
+
+fn affinity_pod(app: &str, peer: &str, topology: &str, extra: &str) -> Pod {
+    with_affinity(
+        app,
+        &format!(
+            r#"
+- topologyKey: {topology}
+  labelSelector: {{matchLabels: {{app: {peer}}}}}
+  {extra}
+"#
+        ),
+    )
+}
+
+fn mixed_affinity(app: &str, key: &str) -> Pod {
+    with_affinity(
+        app,
+        &format!(
+            r#"
+- topologyKey: {LABEL_ZONE}
+  labelSelector: {{matchLabels: {{app: web}}}}
+- topologyKey: {key}
+  labelSelector: {{matchLabels: {{revision: v1}}}}
+"#
+        ),
+    )
 }
 
 #[tokio::test]
@@ -87,11 +114,7 @@ async fn self_affinity_pins_one_zone_and_cannot_restart_in_another() {
     let pool = two_zones(1);
     let pools = [PoolView {
         indices: &[(0, 0), (0, 1)],
-        budget: PoolBudget {
-            nodes: 2,
-            cores: 2,
-            memory_mib: 2048,
-        },
+        budget: TWO_NODES,
         ..pool.view()
     }];
     let a = affinity_pod("web", "web", LABEL_ZONE, "");
@@ -118,18 +141,28 @@ async fn self_affinity_pins_one_zone_and_cannot_restart_in_another() {
 
 #[tokio::test]
 async fn hostname_affinity_can_only_reuse_the_matching_plan() {
-    let api = affinity_pod("api", "web", LABEL_HOSTNAME, "");
-    let web = affinity_pod("web", "web", LABEL_HOSTNAME, "");
-    let mut east = ZonePool::new("east", 10, 1);
-    let west = ZonePool::new("west", 10, 2);
-    for slots in [1, 2] {
-        east.machine.allocatable.insert(RESOURCE_PODS.into(), slots);
-        let (placed, plan) = plan_replicas(&[&api, &web], &[east.view(), west.view()], None)
-            .await
-            .unwrap();
-        assert_eq!(plan.nodes.len(), 1);
-        assert_eq!(plan.nodes[0].pods.len(), slots as usize);
-        assert_eq!(placed.deferred, usize::from(slots == 1));
+    let [api, web] = ["api", "web"].map(|app| mixed_affinity(app, LABEL_HOSTNAME));
+    let mut pool = ZonePool::new("east", 10, 1);
+    let cheaper = Some(HourlyPrice(3));
+    // A split in the same zone is still invalid. Cheaper needs a complete plan.
+    for (slots, limit, expected) in [
+        (1, None, Some(1)),
+        (1, cheaper, None),
+        (2, None, Some(2)),
+        (2, cheaper, Some(2)),
+    ] {
+        pool.machine.allocatable.insert(RESOURCE_PODS.into(), slots);
+        let pools = [PoolView {
+            budget: TWO_NODES,
+            ..pool.view()
+        }];
+        let result = plan_replicas(&[&api, &web], &pools, limit).await;
+        let placed = result.map(|(placement, plan)| {
+            assert_eq!(plan.nodes.len(), 1);
+            assert_eq!(placement.deferred + plan.nodes[0].pods.len(), 2);
+            plan.nodes[0].pods.len()
+        });
+        assert_eq!(placed, expected);
     }
 }
 
@@ -318,24 +351,66 @@ async fn cheaper_can_switch_hostname_peers_but_cannot_bootstrap_a_cycle() {
 }
 
 #[tokio::test]
-async fn affinity_defers_multiple_terms() {
-    let mut multiple = web_pod("multiple");
-    multiple.spec.as_mut().unwrap().affinity = Some(
-        serde_saphyr::from_str(
-            r#"
-podAffinity:
-  requiredDuringSchedulingIgnoredDuringExecution:
-    - {topologyKey: topology.kubernetes.io/zone, labelSelector: {}}
-    - {topologyKey: kubernetes.io/hostname, labelSelector: {}}
-"#,
-        )
-        .unwrap(),
-    );
-    for limit in [None, Some(HourlyPrice(20))] {
-        let (placed, plan) = launch(&[&multiple], limit).await;
-        assert_eq!(placed.deferred, 1);
-        assert!(plan.nodes.is_empty());
+async fn affinity_requires_one_peer_to_match_all_selectors_and_namespaces() {
+    // East has two partial matches. Only the peer in west matches both terms.
+    let [mut old, mut other, mut peer] = ["old", "other", "peer"].map(web_pod);
+    old.labels_mut().insert("revision".into(), "v2".into());
+    other.labels_mut().insert("app".into(), "other".into());
+    old.spec.as_mut().unwrap().node_name = Some("east".into());
+    other.spec.as_mut().unwrap().node_name = Some("east".into());
+    peer.spec.as_mut().unwrap().node_name = Some("west".into());
+    for (namespace, scope, selector, expected) in [
+        ("blue", "namespaceSelector: {}", "{}", Some("west")),
+        ("blue", "namespaces: [blue, green]", "{}", Some("west")),
+        // The full match must belong to both namespace scopes.
+        ("green", "namespaces: [blue, green]", "{}", None),
+        ("blue", "namespaces: [default]", "{}", None),
+        ("green", "namespaces: [green]", "{}", None),
+        // Both app values exist in east, but no single pod can have both.
+        ("blue", "", "{matchLabels: {app: other}}", None),
+    ] {
+        peer.metadata.namespace = Some(namespace.into());
+        let residents = [(&old, None), (&other, None), (&peer, None)];
+        let api = with_affinity(
+            "api",
+            &format!(
+                r#"
+- topologyKey: {LABEL_ZONE}
+  namespaces: [default, blue]
+  labelSelector: {{matchLabels: {{app: web}}}}
+- topologyKey: {LABEL_ZONE}
+  labelSelector: {selector}
+  matchLabelKeys: [revision]
+  {scope}
+"#
+            ),
+        );
+        let (placed, _) = place_in_zones(&[&api], &mut slots(1), &residents, &[], 0).await;
+        assert_eq!(
+            placed.ready_nodes.iter().next().map(String::as_str),
+            expected
+        );
+        assert_eq!(placed.deferred, usize::from(expected.is_none()));
     }
+}
+
+#[tokio::test]
+async fn mixed_affinity_bootstraps_only_when_all_keys_are_empty() {
+    // The resident has a zone but no pool label. A new node would have both.
+    let pool = ZonePool::new("east", 10, 1);
+    let web = mixed_affinity("web", crate::labels::LABEL_NODE_POOL);
+    let mut resident = web_pod("resident");
+    resident.spec.as_mut().unwrap().node_name = Some("east".into());
+    let (placed, plan) = place_in_zones(
+        &[&web],
+        &mut slots(0),
+        &[(&resident, None)],
+        &[pool.view()],
+        0,
+    )
+    .await;
+    assert_eq!(placed.deferred, 1);
+    assert!(plan.nodes.is_empty());
 }
 
 #[tokio::test]
