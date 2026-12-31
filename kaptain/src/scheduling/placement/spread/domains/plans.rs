@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use bit_set::BitSet;
-use kaptain_topology::{SnapshotMismatch, Topology};
+use kaptain_topology::{FirstFail, SnapshotMismatch, Topology};
 
 use super::{Domains, DynamicDomains, Host, Predicate, Selection};
 use crate::model::requirements::{DOES_NOT_EXIST, IN};
@@ -155,17 +155,26 @@ impl<'a> Domains<'a> {
         &mut self,
         pools: &[PoolView<'_>],
         plan: &mut Plan<'_>,
-        placements: Option<&mut dyn Iterator<Item = (&Demand<'_>, usize)>>,
+        placements: Option<&mut dyn Iterator<Item = (usize, &Demand<'_>, usize)>>,
     ) -> Result<bool, SnapshotMismatch> {
         if self.scopes.is_empty() || plan.nodes.is_empty() {
             return Ok(true);
         }
         let replacement = placements.is_some();
         let mut moves = Vec::new();
-        for (demand, i) in placements.into_iter().flatten() {
+        for (pod, demand, node) in placements.into_iter().flatten() {
             if let Some(launch) = &demand.launch {
-                moves.extend(launch.dynamic.iter().map(|selection| (selection, i)));
+                moves.extend(
+                    launch
+                        .dynamic
+                        .iter()
+                        .map(|selection| (pod, selection, node)),
+                );
             }
+        }
+        // Reordering across fixed and dynamic affinity keys can hide a dependency cycle.
+        if self.fixed_affinity {
+            moves.sort_unstable_by_key(|&(pod, _, _)| pod);
         }
         for (index, key) in self.keys.iter_mut().enumerate() {
             let Some(state) = &mut key.dynamic else {
@@ -188,8 +197,25 @@ impl<'a> Domains<'a> {
             }
             let mut simulation = key.topology.simulate();
             let mut checks = Cow::Borrowed(&state.checks);
-            for &(selection, i) in moves.iter().filter(|(s, _)| s.key == index) {
+            let mut queue = FirstFail::in_order(moves.len());
+            while let Some(next) = queue.current() {
+                let (_, selection, i) = moves[next];
+                if selection.key != index {
+                    queue.finish(true);
+                    continue;
+                }
                 let domain = state.plans[i];
+                if !selection.first_replica
+                    && !selection.require.is_empty()
+                    && !simulation.has_match_in(&selection.require, domain)?
+                {
+                    if self.fixed_affinity {
+                        return Ok(false);
+                    }
+                    // Repacking may put the pod with a different peer later in this quote.
+                    queue.finish(false);
+                    continue;
+                }
                 for &group in &selection.avoid {
                     if !simulation.is_empty_in(group, domain)? {
                         return Ok(false);
@@ -199,6 +225,10 @@ impl<'a> Domains<'a> {
                 if let Some(rule) = selection.rule {
                     checks.to_mut().entry(rule).or_default().push(domain);
                 }
+                queue.finish(true);
+            }
+            if !queue.into_pending().is_empty() {
+                return Ok(false);
             }
             for (rule, domains) in checks.iter() {
                 let allowed = simulation.current_domains(rule)?;

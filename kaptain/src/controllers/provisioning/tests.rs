@@ -899,19 +899,18 @@ podAffinity:
     Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([old, ready.clone()]);
 
     // The old zone has room for API, but its only Web peer is moving away.
-    let plan = scheduler.simulate(&["source"], pods.clone()).await.unwrap();
-    assert_eq!(plan.len(), 1);
-    assert_eq!(
-        plan[0].annotations()[NOMINATED_PODS],
-        "default/api,default/job"
-    );
     let sources = [(&source, "source")];
-    assert!(
-        scheduler
-            .simulate_cheaper(&sources, pods.clone())
-            .await
-            .is_none()
-    );
+    for plan in [
+        scheduler.simulate(&["source"], pods.clone()).await,
+        scheduler.simulate_cheaper(&sources, pods.clone()).await,
+    ] {
+        let plan = plan.unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(
+            plan[0].annotations()[NOMINATED_PODS],
+            "default/api,default/job"
+        );
+    }
 
     ready
         .labels_mut()

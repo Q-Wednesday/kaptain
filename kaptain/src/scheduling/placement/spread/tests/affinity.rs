@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::model::resources::RESOURCE_CPU;
 
 fn affinity_pod(app: &str, peer: &str, topology: &str, extra: &str) -> Pod {
     let mut pod = web_pod(app);
@@ -63,10 +64,12 @@ async fn affinity_retries_same_batch_dependencies_but_does_not_bootstrap_cycles(
         assert_eq!(placed.ready, 2);
         assert_eq!(placed.ready_nodes.len(), 1);
     }
-    let cycle = affinity_pod("web", "api", LABEL_ZONE, "");
-    let (placed, plan) = launch(&[&api, &cycle], None).await;
-    assert_eq!(placed.deferred, 2);
-    assert!(plan.nodes.is_empty());
+    let cycle = affinity_pod("web", "api", LABEL_HOSTNAME, "");
+    for limit in [None, Some(HourlyPrice(20))] {
+        let (placed, plan) = launch(&[&api, &cycle], limit).await;
+        assert_eq!(placed.deferred, 2);
+        assert!(plan.nodes.is_empty());
+    }
 }
 
 fn two_zones(slots: i64) -> ZonePool {
@@ -191,15 +194,15 @@ async fn relocation_requires_a_bound_peer_even_when_a_nomination_pins_the_zone()
 }
 
 #[tokio::test]
-async fn cheaper_requires_the_whole_affinity_batch_to_fit_on_ready_nodes() {
+async fn cheaper_keeps_hostname_peers_together_on_ready_capacity() {
     let api = affinity_pod("api", "web", LABEL_HOSTNAME, "");
     let web = web_pod("web");
     let mut other = web_pod("other");
     other.labels_mut().clear();
     let pool = ZonePool::new("east", 10, 1);
-    // The unrelated Pod cannot spill onto a cheaper replacement.
-    for (capacity, expected) in [(2, None), (3, Some((3, 0)))] {
-        let result = PlacementBatch {
+    // Only the unrelated pod can spill onto a replacement when Web fills the host.
+    for (capacity, deferred, replacements) in [(1, 1, 1), (2, 0, 1), (3, 0, 0)] {
+        let (placed, plan) = PlacementBatch {
             hosts: &PodHosts::new(&[worker("east")], &[]),
             reserved: 0,
             ready: &mut slots(capacity),
@@ -215,17 +218,107 @@ async fn cheaper_requires_the_whole_affinity_batch_to_fit_on_ready_nodes() {
             &["source-a", "source-b"],
         )
         .await
+        .unwrap()
         .unwrap();
-        assert_eq!(
-            result.map(|(placed, plan)| (placed.ready, plan.nodes.len())),
-            expected
+        assert_eq!(placed.deferred, deferred);
+        assert_eq!(plan.nodes.len(), replacements);
+        if let Some(node) = plan.nodes.first() {
+            assert_eq!(node.pods, [&other]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cheaper_ranks_ready_capacity_before_launch_options() {
+    let mut api = affinity_pod("api", "api", LABEL_ZONE, "");
+    api.spec.as_mut().unwrap().containers =
+        serde_saphyr::from_str("[{name: api, resources: {requests: {cpu: 100m}}}]").unwrap();
+    let web = affinity_pod("web", "web", LABEL_HOSTNAME, "");
+    // API has four launch zones, but only east has free CPU. Web fits on either host.
+    let pools = ["east", "west", "north", "south"].map(|zone| ZonePool::new(zone, 10, 1));
+    let mut ready = slots(1);
+    ready
+        .get_mut("east")
+        .unwrap()
+        .insert(RESOURCE_CPU.into(), 100);
+    let (placed, plan) = PlacementBatch {
+        hosts: &PodHosts::new(&[worker("east"), worker("west")], &[]),
+        reserved: 0,
+        ready: &mut ready,
+        in_flight: &mut HashMap::new(),
+        anti_affinity: &AntiAffinity::default(),
+    }
+    .place_with_topology(
+        [&web, &api].into_iter().map(|p| (p, None)),
+        std::iter::empty(),
+        &pools.each_ref().map(ZonePool::view),
+        usize::MAX,
+        Some(HourlyPrice(20)),
+        &["source"],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(placed.ready, 2);
+    assert!(plan.nodes.is_empty());
+}
+
+#[tokio::test]
+async fn cheaper_skips_a_split_quote_and_replays_affinity_in_dependency_order() {
+    let mut api = affinity_pod("api", "web", LABEL_HOSTNAME, "");
+    // Resource packing considers API first, but only Web can start on an empty host.
+    api.spec.as_mut().unwrap().containers =
+        serde_saphyr::from_str("[{name: api, resources: {requests: {cpu: 100m}}}]").unwrap();
+    let web = affinity_pod("web", "web", LABEL_HOSTNAME, "");
+    let east = ZonePool::new("east", 10, 1);
+    let west = ZonePool::new("west", 10, 1);
+    let mut large = ZonePool::new("large", 10, 3);
+    large.machine.allocatable.insert(RESOURCE_PODS.into(), 2);
+    let pools = [east.view(), west.view(), large.view()];
+    let pods = [&api, &web];
+    assert!(
+        plan_replicas(&pods, &pools, Some(HourlyPrice(3)))
+            .await
+            .is_none()
+    );
+    let (placed, plan) = plan_replicas(&pods, &pools, Some(HourlyPrice(4)))
+        .await
+        .unwrap();
+    assert_eq!(placed.deferred, 0);
+    assert_eq!(plan.nodes.len(), 1);
+    assert_eq!(plan.nodes[0].pods.len(), 2);
+}
+
+#[tokio::test]
+async fn cheaper_can_switch_hostname_peers_but_cannot_bootstrap_a_cycle() {
+    let east = ZonePool::new("east", 10, 1);
+    let mut west = ZonePool::new("west", 10, 1);
+    west.machine.allocatable.insert(RESOURCE_PODS.into(), 2);
+    let pools = [east.view(), west.view()];
+    let mut first = web_pod("first");
+    first.spec.as_mut().unwrap().node_selector = Some([(LABEL_ZONE.into(), "east".into())].into());
+    let mut api = affinity_pod("api", "web", LABEL_HOSTNAME, "");
+    api.spec.as_mut().unwrap().node_selector = Some([(LABEL_ZONE.into(), "west".into())].into());
+    // Web-1 unlocks the initial proposal. Only Web-2 can satisfy API on the final host.
+    let second = web_pod("second");
+    let limit = Some(HourlyPrice(3));
+    let (placed, plan) = plan_replicas(&[&first, &api, &second], &pools, limit)
+        .await
+        .unwrap();
+    assert_eq!(placed.deferred, 0);
+    assert_eq!(plan.nodes.len(), 2);
+    for topology in [LABEL_HOSTNAME, LABEL_ZONE] {
+        let dependent = affinity_pod("web", "api", topology, "");
+        assert!(
+            plan_replicas(&[&first, &api, &dependent], &pools, limit)
+                .await
+                .is_none()
         );
     }
 }
 
 #[tokio::test]
-async fn affinity_defers_multiple_terms_and_cheaper_replacements() {
-    let pod = affinity_pod("web", "web", LABEL_ZONE, "");
+async fn affinity_defers_multiple_terms() {
     let mut multiple = web_pod("multiple");
     multiple.spec.as_mut().unwrap().affinity = Some(
         serde_saphyr::from_str(
@@ -238,8 +331,8 @@ podAffinity:
         )
         .unwrap(),
     );
-    for (pending, limit) in [(&multiple, None), (&pod, Some(HourlyPrice(20)))] {
-        let (placed, plan) = launch(&[pending], limit).await;
+    for limit in [None, Some(HourlyPrice(20))] {
+        let (placed, plan) = launch(&[&multiple], limit).await;
         assert_eq!(placed.deferred, 1);
         assert!(plan.nodes.is_empty());
     }

@@ -78,14 +78,6 @@ impl PlacementBatch<'_, '_> {
             };
             items.push((item, rules));
         }
-        // Keep all domains for spread above, but disable replacements for the whole
-        // batch until Cheaper can recheck affinity after repacking.
-        let pools =
-            if cheaper_than.is_some() && items.iter().any(|(_, rules)| rules.affinity.is_some()) {
-                &[]
-            } else {
-                pools
-            };
         domains.index_hosts(&targets.ordered, pools).await;
         domains.count(residents, snapshot).await?;
         Assignment {

@@ -102,6 +102,7 @@ impl<'a> Host<'a> {
 #[derive(Default)]
 pub(super) struct Domains<'a> {
     pub(super) relocating: bool,
+    fixed_affinity: bool,
     indices: HashMap<&'a str, usize>,
     pub(super) keys: Vec<Dimension<'a>>,
     // Each profile groups offerings that contribute the same empty domains.
@@ -130,12 +131,14 @@ struct DynamicDomains {
     groups: HashMap<GroupId, usize>,
     plans: Vec<DomainId>,
     checks: HashMap<Constraint, Vec<DomainId>>,
+    // Peers queued for replacement, before Cheaper assigns their final hosts.
+    proposed: HashSet<GroupId>,
 }
 
 #[derive(Default)]
 pub(super) struct Rules {
     spread: Vec<(usize, Constraint)>,
-    pub(super) affinity: Option<(usize, Vec<GroupId>)>,
+    affinity: Option<(usize, Vec<GroupId>)>,
     anti: Vec<(usize, GroupId)>,
 }
 
@@ -145,6 +148,7 @@ pub(super) struct Selection<'a> {
     pub(super) rule: Option<Constraint>,
     matches: Matches,
     require: Vec<GroupId>,
+    first_replica: bool,
     avoid: Vec<GroupId>,
     scopes: Vec<Arc<PodConstraints<'a>>>,
 }
@@ -338,25 +342,33 @@ impl<'a> Domains<'a> {
         })
     }
 
-    pub(super) fn allowed(&self, selection: &Selection<'_>) -> Result<Allowed, SnapshotMismatch> {
+    pub(super) fn allowed(
+        &self,
+        selection: &mut Selection<'_>,
+    ) -> Result<Allowed, SnapshotMismatch> {
         let key = &self.keys[selection.key];
         let mut filter = self.projection(selection)?;
         let require = &selection.require;
         if !require.is_empty() {
             let mut occupied = key.topology.occupied_domains(require)?;
+            let proposed = key
+                .dynamic
+                .as_ref()
+                .is_some_and(|state| require.iter().any(|g| state.proposed.contains(g)));
             // A self-matching first replica can start only if there is no match
             // anywhere, even in domains excluded by this pod's other constraints.
-            let first = occupied.is_empty()
+            selection.first_replica = !proposed
+                && occupied.is_empty()
                 && selection.matches.iter().any(|g| require.contains(&g))
                 && !require
                     .iter()
                     .any(|g| key.unresolved.contains(g) || key.outside.contains(g));
-            if !first {
+            if !selection.first_replica {
                 if let Some(mask) = &filter.mask {
                     occupied.intersect_with(mask)?;
                 }
                 filter.mask = Some(occupied);
-                filter.allow_new_host = key.fixed();
+                filter.allow_new_host = key.fixed() || proposed;
             }
         }
         if let Some(rule) = &selection.rule {
@@ -424,6 +436,7 @@ impl<'a> Domains<'a> {
                     ));
                 }
                 GroupKind::Affinity => {
+                    self.fixed_affinity |= self.keys[key].fixed();
                     let (_, peers) = rules.affinity.get_or_insert_with(|| (key, Vec::new()));
                     peers.push(group);
                 }
@@ -548,6 +561,7 @@ impl<'a> Domains<'a> {
                     rule,
                     matches,
                     require,
+                    first_replica: false,
                     avoid,
                     scopes,
                 });
@@ -565,8 +579,14 @@ impl<'a> Domains<'a> {
     ) -> Result<(), SnapshotMismatch> {
         for selection in selections {
             let key = &mut self.keys[selection.key];
-            let domain = match (host, &key.dynamic) {
-                (Host::Offering(..), Some(state)) => plan.map(|i| state.plans[i]),
+            let domain = match (host, &mut key.dynamic) {
+                (Host::Offering(..), Some(state)) => {
+                    let Some(i) = plan else {
+                        state.proposed.extend(selection.matches.iter());
+                        continue;
+                    };
+                    Some(state.plans[i])
+                }
                 _ => key.domain(host),
             };
             let Some(domain) = domain else { continue };
