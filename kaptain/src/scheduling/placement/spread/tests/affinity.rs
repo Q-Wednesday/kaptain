@@ -191,7 +191,40 @@ async fn relocation_requires_a_bound_peer_even_when_a_nomination_pins_the_zone()
 }
 
 #[tokio::test]
-async fn affinity_defers_unsupported_terms_and_cheaper() {
+async fn cheaper_requires_the_whole_affinity_batch_to_fit_on_ready_nodes() {
+    let api = affinity_pod("api", "web", LABEL_HOSTNAME, "");
+    let web = web_pod("web");
+    let mut other = web_pod("other");
+    other.labels_mut().clear();
+    let pool = ZonePool::new("east", 10, 1);
+    // The unrelated Pod cannot spill onto a cheaper replacement.
+    for (capacity, expected) in [(2, None), (3, Some((3, 0)))] {
+        let result = PlacementBatch {
+            hosts: &PodHosts::new(&[worker("east")], &[]),
+            reserved: 0,
+            ready: &mut slots(capacity),
+            in_flight: &mut HashMap::new(),
+            anti_affinity: &AntiAffinity::default(),
+        }
+        .place_with_topology(
+            [&api, &web, &other].into_iter().map(|p| (p, None)),
+            std::iter::empty(),
+            &[pool.view()],
+            usize::MAX,
+            Some(HourlyPrice(20)),
+            &["source-a", "source-b"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.map(|(placed, plan)| (placed.ready, plan.nodes.len())),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn affinity_defers_multiple_terms_and_cheaper_replacements() {
     let pod = affinity_pod("web", "web", LABEL_ZONE, "");
     let mut multiple = web_pod("multiple");
     multiple.spec.as_mut().unwrap().affinity = Some(

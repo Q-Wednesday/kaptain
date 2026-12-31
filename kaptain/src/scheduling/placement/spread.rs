@@ -67,13 +67,7 @@ impl PlacementBatch<'_, '_> {
                 continue;
             };
             let Some(rules) = domains
-                .rules(
-                    pod,
-                    item.spec,
-                    hosts.clone(),
-                    sources,
-                    cheaper_than.is_some(),
-                )
+                .rules(pod, item.spec, hosts.clone(), sources)
                 .await?
             else {
                 if i < reserved {
@@ -84,6 +78,14 @@ impl PlacementBatch<'_, '_> {
             };
             items.push((item, rules));
         }
+        // Keep all domains for spread above, but disable replacements for the whole
+        // batch until Cheaper can recheck affinity after repacking.
+        let pools =
+            if cheaper_than.is_some() && items.iter().any(|(_, rules)| rules.affinity.is_some()) {
+                &[]
+            } else {
+                pools
+            };
         domains.index_hosts(&targets.ordered, pools).await;
         domains.count(residents, snapshot).await?;
         Assignment {
