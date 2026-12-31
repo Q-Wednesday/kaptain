@@ -1,4 +1,6 @@
-# Kaptain
+<h1 align="center">
+  <img alt="Kaptain" src="docs/brand/banner/kaptain-banner-light.gif" width="900">
+</h1>
 
 Kaptain is a Kubernetes node autoscaler written in Rust. When Pods cannot
 be scheduled, Kaptain works out what capacity is missing and provisions
