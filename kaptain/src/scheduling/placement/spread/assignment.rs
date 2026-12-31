@@ -188,9 +188,9 @@ impl<'a> Assignment<'_, '_, 'a> {
     ) -> Result<bool, SnapshotMismatch> {
         let item = &mut pending.item;
         let pod = item.pod;
-        let selections = &pending.selections;
+        let selections = &mut pending.selections;
         let replacement = self.cheaper_than.is_some();
-        for selection in selections {
+        for selection in selections.iter_mut() {
             let key = &domains.keys[selection.key];
             let filter = domains.allowed(selection)?;
             if filter.mask.is_none() && filter.allow_missing {
@@ -230,6 +230,10 @@ impl<'a> Assignment<'_, '_, 'a> {
             Search::Deferred => return Ok(!ready_only),
             Search::Unplaced if ready_only => return Ok(false),
             Search::Unplaced => {}
+        }
+        // A peer on a full Ready host cannot satisfy affinity on a replacement.
+        if replacement && allowed.iter().any(|a| !a.allow_new_host) {
+            return Ok(false);
         }
         let pools = self.batch.pools;
         let launches = &pending.candidates.launches;
@@ -306,6 +310,10 @@ impl<'a> Assignment<'_, '_, 'a> {
                 )
                 .await
         };
+        // Cheaper should reserve scarce Ready capacity before considering replacements.
+        if self.cheaper_than.is_some() && !self.targets.ready.is_empty() {
+            seen.clear();
+        }
         row.1 = None;
         for (i, &(name, target)) in self.targets.ordered.iter().enumerate() {
             if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {

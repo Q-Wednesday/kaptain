@@ -82,7 +82,7 @@ impl<'a> BatchMatches<'_, 'a> {
         max_cost: HourlyPrice,
         mut accept: impl FnMut(
             &mut Plan<'a>,
-            &mut dyn Iterator<Item = (&Demand<'a>, usize)>,
+            &mut dyn Iterator<Item = (usize, &Demand<'a>, usize)>,
         ) -> Result<bool, E>,
     ) -> Result<Option<Plan<'a>>, E> {
         if pods.is_empty() {
@@ -124,7 +124,7 @@ impl<'a> BatchMatches<'_, 'a> {
             let mut placements = items
                 .iter()
                 .zip(&packed.assignment)
-                .map(|(item, &index)| (&pods[item.pod].1, index));
+                .map(|(item, &node)| (item.pod, &pods[item.pod].1, node));
             if accept(&mut plan, &mut placements)? {
                 return Ok(Some(plan));
             }

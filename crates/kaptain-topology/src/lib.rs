@@ -359,16 +359,21 @@ pub struct FirstFail {
 }
 
 impl FirstFail {
-    /// Order by the number of distinct feasible choices, preserving ties.
-    /// With multiple keys, count actual combinations on hosts, not their product.
-    pub fn by_count<T>(items: &[T], count: impl Fn(&T) -> usize) -> Self {
-        let mut pending: Vec<_> = (0..items.len()).collect();
-        pending.sort_by_key(|&i| count(&items[i]));
+    /// Retry blocked placements in the supplied order when every destination is fixed.
+    pub fn in_order(len: usize) -> Self {
         Self {
-            pending,
+            pending: (0..len).collect(),
             cursor: 0,
             blocked: 0,
         }
+    }
+
+    /// Order by the number of distinct feasible choices, preserving ties.
+    /// With multiple keys, count actual combinations on hosts, not their product.
+    pub fn by_count<T>(items: &[T], count: impl Fn(&T) -> usize) -> Self {
+        let mut queue = Self::in_order(items.len());
+        queue.pending.sort_by_key(|&i| count(&items[i]));
+        queue
     }
 
     pub fn current(&self) -> Option<usize> {
@@ -443,12 +448,37 @@ impl Simulation<'_> {
         Ok(FirstFail::by_count(candidates, DomainMask::len))
     }
 
-    /// Check a single proposed destination, including tentative placements.
-    pub fn is_empty_in(&self, group: GroupId, domain: DomainId) -> Result<bool, SnapshotMismatch> {
+    // An ineligible domain is neither an empty destination nor a source of peers.
+    fn count_in(
+        &self,
+        group: GroupId,
+        domain: DomainId,
+    ) -> Result<Option<usize>, SnapshotMismatch> {
         self.snapshot.check(group.snapshot)?;
         self.snapshot.check(domain.snapshot)?;
-        Ok(self.groups[group.index].domains.contains(domain)
-            && self.counts(group.index)[domain.index] == 0)
+        Ok(self.groups[group.index]
+            .domains
+            .contains(domain)
+            .then(|| self.counts(group.index)[domain.index]))
+    }
+
+    /// Check a single proposed destination, including tentative placements.
+    pub fn is_empty_in(&self, group: GroupId, domain: DomainId) -> Result<bool, SnapshotMismatch> {
+        Ok(self.count_in(group, domain)? == Some(0))
+    }
+
+    /// Check for a peer in any namespace of an affinity term, including tentative placements.
+    pub fn has_match_in(
+        &self,
+        groups: &[GroupId],
+        domain: DomainId,
+    ) -> Result<bool, SnapshotMismatch> {
+        for &group in groups {
+            if self.count_in(group, domain)?.is_some_and(|n| n > 0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Filter this key independently. The caller checks all keys on the same host.
