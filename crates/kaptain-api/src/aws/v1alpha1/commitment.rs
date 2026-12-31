@@ -99,7 +99,7 @@ pub struct ReservedInstance {
     pub count: u32,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum SavingsPlanTerm {
     #[serde(rename = "1y")]
     OneYear,
@@ -107,7 +107,7 @@ pub enum SavingsPlanTerm {
     ThreeYears,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum PaymentOption {
     NoUpfront,
     PartialUpfront,

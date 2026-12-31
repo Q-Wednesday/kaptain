@@ -13,6 +13,10 @@ anyhow = "1"
 aws-config.workspace = true
 aws-sdk-ec2.workspace = true
 aws-sdk-pricing = "1"
+aws-sdk-savingsplans = "1"
+clap = { version = "4.5", features = ["derive"] }
+kaptain-api.workspace = true
+serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 tokio.workspace = true
 

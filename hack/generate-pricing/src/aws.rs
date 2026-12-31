@@ -12,22 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod savings_plans;
+
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_pricing::operation::get_products::GetProductsOutput;
 use aws_sdk_pricing::types::{Filter, FilterType};
+use kaptain_api::aws::v1alpha1::commitment::{PaymentOption, SavingsPlanTerm};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(super) const OUTPUT: &str = "kaptain/data/aws_pricing.json";
+pub(super) type Prices = BTreeMap<String, InstancePrices>;
+type OnDemandPrices = BTreeMap<String, f64>;
+type Terms = BTreeMap<SavingsPlanTerm, BTreeMap<PaymentOption, f64>>;
 
-/// EC2 instance type to USD per hour, stored as JSON decimals.
-pub(super) type Prices = BTreeMap<String, f64>;
+/// Hourly USD rates for one Linux instance type in a region.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct InstancePrices {
+    on_demand: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    compute_savings_plan: Terms,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ec2_instance_savings_plan: Terms,
+}
 
 pub(super) struct Client {
     ec2: aws_sdk_ec2::Client,
     pricing: aws_sdk_pricing::Client,
+    savings_plans: aws_sdk_savingsplans::Client,
 }
 
 impl Client {
@@ -40,6 +55,7 @@ impl Client {
         Self {
             ec2: aws_sdk_ec2::Client::new(&config),
             pricing: aws_sdk_pricing::Client::new(&config),
+            savings_plans: aws_sdk_savingsplans::Client::new(&config),
         }
     }
 
@@ -64,8 +80,8 @@ impl Client {
             .collect()
     }
 
-    pub(super) async fn regional_prices(&self, region: &str) -> Result<Prices> {
-        let mut prices = Prices::new();
+    pub(super) async fn refresh_on_demand(&self, region: &str, current: &mut Prices) -> Result<()> {
+        let mut prices = OnDemandPrices::new();
         for (family, tenancy) in [
             ("Compute Instance", "Shared"),
             ("Compute Instance (bare metal)", "Dedicated"),
@@ -78,12 +94,13 @@ impl Client {
                 "no hourly USD prices returned for {family}"
             );
         }
-        Ok(prices)
+        merge_on_demand(current, prices);
+        Ok(())
     }
 
     async fn add_family_prices(
         &self,
-        prices: &mut Prices,
+        prices: &mut OnDemandPrices,
         region: &str,
         family: &str,
         tenancy: &str,
@@ -119,6 +136,14 @@ impl Client {
     }
 }
 
+// On-Demand defines the available instance types. Keep the SP rates of retained types.
+fn merge_on_demand(current: &mut Prices, prices: OnDemandPrices) {
+    current.retain(|name, _| prices.contains_key(name));
+    for (name, price) in prices {
+        current.entry(name).or_default().on_demand = price;
+    }
+}
+
 // The SDK's item stream hides missing lists and treats repeated tokens as completion.
 fn page_products(
     page: GetProductsOutput,
@@ -131,7 +156,7 @@ fn page_products(
     Ok(products)
 }
 
-fn add_product(prices: &mut Prices, product: &Value) -> Result<()> {
+fn add_product(prices: &mut OnDemandPrices, product: &Value) -> Result<()> {
     let name = product["product"]["attributes"]["instanceType"]
         .as_str()
         .context("missing instanceType")?;
@@ -151,7 +176,7 @@ fn add_product(prices: &mut Prices, product: &Value) -> Result<()> {
     Ok(())
 }
 
-fn add_dimension(prices: &mut Prices, name: &str, dimension: &Value) -> Result<()> {
+fn add_dimension(prices: &mut OnDemandPrices, name: &str, dimension: &Value) -> Result<()> {
     let unit = dimension["unit"]
         .as_str()
         .filter(|unit| !unit.is_empty())

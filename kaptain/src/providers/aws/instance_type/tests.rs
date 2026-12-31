@@ -329,14 +329,21 @@ async fn failed_refresh_keeps_the_last_snapshot_until_recovery() {
 
 #[test]
 fn skips_unrelated_price_tables_and_preserves_usd_units() {
-    let data = r#"{"other":{"unused":"ignored"},"here":{"tiny":0.012345},"more":{"unused":1}}"#;
-    let prices = pricing::on_demand(data, "here").unwrap();
-    assert_eq!(prices.len(), 1);
+    let data = r#"{
+        "other": {"unused": "ignored"},
+        "here": {
+            "tiny": {"onDemand": 0.012345, "computeSavingsPlan": {"1y": {"NoUpfront": 0.01}}},
+            "large": {"onDemand": 0.2}
+        }
+    }"#;
+    let prices = pricing::regional_prices(data, "here").unwrap();
+    assert_eq!(prices.len(), 2);
     assert_eq!(
-        pricing::hourly_price(prices["tiny"]),
+        pricing::hourly_price(prices["tiny"].on_demand),
         Some(HourlyPrice(12_345))
     );
-    assert!(pricing::on_demand(data, "absent").unwrap().is_empty());
+    assert_eq!(prices["large"].on_demand, 0.2);
+    assert!(pricing::regional_prices(data, "absent").unwrap().is_empty());
 }
 
 #[test]

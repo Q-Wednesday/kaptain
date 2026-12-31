@@ -12,87 +12,53 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Generate EC2 Linux On-Demand prices in USD per hour (pricing:GetProducts).
-//! Run `cargo run -p generate-pricing` to rebuild all commercial regions (ec2:DescribeRegions).
-//! Run `cargo run -p generate-pricing -- us-east-1 us-west-2` to refresh only those regions.
+//! Refresh Linux EC2 hourly USD prices with `pricing:GetProducts`. Discovering all
+//! commercial regions requires `ec2:DescribeRegions`. The independent Savings Plans
+//! refresh requires `savingsplans:DescribeSavingsPlansOfferingRates`.
 
 mod aws;
+mod snapshot;
 
-use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::Path;
+use anyhow::Result;
+use clap::Parser;
 
-use anyhow::{Context, Result, ensure};
+use crate::snapshot::Snapshot;
 
-use crate::aws::OUTPUT;
+/// Refresh On-Demand prices in kaptain/data/aws_pricing.json.
+#[derive(Parser)]
+#[command(after_help = "Run one refresh at a time. Each invocation replaces the entire snapshot.")]
+struct Args {
+    /// Refresh only Savings Plans rates for existing instance types.
+    #[arg(long)]
+    savings_plans: bool,
 
-type Snapshot = BTreeMap<String, aws::Prices>;
+    /// Defaults to all commercial regions, or all snapshot regions for Savings Plans.
+    #[arg(value_name = "REGION", value_parser = parse_region)]
+    regions: Vec<String>,
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let mut regions: Vec<_> = env::args().skip(1).collect();
-    if regions
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
-    {
-        println!(
-            "Usage: generate-pricing [REGION ...]\n\
-             Rebuild {OUTPUT} for all commercial AWS regions, or update only the listed regions."
-        );
-        return Ok(());
-    }
-    for region in &regions {
-        ensure!(
-            !region.is_empty()
-                && !region.starts_with('-')
-                && region
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "invalid region: {region}"
-        );
-    }
-
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(OUTPUT);
+    let args = Args::parse();
+    let mut snapshot = Snapshot::load()?;
     let client = aws::Client::load().await;
-    let mut snapshot = if regions.is_empty() {
-        regions = client.all_regions().await?;
-        Snapshot::new()
+    let regions = args.regions.into_iter().collect();
+    if args.savings_plans {
+        snapshot.refresh_savings_plans(&client, regions).await?;
     } else {
-        load_snapshot(&path)?
-    };
-    regions.sort_unstable();
-    regions.dedup();
-    for region in regions {
-        let prices = client
-            .regional_prices(&region)
-            .await
-            .with_context(|| format!("pricing {region}"))?;
-        eprintln!("{region}: {} instance types", prices.len());
-        snapshot.insert(region, prices);
+        snapshot.refresh_on_demand(&client, regions).await?;
     }
-    write_snapshot(&path, &snapshot)
+    snapshot.save()
 }
 
-fn load_snapshot(path: &Path) -> Result<Snapshot> {
-    match fs::read(path) {
-        Ok(json) => serde_json::from_slice(&json).with_context(|| format!("parsing {OUTPUT}")),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Snapshot::new()),
-        Err(err) => Err(err).with_context(|| format!("reading {OUTPUT}")),
+fn parse_region(region: &str) -> Result<String, &'static str> {
+    if region.is_empty()
+        || region.starts_with('-')
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("expected a lowercase AWS region such as us-east-1");
     }
-}
-
-fn write_snapshot(path: &Path, snapshot: &Snapshot) -> Result<()> {
-    fs::create_dir_all(path.parent().context("missing output directory")?)?;
-    let mut json = serde_json::to_vec_pretty(snapshot)?;
-    json.push(b'\n');
-    let temp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if let Err(err) = fs::write(&temp, json).and_then(|()| fs::rename(&temp, path)) {
-        let _ = fs::remove_file(&temp);
-        return Err(err).with_context(|| format!("writing {OUTPUT}"));
-    }
-    Ok(())
+    Ok(region.to_owned())
 }

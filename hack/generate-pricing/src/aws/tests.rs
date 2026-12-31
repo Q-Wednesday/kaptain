@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use aws_sdk_pricing::operation::get_products::GetProductsOutput;
 use serde_json::{Value, json};
 
-use super::{Prices, add_product, page_products};
+use super::{OnDemandPrices, Prices, add_product, merge_on_demand, page_products};
 
 #[test]
 fn rejects_missing_price_lists_and_repeated_tokens() {
@@ -37,7 +37,7 @@ fn rejects_missing_price_lists_and_repeated_tokens() {
 fn stores_hourly_prices_in_usd() {
     for (usd, expected) in [("0.1230000000", 0.123), ("1.23456749", 1.23456749)] {
         let item = product(json!({"rate": {"unit": "Hrs", "pricePerUnit": {"USD": usd}}}));
-        let mut prices = Prices::new();
+        let mut prices = OnDemandPrices::new();
         add_product(&mut prices, &item).unwrap();
         assert_eq!(prices["example.large"], expected);
     }
@@ -53,11 +53,11 @@ fn product(dimensions: Value) -> Value {
 #[test]
 fn rejects_empty_terms_and_price_dimensions() {
     let mut item = product(json!({}));
-    let error = add_product(&mut Prices::new(), &item).unwrap_err();
+    let error = add_product(&mut OnDemandPrices::new(), &item).unwrap_err();
     assert!(error.to_string().contains("price dimensions"));
 
     item["terms"]["OnDemand"] = json!({});
-    let error = add_product(&mut Prices::new(), &item).unwrap_err();
+    let error = add_product(&mut OnDemandPrices::new(), &item).unwrap_err();
     assert!(error.to_string().contains("OnDemand terms"));
 }
 
@@ -67,13 +67,13 @@ fn rejects_conflicting_hourly_prices() {
         "first": {"unit": "Hrs", "pricePerUnit": {"USD": "0.10"}},
         "second": {"unit": "Hrs", "pricePerUnit": {"USD": "0.12"}}
     }));
-    let error = add_product(&mut Prices::new(), &item).unwrap_err();
+    let error = add_product(&mut OnDemandPrices::new(), &item).unwrap_err();
     assert!(error.to_string().contains("conflicting hourly rates"));
 }
 
 #[test]
 fn skips_non_hourly_rates_but_rejects_missing_units() {
-    let mut prices = Prices::new();
+    let mut prices = OnDemandPrices::new();
     let monthly = product(json!({"rate": {"unit": "Mo", "pricePerUnit": {"USD": "1"}}}));
     add_product(&mut prices, &monthly).unwrap();
     assert!(prices.is_empty());
@@ -81,4 +81,22 @@ fn skips_non_hourly_rates_but_rejects_missing_units() {
     let missing = product(json!({"rate": {"pricePerUnit": {"USD": "1"}}}));
     let error = add_product(&mut prices, &missing).unwrap_err();
     assert!(error.to_string().contains("missing price unit"));
+}
+
+#[test]
+fn on_demand_refresh_preserves_plans_only_for_retained_types() {
+    let mut prices: Prices = serde_json::from_value(json!({
+        "old": {"onDemand": 0.2},
+        "kept": {"onDemand": 0.1, "ec2InstanceSavingsPlan": {"1y": {"NoUpfront": 0.07}}}
+    }))
+    .unwrap();
+    let updated = OnDemandPrices::from([("kept".to_owned(), 0.09), ("new".to_owned(), 0.12)]);
+    merge_on_demand(&mut prices, updated);
+    assert_eq!(
+        json!(prices),
+        json!({
+            "kept": {"onDemand": 0.09, "ec2InstanceSavingsPlan": {"1y": {"NoUpfront": 0.07}}},
+            "new": {"onDemand": 0.12}
+        })
+    );
 }
