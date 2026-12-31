@@ -135,7 +135,7 @@ struct DynamicDomains {
 #[derive(Default)]
 pub(super) struct Rules {
     spread: Vec<(usize, Constraint)>,
-    affinity: Option<(usize, Vec<GroupId>)>,
+    pub(super) affinity: Option<(usize, Vec<GroupId>)>,
     anti: Vec<(usize, GroupId)>,
 }
 
@@ -255,11 +255,7 @@ struct GroupSpec<'a> {
 }
 
 // Resolve the whole pod before registering any selectors in the shared index.
-fn resolve_groups<'a>(
-    pod: &'a Pod,
-    spec: &'a PodSpec,
-    repacking: bool,
-) -> Option<Vec<GroupSpec<'a>>> {
+fn resolve_groups<'a>(pod: &'a Pod, spec: &'a PodSpec) -> Option<Vec<GroupSpec<'a>>> {
     let mut groups = Vec::new();
     for rule in hard_spread(spec) {
         let min_domains = rule.min_domains.unwrap_or(1);
@@ -307,8 +303,8 @@ fn resolve_groups<'a>(
     };
     match required_affinity(spec) {
         [] => {}
-        [term] if !repacking => add_affinity(term, GroupKind::Affinity)?,
-        // Multiple terms must match the same peer. Cheaper can change the final hosts.
+        [term] => add_affinity(term, GroupKind::Affinity)?,
+        // Multiple terms must match the same peer.
         _ => return None,
     }
     for term in required_anti_affinity(spec) {
@@ -405,9 +401,8 @@ impl<'a> Domains<'a> {
         spec: &'a PodSpec,
         hosts: impl Iterator<Item = Host<'h>> + Clone,
         sources: &[&str],
-        repacking: bool,
     ) -> Result<Option<Rules>, SnapshotMismatch> {
-        let Some(groups) = resolve_groups(pod, spec, repacking) else {
+        let Some(groups) = resolve_groups(pod, spec) else {
             return Ok(None);
         };
         let mut rules = Rules::default();

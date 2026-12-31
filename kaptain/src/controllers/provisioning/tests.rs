@@ -756,8 +756,7 @@ fn priced_scheduler(pods: Vec<Pod>, source: &NodeInstance) -> Scheduler<PricedCa
     }
 }
 
-#[tokio::test]
-async fn cheaper_simulation_handles_ready_capacity_splits_and_missing_or_cheapest_sources() {
+fn priced_source() -> NodeInstance {
     let mut source = in_flight("");
     source.metadata.name = Some("source-ni".into());
     source.status.get_or_insert_default().node_name = Some("source".into());
@@ -766,7 +765,12 @@ async fn cheaper_simulation_handles_ready_capacity_splits_and_missing_or_cheapes
         (LABEL_ZONE.into(), "us-east-1a".into()),
         (LABEL_CAPACITY_TYPE.into(), "spot".into()),
     ]);
+    source
+}
 
+#[tokio::test]
+async fn cheaper_simulation_handles_ready_capacity_splits_and_missing_or_cheapest_sources() {
+    let mut source = priced_source();
     let make_pod = |name: &str, cpu: &str| {
         let mut p = job();
         p.metadata.name = Some(name.into());
@@ -865,8 +869,7 @@ async fn zone_spread_relocation_excludes_the_source_replica_from_counts() {
 
 #[tokio::test]
 async fn relocation_follows_the_peers_new_zone_and_rechecks_ready_capacity() {
-    let mut source = in_flight("");
-    source.status.get_or_insert_default().node_name = Some("source".into());
+    let source = priced_source();
     let mut web = job();
     web.labels_mut().insert("app".into(), "web".into());
     let spec = web.spec.as_mut().unwrap();
@@ -902,6 +905,13 @@ podAffinity:
         plan[0].annotations()[NOMINATED_PODS],
         "default/api,default/job"
     );
+    let sources = [(&source, "source")];
+    assert!(
+        scheduler
+            .simulate_cheaper(&sources, pods.clone())
+            .await
+            .is_none()
+    );
 
     ready
         .labels_mut()
@@ -909,12 +919,8 @@ podAffinity:
     Arc::get_mut(&mut scheduler.provisioner).unwrap().nodes = synced([ready]);
     let plan = scheduler.simulate(&["source"], pods.clone()).await.unwrap();
     assert!(plan.is_empty());
-    assert!(
-        scheduler
-            .simulate_cheaper(&[(&source, "source")], pods)
-            .await
-            .is_none()
-    );
+    let plan = scheduler.simulate_cheaper(&sources, pods).await.unwrap();
+    assert!(plan.is_empty());
 }
 
 #[tokio::test]
