@@ -14,7 +14,7 @@
 
 //! Bias the first launch of an already packed node without changing its hard requirements.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use k8s_openapi::api::core::v1::Pod;
 use kaptain_api::core::v1alpha1::NodeInstance;
@@ -38,21 +38,60 @@ impl Plan<'_> {
         placement: &Placement<'_>,
         residents: impl Iterator<Item = (&'p Pod, Option<&'p NodeInstance>)>,
     ) -> Result<(), SnapshotMismatch> {
-        let [node] = self.nodes.as_mut_slice() else {
-            return Ok(());
-        };
-        // Resident counts alone are sufficient only when the batch has no other destinations.
-        if placement.ready != 0 || placement.in_flight != 0 {
+        if placement.assigned.is_none() {
             return Ok(());
         }
         let mut domains = Domains::default();
-        let Some(preference) = domains.preference(node, pools).await? else {
+        let mut preferences = Vec::new();
+        let mut plans_per_group = HashMap::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            let Some(preference) = domains.preference(node, pools).await? else {
+                continue;
+            };
+            if let Some(group) = preference.single_group() {
+                *plans_per_group.entry(group).or_insert(0) += 1;
+            }
+            preferences.push((index, preference));
+        }
+        if preferences.is_empty() {
             return Ok(());
-        };
+        }
+
         domains.count(residents, hosts).await?;
-        let key = &domains.keys[preference.key];
-        let values = preference.choose(key)?;
-        if !values.is_empty() {
+        for (pod, target) in placement.assigned(hosts) {
+            tokio::task::consume_budget().await;
+            domains.count_on(pod, target, false)?;
+        }
+        // Fixed plans contribute peers even when their pods declare no spread rule.
+        for node in &self.nodes {
+            tokio::task::consume_budget().await;
+            let pool = pools[node.pool];
+            let ids = node.projected_ids(pool);
+            for key in &mut domains.keys {
+                if let Some(&id) = ids.first()
+                    && let Some(value) = pool.label(id, key.name)
+                    && ids.iter().all(|&i| pool.label(i, key.name) == Some(value))
+                {
+                    key.record_plan(node, pool, value)?;
+                }
+            }
+        }
+
+        for (index, preference) in preferences {
+            tokio::task::consume_budget().await;
+            let key = &mut domains.keys[preference.key];
+            let split_ties = preference
+                .single_group()
+                .is_some_and(|g| plans_per_group[&g] > 1);
+            let values = preference.choose(key, split_ties)?;
+            if values.is_empty() {
+                continue;
+            }
+            let node = &mut self.nodes[index];
+            // A set of equally good domains leaves the actual choice to the provider.
+            if let [value] = values.as_slice() {
+                key.record_plan(node, pools[node.pool], value)?;
+            }
             node.preference = Some(Requirement {
                 key: key.name.into(),
                 operator: RequirementOperator::In,
@@ -108,7 +147,16 @@ impl<'a> Domains<'a> {
 }
 
 impl Preference<'_> {
-    fn choose(&self, key: &Dimension<'_>) -> Result<Vec<String>, SnapshotMismatch> {
+    fn single_group(&self) -> Option<GroupId> {
+        let first = *self.groups.first()?;
+        self.groups.iter().all(|&g| g == first).then_some(first)
+    }
+
+    fn choose(
+        &self,
+        key: &Dimension<'_>,
+        split_ties: bool,
+    ) -> Result<Vec<String>, SnapshotMismatch> {
         let counts = key.topology.simulate();
         let mut best = usize::MAX;
         let mut choices = Vec::new();
@@ -127,7 +175,7 @@ impl Preference<'_> {
                 best = score;
                 choices.clear();
             }
-            if score == best {
+            if score == best && (!split_ties || choices.is_empty()) {
                 choices.push(value);
             }
         }
@@ -135,5 +183,30 @@ impl Preference<'_> {
             choices.clear();
         }
         Ok(choices.into_iter().map(String::from).collect())
+    }
+}
+
+impl Dimension<'_> {
+    fn record_plan(
+        &mut self,
+        node: &PlannedNode<'_>,
+        pool: PoolView<'_>,
+        value: &str,
+    ) -> Result<(), SnapshotMismatch> {
+        let Some(domain) = self.topology.lookup(value) else {
+            return Ok(());
+        };
+        for pod in &node.pods {
+            let matches = self.select(pod, |p| {
+                p.scope.includes_all()
+                    || node
+                        .projected_ids(pool)
+                        .iter()
+                        .filter(|&&id| pool.label(id, self.name) == Some(value))
+                        .all(|&id| Host::Offering(pool, id).included(&p.scope))
+            });
+            self.topology.record(domain, &matches)?;
+        }
+        Ok(())
     }
 }

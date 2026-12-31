@@ -117,6 +117,69 @@ async fn soft_spread_preserves_price_and_capacity_fallbacks() {
 }
 
 #[tokio::test]
+async fn soft_spread_counts_packed_replicas_without_splitting_nodes() {
+    let mut pool = zone_pool(&["west"]);
+    pool.machine.allocatable.insert(RESOURCE_PODS.into(), 2);
+    let pools = [PoolView {
+        indices: &[(0, 0), (0, 1)],
+        budget: PoolBudget {
+            nodes: 2,
+            cores: 2,
+            memory_mib: 2048,
+        },
+        ..pool.view()
+    }];
+    let mut pods = ["a", "b", "c", "d"].map(soft);
+    let plan = pack(&pods.each_ref(), &pools, &[], 0).await;
+    assert_eq!(plan.nodes.len(), 2);
+    for (node, zone) in plan.nodes.iter().zip(["east", "west"]) {
+        assert_eq!(node.pods.len(), 2);
+        assert_eq!(
+            node.to_spec(&pools).0.preferred_requirements[0].values,
+            [zone]
+        );
+    }
+
+    // A later pod pins the whole first node. Count both replicas before the next choice.
+    pods[1].spec.as_mut().unwrap().node_selector =
+        Some([(LABEL_ZONE.into(), "east".into())].into());
+    let mut resident = replica("running");
+    resident.spec.as_mut().unwrap().node_name = Some("west".into());
+    let plan = pack(&pods.each_ref(), &pools, &[&resident], 0).await;
+    assert_eq!(plan.nodes.len(), 2);
+    assert!(
+        plan.nodes[0]
+            .to_spec(&pools)
+            .0
+            .preferred_requirements
+            .is_empty()
+    );
+    assert_eq!(
+        plan.nodes[1].to_spec(&pools).0.preferred_requirements[0].values,
+        ["west"]
+    );
+}
+
+#[tokio::test]
+async fn soft_spread_counts_ready_and_launching_peers_in_the_same_batch() {
+    let pool = zone_pool(&["west"]);
+    let pools = [PoolView {
+        indices: &[(0, 0), (0, 1)],
+        ..pool.view()
+    }];
+    let mut resident = web_pod("running");
+    resident.spec.as_mut().unwrap().node_name = Some("west".into());
+    // Both peers land in east, one Ready and one InFlight. Missing either gives a tie.
+    let pods = [web_pod("first"), web_pod("second"), soft("pending")];
+    let plan = pack(&pods.each_ref(), &pools, &[&resident], 1).await;
+    assert_eq!(plan.nodes.len(), 1);
+    assert_eq!(
+        plan.nodes[0].to_spec(&pools).0.preferred_requirements[0].values,
+        ["west"]
+    );
+}
+
+#[tokio::test]
 async fn soft_spread_keeps_only_tied_best_zones() {
     let pool = zone_pool(&["west", "north"]);
     let pools = [PoolView {
