@@ -70,9 +70,7 @@ fn agent() -> Value {
         "metadata":{"name":"agent-1","uid":"pod-1","namespace":"system","ownerReferences":[
             {"apiVersion":"apps/v1","kind":"DaemonSet","controller":true,"name":"kaptain-node-agent","uid":"ds-1"}
         ]},
-        "spec":{"nodeName":"worker","serviceAccountName":"kaptain-node-agent"},
-        "status":{"phase":"Running","containerStatuses":[{"name":"kaptain-node-agent","ready":true,
-            "state":{"running":{"startedAt":"2025-01-01T00:00:00Z"}}}]}
+        "spec":{"nodeName":"worker","serviceAccountName":"kaptain-node-agent"}
     })
 }
 
@@ -153,13 +151,7 @@ async fn requires_the_live_agent_of_the_current_daemonset_on_this_node() {
         ("/metadata/ownerReferences/0/uid", json!("old")),
         ("/metadata/ownerReferences/0/controller", json!(false)),
         ("/spec/nodeName", json!("other")),
-        ("/status/containerStatuses/0/name", json!("sidecar")),
-        ("/status/containerStatuses/0/ready", json!(false)),
-        ("/status/containerStatuses/0/state", json!({"waiting": {}})),
-        (
-            "/status/containerStatuses/0/state/running/startedAt",
-            json!("2100-01-01T00:00:00Z"),
-        ),
+        ("/metadata/uid", json!("replacement")),
     ] {
         let mut pod = agent();
         *pod.pointer_mut(key).unwrap() = value;
@@ -178,31 +170,7 @@ async fn matches_the_controller_uid_without_requiring_a_fixed_service_account() 
     let (ni, node) = worker();
     let mut pod = agent();
     pod["spec"]["serviceAccountName"] = json!("custom-agent");
-    pod["status"]["phase"] = Value::Null;
     assert!(gate(pod).release(&ni, &node).is_some());
-}
-
-#[tokio::test]
-async fn a_restarted_agent_needs_a_report_after_its_start_second() {
-    let (ni, mut node) = worker();
-    let mut report: Value =
-        serde_json::from_str(&node.annotations()[CPU_NORMALIZATION_READY]).unwrap();
-    let start = report["reportedAt"].as_i64().unwrap() - 1;
-    let mut pod = agent();
-    pod["status"]["containerStatuses"][0]["state"]["running"]["startedAt"] =
-        json!(Time(Timestamp::from_second(start).unwrap()));
-    report["reportedAt"] = json!(start);
-    node.annotations_mut()
-        .insert(CPU_NORMALIZATION_READY.into(), report.to_string());
-    assert!(gate(pod.clone()).release(&ni, &node).is_some());
-
-    pod["status"]["containerStatuses"][0]["restartCount"] = json!(1);
-    let restarted = gate(pod);
-    assert!(restarted.release(&ni, &node).is_none());
-    report["reportedAt"] = json!(start + 1);
-    node.annotations_mut()
-        .insert(CPU_NORMALIZATION_READY.into(), report.to_string());
-    assert!(restarted.release(&ni, &node).is_some());
 }
 
 #[tokio::test]

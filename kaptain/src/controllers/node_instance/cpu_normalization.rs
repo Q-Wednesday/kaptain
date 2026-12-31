@@ -31,7 +31,7 @@ use crate::model::node::{NO_EXECUTE, TAINT_UNREGISTERED, unregistered, unschedul
 use crate::model::resources::{RESOURCE_CPU, original_cpu, scale_cpu, units};
 use crate::runtime::{Manager, SharedStore};
 
-const AGENT: &str = "kaptain-node-agent";
+const AGENT_DAEMON_SET: &str = "kaptain-node-agent";
 
 pub(super) struct Readiness {
     namespace: String,
@@ -68,7 +68,7 @@ impl Readiness {
             return None;
         }
         let pod_key = ObjectRef::new(&report.pod_name).within(&self.namespace);
-        let set_key = ObjectRef::new(AGENT).within(&self.namespace);
+        let set_key = ObjectRef::new(AGENT_DAEMON_SET).within(&self.namespace);
         // Both reflectors are shared with provisioning. A later report retries a cold cache.
         let pod = self.pods.get_if_ready(&pod_key)?;
         let set = self.sets.get_if_ready(&set_key)?;
@@ -97,32 +97,16 @@ fn current_agent(
     node: &str,
     report: &CpuNormalizationReadiness,
 ) -> bool {
-    let (Some(spec), Some(status)) = (&pod.spec, &pod.status) else {
-        return false;
-    };
-    let same_pod = pod.metadata.deletion_timestamp.is_none()
+    pod.metadata.deletion_timestamp.is_none()
         && !report.pod_uid.is_empty()
         && pod.metadata.uid.as_ref() == Some(&report.pod_uid)
-        && spec.node_name.as_deref() == Some(node);
-    let owned = set.metadata.deletion_timestamp.is_none()
+        && pod.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(node)
+        && set.metadata.deletion_timestamp.is_none()
         && pod.owner_references().iter().any(|owner| {
             owner.controller == Some(true)
                 && !owner.uid.is_empty()
                 && set.metadata.uid.as_ref() == Some(&owner.uid)
-        });
-    let ready = status.container_statuses.iter().flatten().any(|c| {
-        let running = c.state.as_ref().and_then(|s| s.running.as_ref());
-        let Some(start) = running.and_then(|r| r.started_at.as_ref()) else {
-            return false;
-        };
-        // A report in the restart second may belong to the previous container.
-        let started = start.0.as_second();
-        c.name == AGENT
-            && c.ready
-            && (started < report.reported_at
-                || (c.restart_count == 0 && started == report.reported_at))
-    });
-    same_pod && owned && ready
+        })
 }
 
 pub(super) fn capacity_ready(ni: &NodeInstance, node: &Node) -> bool {

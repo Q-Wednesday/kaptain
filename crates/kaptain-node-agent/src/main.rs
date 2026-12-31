@@ -21,12 +21,18 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+use config::Component;
+
 const DEFAULT_CONFIG_PATH: &str = "/etc/kaptain/config.yaml";
 const DEFAULT_NRI_SOCKET: &str = "/var/run/nri/nri.sock";
 
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
+    /// Run one component in a dedicated container. Defaults to both when configured.
+    #[arg(long, value_enum, default_value_t = Component::All)]
+    component: Component,
+
     /// Path to the mounted Kaptain configuration file.
     #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
     config: PathBuf,

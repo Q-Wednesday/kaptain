@@ -141,6 +141,8 @@ cargo test --locked --jobs 1 -p kaptain --lib providers::aws::instance_type::cpu
 
 ### Enable CPU normalization
 
-To test CPU normalization, enable external NRI plugins in containerd and
-uncomment `cpuNormalizationBaseline` and both `nri` entries in the
-[Kind manifest](../config/dev/kaptain-kind.yaml) before deployment.
+The [Kind manifest](../config/dev/kaptain-kind.yaml) deploys `cpu-normalization`
+as UID 0 with the NRI directory mounted read-only. It stays idle by default.
+To enable it, allow external NRI plugins in containerd and uncomment
+`cpuNormalizationBaseline` before deployment. The controller and node agent
+read this setting at startup.

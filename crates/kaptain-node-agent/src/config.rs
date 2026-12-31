@@ -19,16 +19,35 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
+use clap::ValueEnum;
 pub(crate) use kaptain_api::cloud::CloudProvider;
 use serde::Deserialize;
 use thiserror::Error;
 
-/// Subset of the mounted `kaptain-config` ConfigMap consumed by the node agent.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Component {
+    All,
+    SpotInterruption,
+    CpuNormalization,
+}
+
+/// Only the selected components read their settings from the shared ConfigMap.
+#[derive(Debug)]
 pub(crate) struct Config {
-    pub(crate) cloud_provider: CloudProvider,
+    pub(crate) cloud_provider: Option<CloudProvider>,
     pub(crate) cpu_normalization_baseline: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpotConfig {
+    cloud_provider: CloudProvider,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CpuNormalizationConfig {
+    cpu_normalization_baseline: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -40,26 +59,35 @@ pub(crate) enum ConfigError {
         source: std::io::Error,
     },
     #[error("invalid node agent configuration: {0}")]
-    Parse(#[source] Box<serde_saphyr::Error>),
+    Parse(#[from] serde_saphyr::Error),
 }
 
 impl Config {
-    pub(crate) fn normalize_cpu(&self) -> bool {
-        self.cpu_normalization_baseline
-            .as_ref()
-            .is_some_and(|value| !value.is_empty())
-    }
-
-    pub(crate) fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+    pub(crate) fn load(path: impl AsRef<Path>, component: Component) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::parse(&contents)
+        Self::parse(&contents, component)
     }
 
-    fn parse(contents: &str) -> Result<Self, ConfigError> {
-        serde_saphyr::from_str(contents).map_err(|error| ConfigError::Parse(Box::new(error)))
+    fn parse(contents: &str, component: Component) -> Result<Self, ConfigError> {
+        let cloud_provider = if component == Component::CpuNormalization {
+            None
+        } else {
+            Some(serde_saphyr::from_str::<SpotConfig>(contents)?.cloud_provider)
+        };
+        let cpu_normalization_baseline = if component == Component::SpotInterruption {
+            None
+        } else {
+            serde_saphyr::from_str::<CpuNormalizationConfig>(contents)?
+                .cpu_normalization_baseline
+                .filter(|value| !value.trim().is_empty())
+        };
+        Ok(Self {
+            cloud_provider,
+            cpu_normalization_baseline,
+        })
     }
 }
