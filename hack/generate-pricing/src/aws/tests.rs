@@ -17,7 +17,9 @@ use std::collections::HashSet;
 use aws_sdk_pricing::operation::get_products::GetProductsOutput;
 use serde_json::{Value, json};
 
-use super::{OnDemandPrices, Prices, add_product, merge_on_demand, page_products};
+use super::{
+    OnDemandPrices, Prices, add_product, merge_on_demand, merge_savings_plans, page_products,
+};
 
 #[test]
 fn rejects_missing_price_lists_and_repeated_tokens() {
@@ -97,6 +99,29 @@ fn on_demand_refresh_preserves_plans_only_for_retained_types() {
         json!({
             "kept": {"onDemand": 0.09, "ec2InstanceSavingsPlan": {"1y": {"NoUpfront": 0.07}}},
             "new": {"onDemand": 0.12}
+        })
+    );
+}
+
+#[test]
+fn savings_plan_refresh_replaces_expired_rates_only_for_on_demand_types() {
+    let plan = json!({"1y": {"NoUpfront": 0.12}});
+    let mut prices = serde_json::from_value(json!({
+        "old": {"onDemand": 0.2, "computeSavingsPlan": plan},
+        "both": {"onDemand": 0.15}
+    }))
+    .unwrap();
+    let rates = serde_json::from_value(json!({
+        "both": {"computeSavingsPlan": plan, "ec2InstanceSavingsPlan": plan},
+        "unknown": {"computeSavingsPlan": plan}
+    }))
+    .unwrap();
+    merge_savings_plans(&mut prices, rates);
+    assert_eq!(
+        json!(prices),
+        json!({
+            "old": {"onDemand": 0.2},
+            "both": {"onDemand": 0.15, "computeSavingsPlan": plan, "ec2InstanceSavingsPlan": plan}
         })
     );
 }

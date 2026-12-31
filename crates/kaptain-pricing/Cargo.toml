@@ -1,0 +1,22 @@
+[package]
+name = "kaptain-pricing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cloud pricing shared by Kaptain and its pricing snapshot generator"
+publish = false
+
+[dependencies]
+aws-config.workspace = true
+aws-sdk-savingsplans = "1"
+kaptain-api.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

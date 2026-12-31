@@ -1360,9 +1360,8 @@ dependencies = [
  "aws-config",
  "aws-sdk-ec2",
  "aws-sdk-pricing",
- "aws-sdk-savingsplans",
  "clap",
- "kaptain-api",
+ "kaptain-pricing",
  "serde",
  "serde_json",
  "tokio",
@@ -2076,6 +2075,7 @@ dependencies = [
  "k8s-quantity",
  "kaptain-api",
  "kaptain-packing",
+ "kaptain-pricing",
  "kaptain-topology",
  "kube",
  "num-bigint",
@@ -2134,6 +2134,18 @@ dependencies = [
 [[package]]
 name = "kaptain-packing"
 version = "0.1.0"
+
+[[package]]
+name = "kaptain-pricing"
+version = "0.1.0"
+dependencies = [
+ "aws-config",
+ "aws-sdk-savingsplans",
+ "kaptain-api",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "kaptain-topology"

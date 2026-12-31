@@ -12,37 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod savings_plans;
-
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_pricing::operation::get_products::GetProductsOutput;
 use aws_sdk_pricing::types::{Filter, FilterType};
-use kaptain_api::aws::v1alpha1::commitment::{PaymentOption, SavingsPlanTerm};
+use kaptain_pricing::aws::{SavingsPlanPrices, SavingsPlanRates, SavingsPlansClient};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(super) type Prices = BTreeMap<String, InstancePrices>;
 type OnDemandPrices = BTreeMap<String, f64>;
-type Terms = BTreeMap<SavingsPlanTerm, BTreeMap<PaymentOption, f64>>;
 
 /// Hourly USD rates for one Linux instance type in a region.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct InstancePrices {
     on_demand: f64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    compute_savings_plan: Terms,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    ec2_instance_savings_plan: Terms,
+    #[serde(flatten)]
+    savings_plans: SavingsPlanRates,
 }
 
 pub(super) struct Client {
     ec2: aws_sdk_ec2::Client,
     pricing: aws_sdk_pricing::Client,
-    savings_plans: aws_sdk_savingsplans::Client,
+    savings_plans: SavingsPlansClient,
 }
 
 impl Client {
@@ -55,7 +50,7 @@ impl Client {
         Self {
             ec2: aws_sdk_ec2::Client::new(&config),
             pricing: aws_sdk_pricing::Client::new(&config),
-            savings_plans: aws_sdk_savingsplans::Client::new(&config),
+            savings_plans: SavingsPlansClient::new(&config),
         }
     }
 
@@ -96,6 +91,20 @@ impl Client {
         }
         merge_on_demand(current, prices);
         Ok(())
+    }
+
+    pub(super) async fn refresh_savings_plans(
+        &self,
+        region: &str,
+        prices: &mut Prices,
+    ) -> Result<usize> {
+        let rates = self
+            .savings_plans
+            .rates(region, |name| prices.contains_key(name))
+            .await?;
+        let covered = rates.len();
+        merge_savings_plans(prices, rates);
+        Ok(covered)
     }
 
     async fn add_family_prices(
@@ -141,6 +150,13 @@ fn merge_on_demand(current: &mut Prices, prices: OnDemandPrices) {
     current.retain(|name, _| prices.contains_key(name));
     for (name, price) in prices {
         current.entry(name).or_default().on_demand = price;
+    }
+}
+
+// Clear expired combinations even when a type no longer has any plan rates.
+fn merge_savings_plans(prices: &mut Prices, mut rates: SavingsPlanPrices) {
+    for (name, price) in prices {
+        price.savings_plans = rates.remove(name).unwrap_or_default();
     }
 }
 

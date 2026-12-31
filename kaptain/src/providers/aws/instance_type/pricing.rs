@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Regional On-Demand prices and zonal Linux Spot quotes.
+//! Regional On-Demand and Savings Plans rates and zonal Linux Spot quotes.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,6 +20,7 @@ use std::time::SystemTime;
 
 use aws_sdk_ec2::primitives::DateTime;
 use aws_sdk_ec2::types::{RiProductDescription, SpotPrice};
+use kaptain_pricing::aws::SavingsPlanPrices;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -31,22 +32,34 @@ pub(super) const SNAPSHOT: &str = include_str!(concat!(
     "/data/aws_pricing.json"
 ));
 
-// Decode only the rate used by discovery. Savings Plans depend on each pool's commitments.
+// Instance discovery decodes On-Demand independently of the Savings Plans cache.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct InstancePrice {
     pub(super) on_demand: f64,
 }
 
-pub(super) fn regional_prices<'a>(
+pub(super) type OnDemandPrices<'a> = HashMap<&'a str, InstancePrice>;
+
+pub(super) fn bundled_savings_plans(region: &str) -> SavingsPlanPrices {
+    let mut prices =
+        regional_prices::<SavingsPlanPrices>(SNAPSHOT, region).unwrap_or_else(|error| {
+            tracing::warn!(region, %error, "Failed to load bundled Savings Plans rates");
+            SavingsPlanPrices::new()
+        });
+    prices.retain(|_, rates| !rates.is_empty());
+    prices
+}
+
+pub(super) fn regional_prices<'a, T: Deserialize<'a> + Default>(
     snapshot: &'a str,
     region: &str,
-) -> serde_json::Result<HashMap<&'a str, InstancePrice>> {
+) -> serde_json::Result<T> {
     // Borrow each region as a JSON slice. Only decode prices for our region.
     let regions: HashMap<&str, &RawValue> = serde_json::from_str(snapshot)?;
     match regions.get(region) {
         Some(data) => serde_json::from_str(data.get()),
-        None => Ok(HashMap::new()),
+        None => Ok(T::default()),
     }
 }
 
@@ -88,6 +101,20 @@ impl SpotPrices {
 }
 
 impl AWSProvider {
+    pub(in crate::providers::aws) async fn refresh_savings_plans(
+        &self,
+    ) -> Result<(), DiscoveryError> {
+        let prices = self.savings_plans.rates(self.region(), |_| true).await?;
+        let instance_types = prices.len();
+        self.instance_types.write().await.savings_plans = Arc::new(prices);
+        tracing::info!(
+            region = self.region(),
+            instance_types,
+            "Refreshed EC2 Savings Plans rates"
+        );
+        Ok(())
+    }
+
     pub(in crate::providers::aws) async fn refresh_spot_prices(
         &self,
     ) -> Result<(), DiscoveryError> {

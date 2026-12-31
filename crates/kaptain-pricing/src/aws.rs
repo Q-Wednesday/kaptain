@@ -12,17 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+//! Public hourly EC2 Savings Plans rates for one AWS region.
 
-use anyhow::{Context, Result, bail, ensure};
+use std::collections::{BTreeMap, HashSet};
+
+use aws_config::SdkConfig;
+use aws_sdk_savingsplans::error::SdkError;
+use aws_sdk_savingsplans::operation::describe_savings_plans_offering_rates::DescribeSavingsPlansOfferingRatesError;
 use aws_sdk_savingsplans::types::{
     CurrencyCode, SavingsPlanOfferingRate, SavingsPlanOfferingRateFilterElement,
     SavingsPlanPaymentOption, SavingsPlanProductType, SavingsPlanRateFilterAttribute,
     SavingsPlanRateServiceCode, SavingsPlanRateUnit, SavingsPlanType,
 };
 use kaptain_api::aws::v1alpha1::commitment::{PaymentOption, SavingsPlanTerm};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-use super::{Client, Prices};
+use self::SavingsPlanError::InvalidResponse;
 
 const YEAR_SECONDS: i64 = 365 * 24 * 60 * 60;
 const THREE_YEARS_SECONDS: i64 = 3 * YEAR_SECONDS;
@@ -33,15 +39,49 @@ const SHARED_USAGE: &str = "BoxUsage";
 const DEDICATED_USAGE: &str = "DedicatedUsage";
 const BARE_METAL_MARKER: &str = ".metal";
 
-impl Client {
-    pub(crate) async fn refresh_savings_plans(
+/// Instance type to USD/hour rates, grouped by plan, term and payment option.
+pub type SavingsPlanPrices = BTreeMap<String, SavingsPlanRates>;
+type Terms = BTreeMap<SavingsPlanTerm, BTreeMap<PaymentOption, f64>>;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavingsPlanRates {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    compute_savings_plan: Terms,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ec2_instance_savings_plan: Terms,
+}
+
+impl SavingsPlanRates {
+    pub fn is_empty(&self) -> bool {
+        self.compute_savings_plan.is_empty() && self.ec2_instance_savings_plan.is_empty()
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum SavingsPlanError {
+    #[error("DescribeSavingsPlansOfferingRates failed")]
+    Request(#[source] Box<SdkError<DescribeSavingsPlansOfferingRatesError>>),
+    #[error("invalid Savings Plans response: {0}")]
+    InvalidResponse(String),
+}
+
+pub struct SavingsPlansClient(aws_sdk_savingsplans::Client);
+
+impl SavingsPlansClient {
+    pub fn new(config: &SdkConfig) -> Self {
+        Self(aws_sdk_savingsplans::Client::new(config))
+    }
+
+    /// Fetch all pages for a region, validating rates only for the selected instance types.
+    pub async fn rates(
         &self,
         region: &str,
-        prices: &mut Prices,
-    ) -> Result<usize> {
+        include: impl Fn(&str) -> bool,
+    ) -> Result<SavingsPlanPrices, SavingsPlanError> {
         // Each rate includes its parent offering, so one regional scan covers all plans.
         let mut request = self
-            .savings_plans
+            .0
             .describe_savings_plans_offering_rates()
             .products(SavingsPlanProductType::Ec2)
             .service_codes(SavingsPlanRateServiceCode::Ec2)
@@ -64,50 +104,45 @@ impl Client {
             );
         }
 
-        // Discard expired offerings. The CLI writes only after all regions succeed.
-        for instance in prices.values_mut() {
-            instance.compute_savings_plan.clear();
-            instance.ec2_instance_savings_plan.clear();
-        }
+        let mut prices = SavingsPlanPrices::new();
         let mut seen_tokens = HashSet::new();
         loop {
             let page = request
                 .clone()
                 .send()
                 .await
-                .context("DescribeSavingsPlansOfferingRates")?;
-            for rate in page.search_results.context("missing Savings Plans rates")? {
-                add_rate(prices, &rate)?;
+                .map_err(|error| SavingsPlanError::Request(Box::new(error)))?;
+            for rate in page
+                .search_results
+                .ok_or_else(|| InvalidResponse("missing rates".into()))?
+            {
+                add_rate(&mut prices, &rate, region, &include)?;
             }
             let Some(token) = page.next_token.filter(|t| !t.is_empty()) else {
                 break;
             };
-            ensure!(
-                seen_tokens.insert(token.clone()),
-                "DescribeSavingsPlansOfferingRates repeated NextToken"
-            );
+            if !seen_tokens.insert(token.clone()) {
+                return Err(InvalidResponse("repeated NextToken".into()));
+            }
             request = request.next_token(token);
         }
-        let covered = covered_instance_types(prices);
-        ensure!(covered > 0, "no matching Savings Plans rates");
-        Ok(covered)
+        if prices.is_empty() {
+            return Err(InvalidResponse("no matching rates".into()));
+        }
+        Ok(prices)
     }
 }
 
-fn covered_instance_types(prices: &Prices) -> usize {
-    prices
-        .values()
-        .filter(|p| !p.compute_savings_plan.is_empty() || !p.ec2_instance_savings_plan.is_empty())
-        .count()
+fn property(rate: &SavingsPlanOfferingRate, key: SavingsPlanRateFilterAttribute) -> Option<&str> {
+    rate.properties()
+        .iter()
+        .find(|p| p.name() == Some(key.as_str()))?
+        .value()
 }
 
 fn instance_type(rate: &SavingsPlanOfferingRate) -> Option<&str> {
     // The usage type can omit the instance type entirely, e.g. BoxUsage for m1.small.
-    let name = rate
-        .properties()
-        .iter()
-        .find(|p| p.name() == Some(SavingsPlanRateFilterAttribute::InstanceType.as_str()))?
-        .value()?;
+    let name = property(rate, SavingsPlanRateFilterAttribute::InstanceType)?;
     let usage = rate.usage_type()?.split(':').next()?.rsplit('-').next()?;
     // Match the On-Demand catalog and exclude unused reservations and host charges.
     match (usage, name.contains(BARE_METAL_MARKER)) {
@@ -116,16 +151,21 @@ fn instance_type(rate: &SavingsPlanOfferingRate) -> Option<&str> {
     }
 }
 
-fn add_rate(prices: &mut Prices, rate: &SavingsPlanOfferingRate) -> Result<()> {
-    let Some(name) = instance_type(rate) else {
+fn add_rate(
+    prices: &mut SavingsPlanPrices,
+    rate: &SavingsPlanOfferingRate,
+    region: &str,
+    include: impl FnOnce(&str) -> bool,
+) -> Result<(), SavingsPlanError> {
+    let Some(name) = instance_type(rate).filter(|name| include(name)) else {
         return Ok(());
     };
-    let Some(instance) = prices.get_mut(name) else {
+    if property(rate, SavingsPlanRateFilterAttribute::Region).is_some_and(|value| value != region) {
         return Ok(());
-    };
+    }
     let offering = rate
         .savings_plan_offering()
-        .context("missing Savings Plans offering")?;
+        .ok_or_else(|| InvalidResponse("missing offering".into()))?;
     if rate.unit() != Some(&SavingsPlanRateUnit::Hours)
         || offering.currency() != Some(&CurrencyCode::Usd)
     {
@@ -142,27 +182,22 @@ fn add_rate(prices: &mut Prices, rate: &SavingsPlanOfferingRate) -> Result<()> {
         Some(SavingsPlanPaymentOption::AllUpfront) => PaymentOption::AllUpfront,
         _ => return Ok(()),
     };
-    let usd_per_hour: f64 = rate
+    let usd_per_hour = rate
         .rate()
-        .context("missing Savings Plans rate")?
-        .parse()
-        .with_context(|| format!("invalid Savings Plans rate for {name}"))?;
-    ensure!(
-        usd_per_hour.is_finite() && usd_per_hour > 0.0,
-        "invalid hourly prices for {name}"
-    );
+        .and_then(|rate| rate.parse::<f64>().ok())
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .ok_or_else(|| InvalidResponse(format!("invalid hourly rate for {name}")))?;
+    let instance = prices.entry(name.to_owned()).or_default();
     let rates = match offering.plan_type() {
         Some(SavingsPlanType::Compute) => &mut instance.compute_savings_plan,
         Some(SavingsPlanType::Ec2Instance) => &mut instance.ec2_instance_savings_plan,
-        _ => bail!("unexpected Savings Plan type for {name}"),
+        _ => return Err(InvalidResponse("unexpected plan type".into())),
     };
     let payments = rates.entry(term).or_default();
-    if let Some(previous) = payments.insert(payment, usd_per_hour) {
-        ensure!(
-            previous == usd_per_hour,
-            "conflicting Savings Plans rates for {name} ({})",
-            offering.plan_description().unwrap_or("unknown offering")
-        );
+    if let Some(previous) = payments.insert(payment, usd_per_hour)
+        && previous != usd_per_hour
+    {
+        return Err(InvalidResponse(format!("conflicting rates for {name}")));
     }
     Ok(())
 }
