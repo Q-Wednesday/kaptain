@@ -305,7 +305,7 @@ impl<'a> Assignment<'_, '_, 'a> {
             seen.clear();
         }
         row.1 = None;
-        for (i, &(name, target)) in self.targets.ordered.iter().enumerate() {
+        for (i, &(name, target, _)) in self.targets.ordered.iter().enumerate() {
             if i > 0 && i.is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }

@@ -30,7 +30,7 @@ use kube::ResourceExt;
 pub(crate) use self::anti_affinity::AntiAffinity;
 use self::anti_affinity::PodScope;
 use super::constraints::{PodConstraints, VolumeTopology, matches_volumes};
-use super::{CHECKS_PER_YIELD, Eligibility, needs_hostname, needs_workload_state};
+use super::{CHECKS_PER_YIELD, Eligibility, needs_hostname, needs_workload_state, soft_spread};
 use crate::labels::LABEL_HOSTNAME;
 use crate::model::node::NodeIndex;
 use crate::model::pod::node_name;
@@ -43,7 +43,15 @@ pub(crate) struct Placement<'a> {
     pub(crate) in_flight: usize,
     pub(crate) deferred: usize,
     pub(crate) invalid_requests: usize,
+    assigned: Option<Vec<(&'a Pod, Destination)>>,
     pub(crate) unplaced: Vec<(&'a Pod, Demand<'a>)>,
+}
+
+// Indices refer to the original PodHosts snapshot, before sorting placement targets.
+#[derive(Clone, Copy)]
+enum Destination {
+    Ready(usize),
+    InFlight(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +135,32 @@ impl<'a> Demand<'a> {
 }
 
 impl<'a> Placement<'a> {
+    fn new(mut pods: impl Iterator<Item = (&'a Pod, Option<&'a VolumeTopology>)>) -> Self {
+        // Even a pod without a rule can be selected by another pod in the batch.
+        let track = pods.any(|(pod, _)| {
+            pod.spec
+                .as_ref()
+                .is_some_and(|spec| soft_spread(spec).next().is_some())
+        });
+        Self {
+            assigned: track.then(Vec::new),
+            ..Self::default()
+        }
+    }
+
+    fn assigned<'h>(&self, hosts: &'h PodHosts<'_>) -> impl Iterator<Item = (&'a Pod, Target<'h>)> {
+        self.assigned
+            .iter()
+            .flatten()
+            .map(move |&(pod, destination)| {
+                let target = match destination {
+                    Destination::Ready(i) => Target::Ready(&hosts.nodes[i]),
+                    Destination::InFlight(i) => hosts.launching(&hosts.instances[i]).registered(),
+                };
+                (pod, target)
+            })
+    }
+
     fn prepare(
         &mut self,
         pod: &'a Pod,
@@ -247,10 +281,10 @@ pub(crate) struct PlacementBatch<'h, 's> {
 impl PlacementBatch<'_, '_> {
     pub(crate) async fn place<'a>(
         self,
-        pods: impl ExactSizeIterator<Item = (&'a Pod, Option<&'a VolumeTopology>)>,
+        pods: impl ExactSizeIterator<Item = (&'a Pod, Option<&'a VolumeTopology>)> + Clone,
         budget: usize,
     ) -> Placement<'a> {
-        let mut result = Placement::default();
+        let mut result = Placement::new(pods.clone());
         if pods.len() == 0 {
             return result;
         }
@@ -275,7 +309,7 @@ enum Search<'a> {
 }
 
 struct Targets<'h, 'a> {
-    ordered: Vec<(&'h str, Target<'h>)>,
+    ordered: Vec<(&'h str, Target<'h>, Destination)>,
     ready: &'h mut HashMap<String, Allocatable>,
     in_flight: &'h mut HashMap<String, Allocatable>,
     anti_affinity: &'h AntiAffinity,
@@ -311,7 +345,7 @@ impl<'h, 'a> Targets<'h, 'a> {
         };
         let mut next = self.ordered.len();
         let mut uncertain = false;
-        for (i, &(name, target)) in self.ordered.iter().enumerate().skip(start) {
+        for (i, &(name, target, _)) in self.ordered.iter().enumerate().skip(start) {
             if i > start && (i - start).is_multiple_of(CHECKS_PER_YIELD) {
                 tokio::task::yield_now().await;
             }
@@ -337,7 +371,10 @@ impl<'h, 'a> Targets<'h, 'a> {
         if reusable && !uncertain && next > start {
             self.cursors.advance(key, next);
         }
-        if let Some(&(name, target)) = self.ordered.get(next) {
+        if let Some(&(name, target, destination)) = self.ordered.get(next) {
+            if let Some(assigned) = &mut result.assigned {
+                assigned.push((item.pod, destination));
+            }
             match target {
                 Target::Ready(_) => {
                     result.ready += 1;
@@ -357,24 +394,28 @@ impl<'h, 'a> Targets<'h, 'a> {
     }
 }
 
-fn ordered_targets<'a>(batch: &PlacementBatch<'a, '_>) -> Vec<(&'a str, Target<'a>)> {
+fn ordered_targets<'a>(batch: &PlacementBatch<'a, '_>) -> Vec<(&'a str, Target<'a>, Destination)> {
     let mut targets = Vec::with_capacity(batch.ready.len() + batch.in_flight.len());
-    for node in batch.hosts.nodes {
+    for (i, node) in batch.hosts.nodes.iter().enumerate() {
         if let Some(name) = node.metadata.name.as_deref()
             && batch.ready.contains_key(name)
         {
-            targets.push((name, Target::Ready(node)));
+            targets.push((name, Target::Ready(node), Destination::Ready(i)));
         }
     }
-    for instance in batch.hosts.instances {
+    for (i, instance) in batch.hosts.instances.iter().enumerate() {
         if let Some(name) = instance.metadata.name.as_deref()
             && batch.in_flight.contains_key(name)
         {
-            targets.push((name, batch.hosts.launching(instance)));
+            targets.push((
+                name,
+                batch.hosts.launching(instance),
+                Destination::InFlight(i),
+            ));
         }
     }
     // Reflector iteration order is unstable. Prefer registered nodes, then break ties by name.
-    targets.sort_unstable_by_key(|(name, host)| (matches!(host, Target::InFlight(..)), *name));
+    targets.sort_unstable_by_key(|(name, host, _)| (matches!(host, Target::InFlight(..)), *name));
     targets
 }
 

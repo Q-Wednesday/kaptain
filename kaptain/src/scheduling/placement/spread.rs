@@ -32,7 +32,7 @@ use crate::scheduling::{BatchMatches, Plan, PoolView};
 impl PlacementBatch<'_, '_> {
     pub(crate) async fn place_with_topology<'a, 'p>(
         self,
-        pods: impl Iterator<Item = (&'a Pod, Option<&'a VolumeTopology>)>,
+        pods: impl Iterator<Item = (&'a Pod, Option<&'a VolumeTopology>)> + Clone,
         residents: impl Iterator<Item = (&'p Pod, Option<&'p NodeInstance>)>,
         pools: &[PoolView<'_>],
         budget: usize,
@@ -40,7 +40,7 @@ impl PlacementBatch<'_, '_> {
         sources: &[&str],
     ) -> Result<Option<(Placement<'a>, Plan<'a>)>, SnapshotMismatch> {
         let mut domains = Domains::new(!sources.is_empty() || cheaper_than.is_some());
-        let mut result = Placement::default();
+        let mut result = Placement::new(pods.clone());
         let mut items = Vec::new();
         let snapshot = self.hosts;
         let reserved = self.reserved;
@@ -50,7 +50,7 @@ impl PlacementBatch<'_, '_> {
         let launching = targets
             .ordered
             .iter()
-            .filter_map(|&(_, target)| match target {
+            .filter_map(|&(_, target, _)| match target {
                 Target::InFlight(_, None) => Some(target),
                 _ => None,
             });
@@ -78,7 +78,9 @@ impl PlacementBatch<'_, '_> {
             };
             items.push((item, rules));
         }
-        domains.index_hosts(&targets.ordered, pools).await;
+        domains
+            .index_hosts(targets.ordered.iter().map(|&(_, target, _)| target), pools)
+            .await;
         domains.count(residents, snapshot).await?;
         Assignment {
             targets,

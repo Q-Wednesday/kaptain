@@ -567,11 +567,11 @@ impl<'a> Domains<'a> {
     /// Resolve label strings once per batch. Target and offering order stays fixed.
     pub(super) async fn index_hosts<'h>(
         &mut self,
-        targets: &[(&str, Target<'h>)],
+        targets: impl Iterator<Item = Target<'h>> + Clone,
         pools: &[PoolView<'_>],
     ) {
         for key in &mut self.keys {
-            for &(_, target) in targets {
+            for target in targets.clone() {
                 tokio::task::consume_budget().await;
                 key.targets
                     .push(key.domain(Host::Existing(target.registered())));
