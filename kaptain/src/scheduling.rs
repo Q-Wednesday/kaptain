@@ -37,6 +37,7 @@ use crate::model::instance_type::{InstanceType, Offering};
 
 const CHECKS_PER_YIELD: usize = 1_024;
 const DO_NOT_SCHEDULE: &str = "DoNotSchedule";
+const SCHEDULE_ANYWAY: &str = "ScheduleAnyway";
 
 /// Borrow one pool's filtered snapshot. The order of the index pairs defines its offering IDs.
 #[derive(Clone, Copy)]
@@ -138,6 +139,17 @@ fn hard_spread(spec: &PodSpec) -> impl Iterator<Item = &TopologySpreadConstraint
         .iter()
         .flatten()
         .filter(|rule| rule.when_unsatisfiable == DO_NOT_SCHEDULE)
+}
+
+fn soft_spread(spec: &PodSpec) -> impl Iterator<Item = &TopologySpreadConstraint> {
+    spec.topology_spread_constraints
+        .iter()
+        .flatten()
+        .filter(|rule| {
+            rule.when_unsatisfiable == SCHEDULE_ANYWAY
+                && rule.topology_key != LABEL_HOSTNAME
+                && rule.label_selector.is_some()
+        })
 }
 
 pub(crate) fn needs_topology(spec: &PodSpec) -> bool {

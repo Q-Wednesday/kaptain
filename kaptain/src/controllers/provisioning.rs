@@ -250,7 +250,19 @@ async fn run(
         };
         let placement = result.placement;
         let capacity = result.capacity;
-        let plan = result.plan;
+        let mut plan = result.plan;
+        if !plan.nodes.is_empty()
+            && let Err(error) = plan
+                .prefer_spread(
+                    &result.pools,
+                    &hosts,
+                    &placement,
+                    selection.residents().map(|(pod, ni)| (pod.as_ref(), ni)),
+                )
+                .await
+        {
+            tracing::warn!(%error, "Skipping inconsistent topology preferences");
+        }
         provisioner.activity.nominate(placement.ready_nodes);
         if !plan.nodes.is_empty() {
             provisioner.submit(&plan.nodes, &result.pools).await;

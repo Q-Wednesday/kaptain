@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use bit_set::BitSet;
 use k8s_openapi::api::core::v1::{Pod, PodSpec};
+use kaptain_api::core::v1alpha1::node_pool::Requirement;
 
 pub(crate) use self::quota::PoolBudget;
 use self::quota::{Options, Quota};
@@ -41,6 +42,7 @@ pub(crate) struct Plan<'a> {
 pub(crate) struct PlannedNode<'a> {
     pub(crate) pool: usize,
     pub(crate) pods: Vec<&'a Pod>,
+    pub(super) preference: Option<Requirement>,
     // Workload only. Each remaining offering has its own DaemonSet overhead.
     requests: Requests<'a>,
     options: Arc<Options>,
@@ -335,6 +337,7 @@ impl<'a> PlannedNode<'a> {
             pods,
             requests,
             options,
+            preference: None,
         }
     }
 

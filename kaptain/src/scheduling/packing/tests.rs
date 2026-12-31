@@ -236,6 +236,35 @@ async fn launch_keeps_both_zones_regardless_of_the_cheapest_offering() {
 }
 
 #[tokio::test]
+async fn soft_spread_ignores_missing_labels_on_more_expensive_offerings() {
+    const RACK: &str = "example.com/rack";
+    let pool = pool("a", 0);
+    let mut types = [
+        machine("east", 1, Some(20)),
+        machine("east", 2, Some(10)),
+        machine("west", 3, Some(10)),
+    ];
+    types[1].labels.insert(RACK.into(), "a".into());
+    types[2].labels.insert(RACK.into(), "b".into());
+    let job = pod(500, "");
+    for indices in [[(0, 0), (1, 0), (2, 0)], [(2, 0), (1, 0), (0, 0)]] {
+        let index = OnceCell::new();
+        let pools = [PoolView {
+            types: &types,
+            indices: &indices,
+            ..view(&pool, &types[..1], &index)
+        }];
+        let plan = BatchMatches::new(&pools, usize::MAX)
+            .pack(vec![demand(&job)], &AntiAffinity::default())
+            .await;
+        assert_eq!(
+            plan.nodes[0].cheapest_domains(pools[0], RACK),
+            Some(["a", "b"].into())
+        );
+    }
+}
+
+#[tokio::test]
 async fn truncating_types_drops_an_unreachable_zone_and_its_reservation() {
     let pool = pool("a", 0);
     let mut types: Vec<_> = (0..100)

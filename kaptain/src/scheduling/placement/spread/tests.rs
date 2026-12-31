@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod affinity;
+mod preferences;
 
 use std::collections::HashMap;
 use std::sync::Arc;

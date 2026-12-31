@@ -15,6 +15,7 @@
 //! A domain can be eligible for counting even when a particular pod cannot fit there.
 
 mod plans;
+mod preferences;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
