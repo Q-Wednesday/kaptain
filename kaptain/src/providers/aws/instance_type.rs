@@ -144,10 +144,11 @@ impl AWSProvider {
         mut zones: Zones,
         started: Instant,
     ) -> Result<(), DiscoveryError> {
-        let prices = pricing::on_demand(pricing::SNAPSHOT, self.region()).unwrap_or_else(|error| {
-            tracing::warn!(region = self.region(), %error, "Failed to load bundled EC2 prices");
-            Default::default()
-        });
+        let prices =
+            pricing::regional_prices(pricing::SNAPSHOT, self.region()).unwrap_or_else(|error| {
+                tracing::warn!(region = self.region(), %error, "Failed to load bundled EC2 prices");
+                Default::default()
+            });
         let mut type_zones = 0;
         let mut offerings = 0;
         let mut unknown_usage = 0;
@@ -158,8 +159,7 @@ impl AWSProvider {
             spec.cpu_performance_ratio = cpu_normalization::lookup(name);
             spec.on_demand = prices
                 .get(name.as_str())
-                .copied()
-                .and_then(pricing::hourly_price);
+                .and_then(|price| pricing::hourly_price(price.on_demand));
             type_zones += spec.zones.len();
             offerings += spec.zones.len() * spec.capacity_types.len();
             unknown_usage += usize::from(spec.capacity_types.is_empty());

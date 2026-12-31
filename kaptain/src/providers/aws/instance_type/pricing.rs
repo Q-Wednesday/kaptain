@@ -20,6 +20,7 @@ use std::time::SystemTime;
 
 use aws_sdk_ec2::primitives::DateTime;
 use aws_sdk_ec2::types::{RiProductDescription, SpotPrice};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{AWSProvider, DiscoveryError, HourlyPrice};
@@ -30,10 +31,17 @@ pub(super) const SNAPSHOT: &str = include_str!(concat!(
     "/data/aws_pricing.json"
 ));
 
-pub(super) fn on_demand<'a>(
+// Decode only the rate used by discovery. Savings Plans depend on each pool's commitments.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct InstancePrice {
+    pub(super) on_demand: f64,
+}
+
+pub(super) fn regional_prices<'a>(
     snapshot: &'a str,
     region: &str,
-) -> serde_json::Result<HashMap<&'a str, f64>> {
+) -> serde_json::Result<HashMap<&'a str, InstancePrice>> {
     // Borrow each region as a JSON slice. Only decode prices for our region.
     let regions: HashMap<&str, &RawValue> = serde_json::from_str(snapshot)?;
     match regions.get(region) {

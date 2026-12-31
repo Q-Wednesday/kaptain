@@ -379,6 +379,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-savingsplans"
+version = "1.128.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c7979f189226f93997d1e8b86ece3e2d4705b61eb23a248a276e376da383f83"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-ssm"
 version = "1.142.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1337,6 +1360,10 @@ dependencies = [
  "aws-config",
  "aws-sdk-ec2",
  "aws-sdk-pricing",
+ "aws-sdk-savingsplans",
+ "clap",
+ "kaptain-api",
+ "serde",
  "serde_json",
  "tokio",
 ]
