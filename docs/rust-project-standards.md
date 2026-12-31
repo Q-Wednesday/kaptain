@@ -47,13 +47,13 @@ The NodeInstance controller owns retries, registration, draining, and finalizati
 
 - Keep each resource, its spec, status, and supporting types in one module.
   Re-export the resource and spec from the version module under
-  [`core`](../crates/kaptain-api/src/core/v1alpha1.rs) or the relevant provider,
-  such as [`aws`](../crates/kaptain-api/src/aws/v1alpha1.rs).
-  Providers may use [shared types](../crates/kaptain-api/src/core/v1alpha1/common.rs).
+  [`core`](../crates/api/src/core/v1alpha1.rs) or the relevant provider,
+  such as [`aws`](../crates/api/src/aws/v1alpha1.rs).
+  Providers may use [shared types](../crates/api/src/core/v1alpha1/common.rs).
   Keep `core` independent of provider types.
 - Derive `CustomResource` and `KubeSchema` on the spec. Define validation in Rust.
   Serialize fields as `camelCase` with explicit renames for Kubernetes spellings
-  such as [`providerID`](../crates/kaptain-api/src/core/v1alpha1/node_instance.rs).
+  such as [`providerID`](../crates/api/src/core/v1alpha1/node_instance.rs).
 - Use the [condition helpers](../kaptain/src/controllers/conditions.rs) to
   update each condition by type. Set `observedGeneration` to the generation
   evaluated. Change `lastTransitionTime` only when the condition's status
@@ -72,5 +72,5 @@ The NodeInstance controller owns retries, registration, draining, and finalizati
 - Test observable behavior and regressions. Useful controller cases include
   recovery after a failed lookup and stable status on retry.
 - Check error codes and causes without matching full SDK messages.
-- Test schema guarantees once in [api_schema.rs](../crates/kaptain-api/tests/api_schema.rs).
+- Test schema guarantees once in [api_schema.rs](../crates/api/tests/api_schema.rs).
   Keep [tests requiring credentials](development.md#checks-and-tests) opt-in.

@@ -25,7 +25,7 @@ placement policies.
    tracks registration and readiness, and handles draining and instance
    termination on deletion.
 
-The [AWSCommitment API](crates/kaptain-api/src/aws/v1alpha1/commitment.rs)
+The [AWSCommitment API](crates/api/src/aws/v1alpha1/commitment.rs)
 is defined, but commitments do not yet influence instance selection.
 
 ## Getting started

@@ -113,9 +113,9 @@ See [presubmit](../.github/workflows/presubmit.yml) for the full CI checks.
 
 ## CRD manifests
 
-[crdgen](../crates/kaptain-api/src/bin/crdgen.rs) generates [config/crd](../config/crd)
-from the [core types](../crates/kaptain-api/src/core/v1alpha1) and
-[AWS types](../crates/kaptain-api/src/aws/v1alpha1). After changing a type,
+[crdgen](../crates/api/src/bin/crdgen.rs) generates [config/crd](../config/crd)
+from the [core types](../crates/api/src/core/v1alpha1) and
+[AWS types](../crates/api/src/aws/v1alpha1). After changing a type,
 regenerate the manifests and check for drift.
 
 ```sh

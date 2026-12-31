@@ -199,7 +199,7 @@ spec:
         - operator: Exists
       containers:
         - name: spot-interruption
-          image: rko://crates/kaptain-node-agent
+          image: rko://crates/node-agent
           imagePullPolicy: Never
           args:
             - --component=spot-interruption
@@ -228,7 +228,7 @@ spec:
               mountPath: /etc/kaptain
               readOnly: true
         - name: cpu-normalization
-          image: rko://crates/kaptain-node-agent
+          image: rko://crates/node-agent
           imagePullPolicy: Never
           args:
             - --component=cpu-normalization

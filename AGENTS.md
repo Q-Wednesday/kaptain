@@ -8,7 +8,7 @@
   [Scheduling](kaptain/src/scheduling) evaluates placement against the
   [shared model](kaptain/src/model).
 - [Providers](kaptain/src/providers) implement cloud operations.
-- [kaptain-api](crates/kaptain-api/src) owns the Rust API types and CRD generator.
+- [kaptain-api](crates/api/src) owns the Rust API types and CRD generator.
 
 ## Working on a change
 
